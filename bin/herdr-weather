@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""查天气预报，输出几行中文：herdr-weather 城市名（比如 herdr-weather 上海）。
+数据来自 Open-Meteo（免费、不用 Key）：先按城市名查经纬度，再查当前天气和 3 天预报。
+给 Herdr 聊天窗「▶ 快捷」按钮用（一次性模式，结果弹出来）。"""
+import json, sys, urllib.parse, urllib.request
+
+CODES = {0: "晴", 1: "晴间多云", 2: "多云", 3: "阴", 45: "雾", 48: "雾凇", 51: "毛毛雨", 53: "毛毛雨", 55: "毛毛雨",
+         56: "冻毛毛雨", 57: "冻毛毛雨", 61: "小雨", 63: "中雨", 65: "大雨", 66: "冻雨", 67: "冻雨", 71: "小雪", 73: "中雪",
+         75: "大雪", 77: "雪粒", 80: "阵雨", 81: "阵雨", 82: "强阵雨", 85: "阵雪", 86: "强阵雪", 95: "雷阵雨", 96: "雷阵雨伴冰雹", 99: "雷阵雨伴冰雹"}
+DAY = ["今天", "明天", "后天"]
+
+
+def get(url):
+    with urllib.request.urlopen(url, timeout=12) as r:
+        return json.load(r)
+
+
+def main():
+    if len(sys.argv) < 2 or not sys.argv[1].strip():
+        print("用法：herdr-weather 城市名（比如 herdr-weather 上海）"); return 2
+    city = sys.argv[1].strip()
+    try:
+        # 中文城市名要带「市」才搜得到（有的城市名不带「市」搜不到），不带就补上再试一次
+        for name in (city, city + "市") if not city.endswith("市") else (city,):
+            g = get("https://geocoding-api.open-meteo.com/v1/search?" + urllib.parse.urlencode({"name": name, "count": 1, "language": "zh"}))
+            if g.get("results"):
+                break
+        if not g.get("results"):
+            print(f"没找到「{city}」这个城市"); return 1
+        p = g["results"][0]
+        w = get("https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode({
+            "latitude": p["latitude"], "longitude": p["longitude"], "timezone": "auto", "forecast_days": 3,
+            "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
+            "daily": "weather_code,temperature_2m_min,temperature_2m_max,precipitation_probability_max"}))
+    except Exception as e:
+        print(f"天气没查到，网络可能不通（{type(e).__name__}）"); return 1
+    try:
+        lines = weather_lines(p, w, city)   # 先全部拼好再打印，免得缺字段时只印出半截
+    except (KeyError, IndexError, TypeError, ValueError):
+        print("天气服务返回的数据不全，过一会儿再试试"); return 1
+    print("\n".join(lines))
+    return 0
+
+
+def weather_lines(p, w, city):
+    c, d = w["current"], w["daily"]
+    out = [f"{p.get('name', city)}现在 {CODES.get(c['weather_code'], '—')} {round(c['temperature_2m'])}°C"
+          f"（体感 {round(c['apparent_temperature'])}°），湿度 {c['relative_humidity_2m']}%"]
+    for i in range(min(3, len(d["time"]))):
+        rain = d["precipitation_probability_max"][i]
+        out.append(f"{DAY[i]} {CODES.get(d['weather_code'][i], '—')} {round(d['temperature_2m_min'][i])}~{round(d['temperature_2m_max'][i])}°C"
+              + (f"，降雨 {rain}%" if rain is not None else ""))
+    return out
+
+
+if __name__ == "__main__":
+    sys.exit(main())

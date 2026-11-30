@@ -1,0 +1,53 @@
+name: 报 Bug / Bug report
+description: 装不上、点了没反应、显示不对……都从这里报
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        谢谢帮忙找问题！发之前请注意：**不要贴 API Key、密码、账号，也别贴你的私人聊天内容**，截图里有的话先打码。
+        Thanks! Please do **not** paste API keys, passwords or private chat content. Blur screenshots if needed.
+  - type: textarea
+    id: what
+    attributes:
+      label: 出了什么问题 / What happened
+      description: 你做了什么、本来以为会怎样、实际怎样
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 怎么重现 / Steps to reproduce
+      placeholder: |
+        1. 点了……
+        2. 然后……
+  - type: input
+    id: version
+    attributes:
+      label: 本项目版本 / Version
+      description: 仓库里 VERSION 文件的内容，或帮助页底部的版本号
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: macOS 版本和 Herdr 版本 / macOS & Herdr version
+      placeholder: "macOS 15.2，Herdr 0.1.18"
+    validations:
+      required: true
+  - type: checkboxes
+    id: agents
+    attributes:
+      label: 装了哪些 Agent / Installed agents
+      options:
+        - label: Claude Code（订阅）
+        - label: Claude Code + DeepSeek 或别的 API 网关
+        - label: Gemini（agy）
+        - label: Codex
+        - label: Ollama 本地模型
+  - type: textarea
+    id: log
+    attributes:
+      label: 报错文字或截图 / Error text or screenshots
+      description: install.sh 的输出、弹出的报错，贴文字比截图好搜

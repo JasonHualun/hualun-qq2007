@@ -1,0 +1,1488 @@
+// 花伦：QQ 2007 皮肤的「对话」视图——把正在看的 Claude / Antigravity(Gemini) 对话画成 QQ 聊天记录，下面能直接打字发送。
+// 和终端是同一个对话：对话框右上角「对话 | 终端」切换（layout 里 main-stack 栈的 chat / main）。
+// 同时支持 Claude（~/.claude/projects/*/<会话号>.jsonl）与 Antigravity（~/.gemini/antigravity-cli/brain/<会话号>/.../transcript.jsonl）。
+import { View, div, image } from "gpui-kit";
+import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle, TextView } from "gpui-base";
+import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile } from "herdr";
+
+// 用户称呼：读 ~/.claude/herdr-quota/profile.json 的 callName，没填默认「你」。CALL 给界面用，PCALL 给发给 AI 的提示词用（默认「用户」，避免「跟你说话」指错人）。
+let CALL = "你";
+let PCALL = "用户";
+try {
+  readTextFile(`${home()}/.claude/herdr-quota/profile.json`).then((x) => {
+    const v = String(JSON.parse(x).callName || "").trim();
+    if (v) { CALL = v; PCALL = v; }
+  }).catch(() => {});
+} catch {}
+
+// 换皮肤：下面代码里写的是冰蓝配色，显示时按当前皮肤换成对应颜色（皮肤表在 hualun-agents 的 SKINS）
+const SKIN_KEY = {"#ffffff": "msgBg", "#2475c9": "primary", "#2f84d4": "barBot", "#17579d": "barBorder", "#175599": "primaryDark", "#15569c": "primaryDark", "#14365a": "btnText", "#5b7898": "headSub", "#6f8aa4": "headSub", "#79a7d4": "border", "#7aaed8": "border", "#8abae8": "border", "#4b8bc5": "btnBorder", "#e6f2ff": "navBg", "#e8f3ff": "navBg", "#e4f2fd": "navBg", "#9cc3e6": "borderSoft", "#b8d4ee": "borderSoft", "#a9cbea": "borderSoft", "#b5d4f0": "borderSoft", "#a6c9e8": "secBorder", "#0b2c52": "headText", "#f3f9ff": "headTop", "#f7fbff": "headTop", "#f6fbff": "toolTop", "#dbeeff": "btnBot", "#d4e8fa": "btnBot", "#f5faff": "btnTop", "#fbfdff": "btnTop", "#f3f8fd": "btnTop", "#174370": "navText", "#eff7fe": "chatBg", "#eef7ff": "codeBg", "#eef5fc": "secTop", "#e1f0fc": "secTop", "#cde2f5": "secBot", "#cce4f8": "secBot", "#e2f0fc": "toolBot", "#dceefc": "codeHead", "#d7ebfb": "headBot", "#0b5cb8": "aiColor"};
+const skc = (hex) => (shared("hualun.qqPalette") ?? {})[SKIN_KEY[hex]] ?? hex;
+
+const DEFAULT_PAL = {
+  dark: false, chatBg: "#eff7fe", msgBg: "#ffffff", border: "#79a7d4", borderSoft: "#a9cbea",
+  headTop: "#f3f9ff", headBot: "#d7ebfb", headText: "#0b2c52", headSub: "#5b7898",
+  toolTop: "#f6fbff", toolBot: "#e2f0fc", btnBorder: "#4b8bc5", btnText: "#14365a",
+  primary: "#2475c9", primaryDark: "#175599", text: "#112233", meColor: "#008a2e", aiColor: "#0b5cb8",
+  codeBg: "#eef7ff", codeHead: "#dceefc", codeBorder: "#9cc3e6",
+};
+const qqPal = () => shared("hualun.qqPalette") ?? DEFAULT_PAL;
+const gloss = (el, top, bottom, h) => el.relative().bg(bottom).child(div().absolute().top(0).left(0).right(0).h(h / 2).bg(top));
+const tbtn = (id, label, click) => {
+  const pal = qqPal();
+  return div().id(id).px(6).h(22).flex().items_center().rounded(3).cursor_pointer()
+    .text_size(11.5).text_color(pal.btnText).hover((s) => s.bg(pal.dark ? "#2b3547" : skc("#dbeeff"))).on_click((_e, cx) => click(cx)).child(label);
+};
+const nowHM = () => {
+  try {
+    return new Date().toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hour12: false });
+  } catch {
+    const d = new Date();
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+};
+// 这一轮已经停下、只是后台还挂着命令（计时器、渲染等）时，Herdr 也报 working；这种情况不算忙，消息可以直接发。
+const bgOnly = (g) => /shells? still running/i.test(String(g?.status?.msg ?? ""));
+const busyOf = (g) => String(g?.status?.state ?? g?.status ?? "").toLowerCase() === "working" && !bgOnly(g);
+const bgCount = (g) => Number(/(\d+)\s+shells? still running/i.exec(String(g?.status?.msg ?? ""))?.[1] ?? 1);
+const stateOf = (g) => String(g?.status?.state ?? g?.status ?? "").toLowerCase();
+// 对方前台退回成裸 shell（休眠 /exit 了、或 AI 退出了）：这时再 hc send 会把字打进 zsh 当命令执行。
+const asleepOf = (g) => ["zsh", "bash", "fish", "sh"].includes(String(g?.foreground?.name ?? "").toLowerCase()) && g?.status == null;
+// Claude 报订阅/扣费错（kind=auth）时 Herdr 也标 blocked，但它其实停在输入框、没弹卡片；这时发消息就等于重试，要带 --force 才能发进去。
+const authBlocked = (g) => stateOf(g) === "blocked" && String(g?.status?.kind ?? "") === "auth";
+const forceIfAuth = async (addr) => {
+  try { return authBlocked(JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout)) ? ["--force"] : []; } catch { return []; }
+};
+const ASLEEP = "它睡着了，点一下侧栏「休眠」里的它唤醒再发";
+// hc 报错翻成人话（原文是英文 JSON，不糊屏幕）。
+const hcErr = (raw) => {
+  const s = String(raw ?? "");
+  if (/blocked|answer its dialog|refused/i.test(s)) return "它正等你在卡片里拍板，先点卡片（想自己说就点「改口 / 自己说」），点完再点「重试」";
+  if (/not_found|no terminal|exited|finished|not live|lost/i.test(s)) return "这个对话已经关了";
+  return "没发出去，去终端看看";
+};
+// 先 hc get 确认在干活再按 Esc；等拍板 / 空闲 / 睡着的一律不按。返回是否按了。
+async function escIfWorking(addr) {
+  try {
+    const g = JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout);
+    if (!busyOf(g)) return false;
+    await exec("hc", ["keys", addr, "esc"]);
+    return true;
+  } catch { return false; }
+}
+// 发之前看一眼对方：睡着了 / 关了 / 正等拍板，直接给人话，不往终端里打字。返回 null 表示可以发。
+async function whyCantSend(addr) {
+  let g;
+  try {
+    const r = await exec("hc", ["get", addr, "--json"]);
+    if (r.code !== 0) return hcErr(r.stderr || r.stdout);
+    g = JSON.parse(r.stdout);
+  } catch { return "这个对话已经关了"; }
+  if (g.state && g.state !== "live") return "这个对话已经关了";
+  if (asleepOf(g)) return ASLEEP;
+  if (stateOf(g) === "blocked" && !authBlocked(g)) return hcErr("blocked");
+  return null;
+}
+// 划重点：==文字== 去掉等号涂黄色荧光笔；<u>文字</u> 显示真下划线。
+// 为了让 <u> 生效要开 raw_html，所以先把其他尖括号转义，免得消息里的标签被当网页吞掉（行内代码不动）。
+// **加粗** 紧挨中文引号（如 叫**「顺便问」**）时 Markdown 认不出，统一换成 <b> 标签
+const keepOnlyU = (src) => src.split(/(`+[\s\S]*?`+)/).map((seg, k) => k % 2 ? seg
+  : seg.replace(/<(?!\/?u>)/g, "&lt;").replace(/\*\*(?=\S)([^\n]*?\S)\*\*/g, "<b>$1</b>")).join("");
+const markU = (src) => {
+  const s0 = keepOnlyU(src);
+  const ranges = [];
+  let out = "";
+  let last = 0;
+  const re = /==(?=\S)([^\n=]*?\S)==/g;
+  let m;
+  while ((m = re.exec(s0))) {
+    out += s0.slice(last, m.index);
+    ranges.push([out.length, out.length + m[1].length]);
+    out += m[1];
+    last = m.index + m[0].length;
+  }
+  return { text: out + s0.slice(last), ranges };
+};
+const withMarks = (tv, ranges) => ranges.reduce((el, [a, b]) => el.highlight_range(a, b, "#ffe866"), tv);
+// /btw（顺便问一句）的回答不进聊天记录，只在终端底部小框里，这里从屏幕上抓回来。
+// 小框长这样：一行「/btw 问题」，下面缩进 4 格是回答，最后一行带「Esc to close」。
+const dispW = (s) => [...s].reduce((n, ch) => n + (ch.codePointAt(0) > 0x2e7f ? 2 : 1), 0);
+const parseBtw = (screen, q) => {
+  const lines = String(screen || "").split("\n");
+  let f = -1;
+  for (let k = lines.length - 1; k >= 0 && k >= lines.length - 80; k--) if (/Esc to close/.test(lines[k])) { f = k; break; }
+  if (f < 0) return null;
+  let st = -1;
+  for (let k = f - 1; k >= 0; k--) if (/^\s*\/btw\s/.test(lines[k])) { st = k; break; }
+  if (st < 0) return null;
+  const head = (q || "").replace(/\s+/g, "").slice(0, 8);
+  if (head && !lines[st].replace(/\s+/g, "").includes(head)) return null;
+  const body = lines.slice(st + 1, f);
+  if (body.some((l) => /Answering/.test(l))) return { done: false };
+  const rule = lines.find((l) => /^▔{20,}/.test(l.trim()));
+  const cols = rule ? dispW(rule.trim()) : 200;
+  let out = "";
+  let prev = null;
+  for (const raw of body) {
+    if (!/^ {4}/.test(raw) && raw.trim()) continue;
+    const t = raw.replace(/^ {4}/, "").replace(/\s+$/, "");
+    if (prev == null) out = t;
+    else if (dispW(prev) + 4 >= cols - 6 && t) out += (/[A-Za-z0-9,.]$/.test(prev) && /^[A-Za-z0-9]/.test(t) ? " " : "") + t;
+    else out += "\n" + t;
+    prev = raw.replace(/\s+$/, "");
+  }
+  return { done: true, text: out.trim() };
+};
+const normMsg = (s) => String(s || "").replace(/\r\n/g, "\n").trim().slice(0, 1800);
+const meSig = (m) => `${m?.t || ""}\u0000${normMsg(m?.text)}`;
+const findNewStart = (realMe, baseMeCount, baseTail) => {
+  if (!baseTail || !baseTail.length) return 0;
+  const sigs = realMe.map(meSig);
+  // 优先：未滑窗时直接检查 baseMeCount 处是否正好衔接 baseTail
+  if (sigs.length >= baseMeCount && baseMeCount >= baseTail.length) {
+    let aligned = true;
+    for (let j = 0; j < baseTail.length; j++) {
+      if (sigs[baseMeCount - baseTail.length + j] !== baseTail[j]) { aligned = false; break; }
+    }
+    if (aligned) return baseMeCount;
+  }
+  // 滑窗（如 30 轮满窗挤出旧消息）时，由长到短、由后往前对齐尾部指纹，精确定位新增起点
+  for (let len = baseTail.length; len >= 1; len--) {
+    const sub = baseTail.slice(baseTail.length - len);
+    for (let end = sigs.length; end >= len; end--) {
+      let ok = true;
+      for (let j = 0; j < len; j++) {
+        if (sigs[end - len + j] !== sub[j]) { ok = false; break; }
+      }
+      if (ok) return end;
+    }
+  }
+  return 0;
+};
+
+// 48 个 2007 经典 QQ 黄脸表情（[id, 中文名, 插入文本]）
+const QQ_FACES = [
+  [14,"微笑","🙂"],[1,"撇嘴","😒"],[2,"色","😍"],[3,"发呆","😳"],[4,"得意","😎"],[5,"流泪","😢"],[6,"害羞","😊"],[7,"闭嘴","🤐"],
+  [8,"睡","😴"],[9,"大哭","😭"],[10,"尴尬","😅"],[11,"发怒","😡"],[12,"调皮","😜"],[13,"呲牙","😁"],[0,"惊讶","😮"],[15,"难过","😞"],
+  [16,"酷","😎"],[18,"抓狂","😫"],[19,"吐","🤮"],[20,"偷笑","🤭"],[21,"可爱","🥰"],[22,"白眼","🙄"],[23,"傲慢","😤"],[25,"困","🥱"],
+  [26,"惊恐","😱"],[27,"流汗","😓"],[28,"憨笑","😄"],[30,"奋斗","💪"],[32,"疑问","🤔"],[33,"嘘","🤫"],[34,"晕","😵"],[36,"衰","😣"],
+  [38,"敲打","🔨"],[39,"再见","👋"],[97,"擦汗","😅"],[98,"抠鼻","😏"],[99,"鼓掌","👏"],[101,"坏笑","😈"],[106,"委屈","🥺"],[108,"阴险","😏"],
+  [109,"亲亲","😘"],[111,"可怜","🥹"],[76,"赞","👍"],[78,"握手","🤝"],[79,"胜利","✌️"],[124,"OK","👌"],[66,"爱心","❤️"],[63,"玫瑰","🌹"],
+];
+
+export default class Chat extends View {
+  init(_p, cx) {
+    this.addr = null;
+    this.msgs = [];
+    this.note = "读取中…";
+    this.size = Number(localStorage.getItem("chat.size") ?? 13) || 13;
+    this.color = localStorage.getItem("chat.color") || "#112233";
+    this.bold = localStorage.getItem("chat.bold") === "1";
+    this.fontBar = false;
+    this.emoji = false;
+    this.quickOpen = false;
+    this.quickList = [];
+    this.quickLive = new Map();
+    this.working = false;
+    this.activity = "";
+    this.dots = 0;
+    this.previewPic = null;
+    this.groupPlans = [];
+    this.planOpen = false;
+    this.cache = new Map(); // addr -> { stamp, title, agentLabel, msgs, activity } 切对话 0 延迟秒显
+    this.pendingByAddr = new Map(); // addr -> [{ id, addr, t, text, displayText, pics, baseMeCount, status, error, isAgyTarget }]
+    this.pendingSeq = 0;
+    this.btwByAddr = new Map(); // addr -> { q, a, t, status }：/btw 顺便问一句，只临时显示，不进记录
+    this.recalledKeys = new Set();
+    this.reqId = 0;
+    cx.timer.every(500, (cx) => { if (this.working) { this.dots = (this.dots + 1) % 3; cx.notify(); } });
+    this.scroll = ScrollHandle.new();
+    this.input = TextareaState.new({ placeholder: "输入消息，自动换行，按 Enter 发送" });
+    this.input.set_soft_wrap(true);
+    this.input.set_auto_grow(2, 6);
+    this.pics = [];
+    this.draftAddr = null;
+    this.input.on("change", () => this.saveDraft());
+    this.input.on("submit", (_e, cx) => this.send(cx));
+    this.input.on("paste_other", (_e, cx) => this.pastePic(cx));
+    // 贴过的图和缩略图超过 7 天的移进废纸篓（开着时每 6 小时查一次）。
+    const clean = () => exec("/bin/sh", ["-c", 'for d in "$HOME/.claude/herdr-quota/paste" "$HOME/.config/herdr-app/mods/hualun-chat/paste" "$HOME/.config/herdr-app/mods/hualun-chat/thumbs"; do [ -d "$d" ] && find "$d" -type f -mtime +7 -exec sh -c \'if [ -x /usr/bin/trash ]; then /usr/bin/trash "$@"; else mkdir -p "$HOME/.Trash" && mv -f "$@" "$HOME/.Trash/"; fi\' _ {} +; done; true']).catch(() => {});
+    clean();
+    cx.timer.every(6 * 3600e3, () => clean());
+    this.load(cx, true);
+    cx.timer.every(3000, (cx) => { this.load(cx); this.flushWaitingBg(cx); });
+  }
+
+  // 对话视图里键盘焦点在这个面板上，focused().terminal 是空的：优先看选中的子对话，否则记住上一个看过的终端并校验仍存活。
+  target() {
+    const sub = shared("hualun.chatTarget");
+    if (sub?.addr) {
+      if (terminals().some((t) => t.address === sub.addr)) {
+        this.addr = sub.addr;
+        return this.addr;
+      }
+      setShared("hualun.chatTarget", null);
+    }
+    const f = focused();
+    const ps = panes();
+    if (f?.terminal) this.addr = f.terminal;
+    else if (!this.addr || !ps.some((p) => p.terminal === this.addr)) {
+      this.addr = ps.find((p) => p.terminal && p.focused)?.terminal ?? ps.find((p) => p.terminal)?.terminal ?? null;
+    }
+    // 告诉 hualun-agents「聊天窗正在看谁」：聊天视图里 focused() 认不出来，休眠和 ⌘1/2/3 拍板都靠这个
+    if (shared("hualun.chatViewAddr") !== this.addr) setShared("hualun.chatViewAddr", this.addr);
+    return this.addr;
+  }
+
+  // 上下文占比（给底部额度栏 hualun-quota 显示）：Claude Code 每次刷新状态栏，herdr-statusline 会把数据写进
+  // ~/.claude/herdr-quota/sessions/<会话号>.json，这里按对话的会话号去读，10 秒读一次。
+  // 先按对话程序的进程号读 ctx/pid-<进程号>.json（herdr-statusline 写的，Gemini 也有）；没有再按会话号读：
+  // 会话号先看终端标签 revive.session（herdr-session-label 或 Revive 插件贴的），没有就按前台进程号查 ~/.claude/sessions/<进程号>.json。
+  ctxOf(addr, cx) {
+    const k = addr && terminals().find((t) => t.address === addr);
+    if (!k) return null;
+    const pid = k.foreground?.pid ?? k.pid;
+    const key = `${k.labels?.["revive.session"] ?? ""}|${pid}`;
+    const c = (this.ctxCache ??= new Map()).get(key);
+    if (!c || Date.now() - c.at > 10000) {
+      this.ctxCache.set(key, { at: Date.now(), pct: c?.pct ?? null });
+      (async () => {
+        let sid = k.labels?.["revive.session"];
+        if (!sid && pid) sid = await readTextFile(`${home()}/.claude/sessions/${pid}.json`).then((x) => JSON.parse(x)?.sessionId).catch(() => null);
+        let pct = pid ? await readTextFile(`${home()}/.claude/herdr-quota/ctx/pid-${pid}.json`)
+          .then((x) => { const v = JSON.parse(x)?.pct; return typeof v === "number" ? Math.round(v) : null; }).catch(() => null) : null;
+        if (pct == null && sid && /^[A-Za-z0-9-]+$/.test(sid)) {
+          pct = await readTextFile(`${home()}/.claude/herdr-quota/sessions/${sid}.json`)
+            .then((x) => { const v = JSON.parse(x)?.context_window?.used_percentage; return typeof v === "number" ? Math.round(v) : null; }).catch(() => null);
+        }
+        if (pct !== c?.pct) { this.ctxCache.set(key, { at: Date.now(), pct }); cx.notify(); }
+      })();
+    }
+    return c?.pct ?? null;
+  }
+
+  saveDraft(addr = this.draftAddr || this.addr) {
+    if (!addr) return;
+    try {
+      const val = this.input.value();
+      if (val) localStorage.setItem(`chat.draft.${addr}`, val);
+      else localStorage.removeItem(`chat.draft.${addr}`);
+      if (this.pics.length) localStorage.setItem(`chat.pics.${addr}`, JSON.stringify(this.pics));
+      else localStorage.removeItem(`chat.pics.${addr}`);
+    } catch {}
+  }
+
+  switchDraft(nextAddr) {
+    if (!nextAddr || nextAddr === this.draftAddr) return;
+    if (this.draftAddr) this.saveDraft(this.draftAddr);
+    this.draftAddr = nextAddr;
+    this.previewPic = null;
+    try {
+      this.input.set_value(localStorage.getItem(`chat.draft.${nextAddr}`) || "");
+      const savedPics = JSON.parse(localStorage.getItem(`chat.pics.${nextAddr}`) ?? "[]");
+      this.pics = Array.isArray(savedPics) ? savedPics : [];
+    } catch {
+      this.input.set_value("");
+      this.pics = [];
+    }
+  }
+
+  load(cx, force) {
+    const grp = shared("hualun.group");
+    if (grp?.parent) return this.loadGroup(cx, grp, force);
+    const addr = this.target();
+    if (!addr) return;
+    const switched = addr !== this.shown;
+    if (addr !== this.draftAddr) this.switchDraft(addr);
+    if (!switched && this.busy && !force) return;
+    // 切换对话时优先 0ms 秒出内存缓存，再后台静默拉最新增量，绝不白屏卡顿。
+    if (switched) {
+      const hit = this.cache.get(addr);
+      this.shown = addr;
+      if (hit) {
+        this.stamp = hit.stamp;
+        this.title = hit.title;
+        this.agentLabel = hit.agentLabel;
+        this.isAgy = hit.isAgy;
+        this.msgs = hit.msgs;
+        this.activity = hit.activity;
+        this.note = hit.msgs.length ? "" : "还没有聊天记录。";
+        const pendingLen = (this.pendingByAddr.get(addr) || []).length;
+        if (hit.msgs.length || pendingLen) cx.timer.after(40, () => this.scroll.scroll_to_item(this.msgs.length + pendingLen));
+      } else {
+        this.msgs = [];
+        this.stamp = "";
+        this.note = "读取中…";
+      }
+    }
+    const myReq = ++this.reqId;
+    this.busy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const g = JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout);
+        if (myReq !== this.reqId) return;
+        const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
+        const st = String(g.status?.state ?? g.status ?? "").toLowerCase();
+        this.working = busyOf(g);
+        this.bgNote = bgOnly(g) ? `这一轮已经停下等你了，后台还挂着 ${bgCount(g)} 个任务（计时、渲染之类），消息可以直接发；想看它在跑什么，点右下「聊天记录 / 终端」。` : "";
+        const isAgy = /antigravity|agy|gemini/.test(app) || (g.argv ?? []).some((x) => x === "agy");
+        const isCodex = /codex/.test(app) || (g.argv ?? []).some((x) => x === "codex");
+        const sub = shared("hualun.chatTarget");
+        // DeepSeek 借 Claude Code 外壳跑，按启动命令里的 deepseek-code 认出来，别标成 Claude Code
+        const isDS = (g.argv ?? []).some((x) => /(^|\/)deepseek-code$/.test(String(x)));
+        // 接了 API 网关（侧栏插件按 Claude Code 设置认出来的），标网关的名字
+        this.agentLabel = isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
+        this.isAgy = isAgy;
+        this.isCodex = isCodex;
+        this.title = g.labels?.["qq.nick"] || (sub?.addr === addr && sub?.name) || String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "") || g.name || this.agentLabel;
+        // 好友 Bot：发言人显示 Bot 名字，不显示 Claude Code / Gemini（按昵称、标签页名去 friends.json 对）
+        const bot = await this.botNameOf(g);
+        if (bot) this.agentLabel = bot;
+        const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
+        let r;
+        if (isAgy) {
+          const pid = String(g.foreground?.pid ?? g.pid ?? "");
+          const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
+          const cms = String(g.created_ms ?? 0);
+          r = await exec("python3", [script, "agy", pid, cwd, cms]);
+        } else if (isCodex) {
+          const pid = String(g.foreground?.pid ?? g.pid ?? "");
+          const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
+          const cms = String(g.created_ms ?? 0);
+          r = await exec("python3", [script, "codex", pid, cwd, cms]);
+        } else {
+          const sid = g.labels?.["revive.session"];
+          if (!sid) { this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "这个对话还没有聊天记录（支持 Claude Code / Gemini(Antigravity) / Codex 对话），点右上角「终端」看原样。"; return; }
+          r = await exec("python3", [script, "claude", sid]);
+          // 复制老记录开的对话（--resume 老会话 --fork-session）：发第一句之前新记录文件还没写出来，先显示老的那份
+          const argv = g.argv ?? [];
+          const ri = argv.indexOf("--resume");
+          const from = ri >= 0 && argv.includes("--fork-session") ? argv[ri + 1] : "";
+          if (from && from !== sid) {
+            try { if (!(JSON.parse(r.stdout).msgs ?? []).length) r = await exec("python3", [script, "claude", from]); } catch {}
+          }
+        }
+        if (myReq !== this.reqId) return;
+        const data = JSON.parse(r.stdout);
+        const { stamp, msgs } = data;
+        this.activity = data.activity || "思考回复";
+        if (data.title) this.title = data.title;
+        const reconciled = this.reconcilePending(addr, msgs);
+        // 排队消息自动发：睡着了 / 正等拍板时不发，继续排着
+        this.asleep = asleepOf(g);
+        if (!this.working && !this.asleep && st !== "blocked") this.flushWaiting(cx, addr);
+        if (!force && !switched && !reconciled && stamp === this.stamp && addr === this.shown) return;
+        const grew = msgs.length !== this.msgs.length || switched || reconciled;
+        const stick = switched || this.isNearBottom();
+        this.stamp = stamp; this.shown = addr; this.msgs = msgs;
+        this.note = data.noread
+          ? "读不了 Codex 的聊天记录（会话是 zstd 压缩的）：在终端运行 brew install zstd，然后重开 Herdr。"
+          : (msgs.length ? "" : "还没有聊天记录。");
+        this.cache.set(addr, { stamp, title: this.title, agentLabel: this.agentLabel, isAgy: this.isAgy, msgs, activity: this.activity });
+        if (stick && (grew || force) && (msgs.length || (this.pendingByAddr.get(addr) || []).length)) {
+          this.pinBottom(cx);
+        }
+      } catch {
+        if (myReq === this.reqId && !this.msgs.length) this.note = "读不到这个对话的记录。";
+      } finally {
+        if (myReq === this.reqId) this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  loadGroup(cx, grp, force) {
+    const key = `grp:${grp.parent}`;
+    const switched = key !== this.shown;
+    if (key !== this.draftAddr) this.switchDraft(key);
+    if (!switched && this.busy && !force) return;
+    if (switched) {
+      const hit = this.cache.get(key);
+      this.shown = key;
+      this.title = grp.name || "QQ 群聊";
+      this.agentLabel = `${grp.members?.length ?? 0} 人群聊`;
+      if (hit) {
+        this.stamp = hit.stamp;
+        this.msgs = hit.msgs;
+        this.note = hit.msgs.length ? "" : "群里还没人发言，发一句开场吧~";
+      } else {
+        this.msgs = [];
+        this.stamp = "";
+        this.note = "正在汇聚全群消息…";
+      }
+    }
+    const myReq = ++this.reqId;
+    this.busy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const liveTerms = terminals().filter((t) => t.state === "live");
+        const kids = liveTerms.filter((t) => t.parent === grp.parent);
+        const membersMeta = [
+          { addr: grp.parent, name: grp.parentName || "群主", isParent: true },
+          ...kids.map((k) => ({ addr: k.address, name: k.name || k.program?.name || k.address, isParent: false })),
+        ];
+        const enriched = [];
+        const typing = [];
+        let detectedMode = grp.mode || "";
+        for (const m of membersMeta) {
+          try {
+            const gr = await exec("hc", ["get", m.addr, "--json"]);
+            const g = JSON.parse(gr.stdout);
+            const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
+            const st = String(g.status?.state ?? g.status ?? "").toLowerCase();
+            const isAgy = /antigravity|agy|gemini/.test(app) || (g.argv ?? []).some((x) => x === "agy");
+            const isCodex = /codex/.test(app) || (g.argv ?? []).some((x) => x === "codex");
+            const displayName = (!m.isParent && g.labels?.["qq.nick"]) ? g.labels["qq.nick"] : m.name;
+            if (!detectedMode && g.labels?.["qq.mode"]) detectedMode = g.labels["qq.mode"];
+            if (busyOf(g)) typing.push(displayName);
+            enriched.push({
+              addr: m.addr,
+              name: displayName,
+              isParent: m.isParent,
+              isAgy,
+              isCodex,
+              sid: g.labels?.["revive.session"] || "",
+              pid: String(g.foreground?.pid ?? g.pid ?? ""),
+              cwd: String(g.foreground?.cwd ?? g.cwd ?? ""),
+              created_ms: g.created_ms ?? 0,
+            });
+          } catch {}
+        }
+        if (myReq !== this.reqId) return;
+        this.groupMode = detectedMode;
+        // 顺手读取群主的任务清单（来自 hualun-agents/bin/scan.py 写的 hualun-desk.json）显示在群顶部「📌 群任务清单」
+        try {
+          const dtxt = await readTextFile(`${home()}/.claude/herdr-quota/hualun-desk.json`).catch(() => "");
+          const desk = dtxt ? JSON.parse(dtxt) : null;
+          const sess = (desk?.sessions ?? []).find((x) => x.terminal === grp.parent);
+          this.groupPlans = sess?.plans ?? [];
+        } catch { this.groupPlans = []; }
+        this.groupMembers = enriched;
+        this.groupMembersFor = grp.parent;   // 记下这份成员表是哪个群的，切群后旧表不能拿来发消息
+        this.working = typing.length > 0;
+        this.activity = typing.length ? `${typing.join("、")} 正在发言` : "";
+        this.title = grp.name || "QQ 群聊";
+        this.agentLabel = `${enriched.length} 人在线`;
+        const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
+        const r = await exec("python3", [script, "group", JSON.stringify(enriched)]);
+        if (myReq !== this.reqId) return;
+        const data = JSON.parse(r.stdout);
+        const { stamp, msgs } = data;
+        const reconciled = this.reconcilePending(key, msgs);
+        if (!force && !switched && !reconciled && stamp === this.stamp && key === this.shown) return;
+        const grew = msgs.length !== this.msgs.length || switched || reconciled;
+        const stick = switched || this.isNearBottom();
+        this.stamp = stamp; this.shown = key; this.msgs = msgs; this.note = msgs.length ? "" : "群里还没人发言，发一句开场吧~";
+        this.cache.set(key, { stamp, title: this.title, agentLabel: this.agentLabel, msgs, activity: this.activity });
+        if (stick && (grew || force) && msgs.length) {
+          const pinBottom = () => this.scroll.scroll_to_item(this.msgs.length);
+          pinBottom();
+          cx.timer.after(60, () => pinBottom());
+          cx.timer.after(220, () => pinBottom());
+        }
+      } catch {
+        if (myReq === this.reqId && !this.msgs.length) this.note = "暂时读不到群聊记录。";
+      } finally {
+        if (myReq === this.reqId) this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // 快捷命令：~/.claude/herdr-quota/quick-commands.json 里的 [{ id, name, cmd, cwd, once }]，点一下用 hc 后台开终端跑，不经过 AI；once 的直接跑完弹出结果。
+  quickName(q, i) { return `quick-${String(q.id || `q${i}`).toLowerCase().replace(/[^a-z0-9_-]+/g, "-")}`.slice(0, 32); }
+  toggleQuick(cx) {
+    this.quickOpen = !this.quickOpen;
+    if (this.quickOpen) { this.fontBar = false; this.emoji = false; }
+    cx.notify();
+    if (this.quickOpen) cx.spawn(async (cx) => { await this.loadQuick(); cx.notify(); });
+  }
+  async loadQuick() {
+    try {
+      const raw = await readTextFile(`${home()}/.claude/herdr-quota/quick-commands.json`).catch(() => null);
+      const list = raw ? JSON.parse(raw) : [];
+      this.quickList = Array.isArray(list) ? list.filter((q) => q && q.name && q.cmd) : [];
+    } catch { this.quickList = []; notify({ title: "快捷命令清单格式不对", level: "warning" }); }
+    try {
+      const ls = JSON.parse((await exec("hc", ["ls", "--json"])).stdout);
+      const ts = Array.isArray(ls) ? ls : (ls.terminals ?? []);
+      this.quickLive = new Map(ts.filter((t) => t.name?.startsWith("quick-") && t.state === "live").map((t) => [t.name, t.address]));
+    } catch { this.quickLive = new Map(); }
+  }
+  runQuick(q, i, cx) {
+    this.quickOpen = false;
+    cx.notify();
+    // 一次性的（"once": true，比如打开网站、查天气）：直接跑完，把输出弹出来，不开常驻终端
+    if (q.once) {
+      cx.spawn(async () => {
+        const cwd = String(q.cwd || "~").replace(/^~(?=\/|$)/, home());
+        const r = await exec("/bin/zsh", ["-lc", `cd ${JSON.stringify(cwd)} && ${q.cmd}`], { timeout: 30000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+        // 失败时把报错也弹出来，不然只看到「没成功」不知道为什么
+        const out = String((r.code ? (r.stderr || r.stdout) : r.stdout) ?? "").trim().slice(0, 400);
+        if (r.code) notify({ title: `「${q.name}」没成功`, body: out || undefined, level: "warning" });
+        else if (out) notify({ title: q.name, body: out });
+      });
+      return;
+    }
+    const name = this.quickName(q, i);
+    const live = this.quickLive?.get(name);
+    if (live) return run("terminal.peek", { terminal: live });
+    cx.spawn(async () => {
+      const cwd = String(q.cwd || "~").replace(/^~(?=\/|$)/, home());
+      const r = await exec("hc", ["run", "--bg", "--no-parent", "--json", "--name", name, "--cwd", cwd, "/bin/zsh", "-lc", q.cmd]).catch(() => ({ code: 1 }));
+      notify(r.code ? { title: `「${q.name}」没启动起来`, level: "warning" } : { title: `「${q.name}」已启动` });
+    });
+  }
+  stopQuick(q, i, cx) {
+    const addr = this.quickLive?.get(this.quickName(q, i));
+    if (!addr) return;
+    cx.spawn(async (cx) => {
+      await exec("hc", ["kill", addr]).catch(() => {});
+      await this.loadQuick();
+      notify({ title: `「${q.name}」已停止` });
+      cx.notify();
+    });
+  }
+
+  pickPic(cx) {
+    cx.spawn(async (cx) => {
+      const r = await exec("osascript", ["-e", 'POSIX path of (choose file of type {"public.image"} with prompt "选择要发给 AI 的图片")']);
+      const src = (r.stdout ?? "").trim();
+      if (r.code !== 0 || !src) return;
+      const dir = `${home()}/.config/herdr-app/mods/hualun-chat/paste`;
+      const name = `${Date.now()}.png`;
+      const dst = `${dir}/${name}`;
+      await exec("mkdir", ["-p", dir]);
+      // 转成小尺寸 PNG 存进 mod 目录，确保 GPUI 相对路径 image() 能稳定显示缩略图；发送仍附原始路径。
+      await exec("sips", ["-s", "format", "png", "-Z", "160", src, "--out", dst]).catch(() => {});
+      this.pics.push({ file: src, thumb: `mods/hualun-chat/paste/${name}` });
+      this.saveDraft();
+      cx.notify();
+    });
+  }
+
+  // 拖进聊天窗的文件：图片、视频跟粘贴的图一样排进待发栏（视频取第一帧当缩略图），发出去附原路径
+  dropFiles(cx, paths) {
+    const IMG = /\.(png|jpe?g|gif|webp|heic|heif|bmp|tiff?)$/i, VID = /\.(mp4|mov|m4v|avi|mkv|webm)$/i;
+    const files = (paths ?? []).filter((x) => IMG.test(x) || VID.test(x));
+    if (!files.length) return notify({ title: "只能拖图片或视频进来", level: "warning" });
+    const dir = `${home()}/.config/herdr-app/mods/hualun-chat/paste`;
+    cx.spawn(async (cx) => {
+      await exec("mkdir", ["-p", dir]);
+      for (const src of files) {
+        const name = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`;
+        const isVid = VID.test(src);
+        if (isVid) {
+          const tmp = `${dir}/ql-${name.slice(0, -4)}`;
+          await exec("qlmanage", ["-t", "-s", "160", "-o", tmp, src]).catch(() => {});
+          await exec("/bin/sh", ["-c", 'f=$(ls "$1"/*.png 2>/dev/null | head -1); [ -n "$f" ] && mv "$f" "$2"; rm -rf "$1"', "sh", tmp, `${dir}/${name}`]).catch(() => {});
+        } else {
+          await exec("sips", ["-s", "format", "png", "-Z", "160", src, "--out", `${dir}/${name}`]).catch(() => {});
+        }
+        this.pics.push({ file: src, thumb: `mods/hualun-chat/paste/${name}`, kind: isVid ? "视频" : "图片" });
+      }
+      this.saveDraft();
+      cx.notify();
+    });
+  }
+
+  // 抖动：让 Herdr 整个窗口左右晃几下（走系统「辅助功能」挪窗口，Herdr 自己没给挪窗口的接口）
+  shakeWindow() {
+    const as = 'tell application "System Events" to tell (first process whose name is "Herdr") to tell window 1\n'
+      + 'set {x, y} to position\n'
+      + 'repeat with d in {12, -12, 10, -10, 7, -7, 4, -4}\n'
+      + 'set position to {x + d, y}\n'
+      + 'delay 0.03\n'
+      + 'end repeat\n'
+      // 最后一下归位系统偶尔吞掉，窗口会越抖越偏，所以停一下再归位两次
+      + 'delay 0.05\nset position to {x, y}\ndelay 0.05\nset position to {x, y}\n'
+      + 'end tell';
+    exec("osascript", ["-e", as]).then((r) => {
+      if (r?.code) notify({ title: "窗口抖不动：" + String(r.stderr || r.stdout || r.code).slice(0, 120), level: "warning" });
+    }).catch((e) => notify({ title: "窗口抖不动：" + String(e?.message ?? e).slice(0, 120), level: "warning" }));
+  }
+
+  pastePic(cx) {
+    const dir = `${home()}/.config/herdr-app/mods/hualun-chat/paste`;
+    const name = `${Date.now()}.png`;
+    const file = `${dir}/${name}`;
+    cx.spawn(async (cx) => {
+      await exec("mkdir", ["-p", dir]);
+      const r = await exec("osascript", ["-e", `set f to POSIX file "${file}"`, "-e", "set d to the clipboard as «class PNGf»",
+        "-e", "set h to open for access f with write permission", "-e", "write d to h", "-e", "close access h"]);
+      if (r.code !== 0) {
+        // 兜底：若剪贴板里实际是文本（比如刚复制的代码块），直接读出文本插入输入框，不误报「不是图片」。
+        const tr = await exec("/bin/sh", ["-c", "LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 pbpaste"]).catch(() => ({ code: 1, stdout: "" }));
+        if (tr.code === 0 && tr.stdout) {
+          this.input.replace(tr.stdout);
+          this.saveDraft();
+          cx.notify();
+          return;
+        }
+        return notify({ title: "剪贴板里不是图片或文字", level: "warning" });
+      }
+      this.pics.push({ file, thumb: `mods/hualun-chat/paste/${name}` });
+      this.saveDraft();
+      cx.notify();
+    });
+  }
+
+  copyText(text, label = "已复制到剪贴板") {
+    if (!text) return;
+    // Herdr 子进程默认无 UTF-8 locale，必须显式设置 LANG/LC_ALL，否则 pbcopy 遇到中文会写坏剪贴板！
+    exec("/bin/sh", ["-c", 'printf "%s" "$1" | LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 pbcopy', "sh", text])
+      .then((r) => {
+        if (r.code !== 0) throw new Error(r.stderr || "pbcopy 失败");
+        notify({ title: label });
+      })
+      .catch(() => notify({ title: "复制失败", level: "warning" }));
+  }
+
+  // 聊天里下方已经渲染了图片/视频预览卡片时，把正文里对应的长路径自动藏掉，保持气泡干净。
+  stripMediaPaths(raw, media, isMe = false) {
+    let s = String(raw || "");
+    if (!s) return "";
+    const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const h = home();
+    for (const med of (media ?? [])) {
+      const f = med?.file;
+      if (!f) continue;
+      const variants = [f];
+      if (h && f.startsWith(h + "/")) variants.push("~" + f.slice(h.length));
+      const enc = encodeURI(f);
+      if (enc !== f) variants.push(enc);
+      for (const v of variants) {
+        const re = esc(v);
+        s = s.replace(new RegExp(`!?\\[[^\\]]*\\]\\((?:file://)?${re}\\)`, "g"), "");
+        s = s.replace(new RegExp(`[ \\t]*\\[(?:图片|视频)\\][ \\t]*\`?${re}\`?`, "g"), "");
+        s = s.replace(new RegExp(`\`(?:file://)?${re}\``, "g"), "");
+        s = s.replace(new RegExp(`(?:file://)?${re}`, "g"), "");
+      }
+    }
+    if (isMe) s = s.replace(/[ \t]*\[(?:图片|视频)\][ \t]*\/[^\s\n\r]+/g, "");
+    return s
+      .replace(/[（(]\s*[）)]/g, "")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  // 把 AI 消息拆成普通文本段和代码块段，让每个代码块自带右上角「📋 复制」按钮！
+  splitParts(text) {
+    if (!text) return [];
+    const parts = [];
+    const re = /```([^\n`]*)\n([\s\S]*?)```/g;
+    let last = 0, m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) {
+        const pre = text.slice(last, m.index).trim();
+        if (pre) parts.push({ type: "md", text: pre });
+      }
+      parts.push({ type: "code", lang: (m[1] || "text").trim(), code: m[2].replace(/\n$/, "") });
+      last = re.lastIndex;
+    }
+    if (last < text.length) {
+      const tail = text.slice(last).trim();
+      if (tail) parts.push({ type: "md", text: tail });
+    }
+    return parts;
+  }
+
+  // 判断当前滚动条是否停在底部附近（往上滑看历史时返回 false，避免后台刷消息强行拽回底部）。
+  isNearBottom() {
+    try {
+      const ch = this.scroll.content_size()?.height ?? 0;
+      const vh = this.scroll.viewport_size()?.height ?? 0;
+      const oy = this.scroll.offset()?.y ?? 0;
+      if (ch <= 0 || vh <= 0 || ch <= vh) return true;
+      return oy + vh >= ch - 48;
+    } catch {
+      return true;
+    }
+  }
+
+  pinBottom(cx) {
+    const scrollNow = () => {
+      const addr = this.shown || this.addr;
+      const pending = this.pendingByAddr.get(addr) || [];
+      const extra = this.working && !pending.length && this.msgs[this.msgs.length - 1]?.who === "me" ? 1 : 0;
+      const total = this.msgs.length + pending.length + extra;
+      if (total > 0) this.scroll.scroll_to_item(total);
+    };
+    scrollNow();
+    cx.timer.after(60, () => scrollNow());
+    cx.timer.after(220, () => scrollNow());
+  }
+
+  // 严格按会话隔离去重：结合尾部指纹对齐（兼容 30 轮满窗滑动），仅在真实历史新增用户消息中一对一消退乐观条目。
+  reconcilePending(addr, realMsgs) {
+    const queue = this.pendingByAddr.get(addr);
+    if (!queue || !queue.length) return false;
+    const realMe = (realMsgs || []).filter((m) => m.who === "me");
+    const used = new Set();
+    const kept = [];
+    let changed = false;
+    for (const item of queue) {
+      if (item.status === "waiting") {
+        kept.push(item);
+        continue;
+      }
+      const want = normMsg(item.text);
+      const start = findNewStart(realMe, item.baseMeCount, item.baseTail);
+      let matched = -1;
+      for (let k = start; k < realMe.length; k++) {
+        if (used.has(k)) continue;
+        const got = normMsg(realMe[k].text);
+        const textMatch = want.length > 0 && got.length > 0 && (got === want || got.includes(want) || want.includes(got));
+        const picMatch = item.pics.length > 0 && item.pics.every((pic) => got.includes(pic.file));
+        if (textMatch || picMatch) {
+          matched = k;
+          break;
+        }
+      }
+      if (matched !== -1) {
+        used.add(matched);
+        changed = true;
+      } else {
+        kept.push(item);
+      }
+    }
+    if (kept.length) this.pendingByAddr.set(addr, kept);
+    else this.pendingByAddr.delete(addr);
+    return changed;
+  }
+
+  dropPending(cx, addr, id) {
+    const queue = this.pendingByAddr.get(addr);
+    if (!queue) return;
+    const next = queue.filter((p) => p.id !== id);
+    if (next.length) this.pendingByAddr.set(addr, next);
+    else this.pendingByAddr.delete(addr);
+    cx.notify();
+  }
+
+  // 把撤回的消息文字（及贴图）放回底部输入框，像微信「撤回并重新编辑」。
+  restoreToInput(cx, rawText, explicitPics = null) {
+    let text = String(rawText ?? "");
+    const restoredPics = Array.isArray(explicitPics) ? explicitPics.map((p) => ({ file: p.file, thumb: p.thumb, kind: p.kind })) : [];
+    if (!explicitPics) {
+      const pastePrefix = `${home()}/.config/herdr-app/mods/hualun-chat/paste/`;
+      const keptLines = [];
+      for (const line of text.split("\n")) {
+        const m = /^\[图片\]\s+(.+)$/.exec(line.trim());
+        if (m && m[1].startsWith(pastePrefix)) {
+          const name = m[1].slice(pastePrefix.length);
+          if (name && !name.includes("/")) {
+            restoredPics.push({ file: m[1], thumb: `mods/hualun-chat/paste/${name}` });
+            continue;
+          }
+        }
+        keptLines.push(line);
+      }
+      text = keptLines.join("\n").trim();
+    }
+    const existing = this.input.value().trim();
+    const merged = existing ? (text ? `${text}\n${existing}` : existing) : text;
+    this.input.set_value(merged);
+    if (restoredPics.length) {
+      const seen = new Set(this.pics.map((p) => p.file));
+      for (const pic of restoredPics) {
+        if (!seen.has(pic.file)) { this.pics.push(pic); seen.add(pic.file); }
+      }
+    }
+    this.saveDraft();
+    cx.notify();
+  }
+
+  // 当前这个群的成员表；成员表还是别的群的（刚切群）或没加载完就返回 null。
+  membersOf(grp) {
+    return grp?.parent && this.groupMembersFor === grp.parent ? (this.groupMembers ?? []) : null;
+  }
+
+  // 立刻打断当前正在干活的 AI（向终端发 Esc）。
+  stopWorking(cx) {
+    const grp = shared("hualun.group");
+    const members = grp?.parent ? this.membersOf(grp) : null;
+    const addrs = grp?.parent
+      ? (members ?? [{ addr: grp.parent }]).map((m) => m.addr)
+      : [this.shown || this.addr].filter(Boolean);
+    if (!addrs.length) return;
+    cx.spawn(async (cx) => {
+      // 只给正在干活的发 Esc：对等拍板的按 Esc 等于点了「拒绝」，对空闲的按也没意义
+      let n = 0;
+      for (const a of addrs) {
+        if (await escIfWorking(a)) n++;
+      }
+      notify({ title: n ? "已打断当前回复" : "没有正在干活的，不用打断" });
+      cx.timer.after(500, (cx) => this.load(cx, true));
+      cx.timer.after(1500, (cx) => this.load(cx, true));
+    });
+  }
+
+  // 撤回尚在排队中/发送中的乐观消息：
+  // - 本地排队（waiting）：直接移出队列放回输入框，完全不碰终端、绝不打断正在跑的上一个任务；
+  // - 已发出（queued）：发 Esc 打断并放回输入框。
+  recallPending(cx, queueKey, pm) {
+    const wasWaiting = pm.status === "waiting";
+    const wasSent = pm.status === "queued";
+    pm.attempt = (pm.attempt || 0) + 1;
+    this.dropPending(cx, queueKey, pm.id);
+    if (wasSent && pm.addr) {
+      escIfWorking(pm.addr);
+      cx.timer.after(500, (cx) => this.load(cx, true));
+      cx.timer.after(1500, (cx) => this.load(cx, true));
+    }
+    this.restoreToInput(cx, pm.displayText || pm.text, pm.pics);
+    notify({ title: wasWaiting ? "已从排队撤回，上一个任务不受影响" : (wasSent ? "已打断并撤回，放回输入框了" : "已撤回，放回输入框了") });
+  }
+
+  // 把指定对话本地排队区（waiting）的第一条消息发出去（仅在当前无在途消息时触发）。
+  flushWaiting(cx, addr) {
+    const q = this.pendingByAddr.get(addr);
+    if (!q || !q.length) return;
+    if (q.some((p) => p.status === "sending" || p.status === "queued")) return;
+    const next = q.find((p) => p.status === "waiting");
+    if (!next) return;
+    const snap = this.snapshotBase(addr);
+    next.baseMeCount = snap.baseMeCount;
+    next.baseTail = snap.baseTail;
+    next.t = nowHM();
+    this.dispatchPending(cx, next, false);
+  }
+
+  // 切换到其他对话时，也替后台有本地排队消息的对话检查状态，一旦对方干完活就自动发出下一条。
+  flushWaitingBg(cx) {
+    for (const [key, q] of this.pendingByAddr.entries()) {
+      if (key === this.shown || key.startsWith("grp:")) continue;
+      if (!q.some((p) => p.status === "waiting")) continue;
+      if (q.some((p) => p.status === "sending" || p.status === "queued")) continue;
+      cx.spawn(async (cx) => {
+        try {
+          const gr = await exec("hc", ["get", key, "--json"]);
+          const g = JSON.parse(gr.stdout);
+          // 睡着了 / 正等拍板时不自动发，继续排着
+          if (!busyOf(g) && !asleepOf(g) && stateOf(g) !== "blocked") this.flushWaiting(cx, key);
+        } catch {}
+      });
+    }
+  }
+
+  // 撤回刚发出的最后一条消息：发 Esc 打断 AI，并把原文放回输入框以便修改重发。
+  recallSent(cx, addr, m) {
+    if (!addr || !m) return;
+    const wasWorking = this.working;
+    this.recalledKeys.add(`${addr}\u0000${meSig(m)}`);
+    if (wasWorking) escIfWorking(addr);
+    this.restoreToInput(cx, m.text, null);
+    notify({ title: wasWorking ? "已打断并撤回，放回输入框了" : "已放回输入框，改完可直接重发" });
+    cx.timer.after(500, (cx) => this.load(cx, true));
+    cx.timer.after(1500, (cx) => this.load(cx, true));
+  }
+
+  snapshotBase(addr) {
+    const targetMsgs = addr === this.shown ? this.msgs : (this.cache.get(addr)?.msgs || []);
+    const realMe = targetMsgs.filter((m) => m.who === "me");
+    return { baseMeCount: realMe.length, baseTail: realMe.slice(-5).map(meSig) };
+  }
+
+  dispatchPending(cx, item, isRetry = false) {
+    if (isRetry && item.status === "sending") return;
+    if (isRetry) {
+      const snap = this.snapshotBase(item.queueKey || item.addr);
+      item.baseMeCount = snap.baseMeCount;
+      item.baseTail = snap.baseTail;
+      item.t = nowHM();
+    }
+    const attempt = (item.attempt = (item.attempt || 0) + 1);
+    item.status = this.working && item.addr === this.addr ? "queued" : "sending";
+    item.error = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        // 若目标终端刚重启恢复、尚未就绪（status 为 null），先最多等 4 秒等其完成初始化再贴入，避免输入被吞。
+        let baseTurn = null;
+        let baseStatusMs = null;
+        let lastG = null;
+        for (let w = 0; w < 8; w++) {
+          if (item.attempt !== attempt) return;
+          try {
+            const gr = await exec("hc", ["get", item.addr, "--json"]);
+            if (gr.code !== 0) throw new Error(gr.stderr || gr.stdout || "not_found");
+            const g = JSON.parse(gr.stdout);
+            lastG = g;
+            if (typeof g.turn === "number") baseTurn = g.turn;
+            if (typeof g.status_ms === "number") baseStatusMs = g.status_ms;
+            if (g.status != null) break;
+          } catch (e) { if (/not_found|no terminal/i.test(String(e?.message ?? e))) throw e; break; }
+          await new Promise((res) => cx.timer.after(500, () => res()));
+        }
+        if (item.attempt !== attempt) return;
+        // 等了 4 秒前台还是裸 shell：它已经睡了（/exit 了），绝不能把字打进 zsh 当命令执行
+        if (lastG && asleepOf(lastG)) throw new Error("__asleep__");
+        const r = await exec("hc", ["send", ...(authBlocked(lastG) ? ["--force"] : []), item.addr, item.text]);
+        if (r.code !== 0) throw new Error(r.stderr || "发送失败");
+        if (item.attempt !== attempt) return;
+        if (item.status === "sending") item.status = "queued";
+        if (String(item.queueKey || "").startsWith("grp:") && item.queueKey !== `grp:${item.addr}`) {
+          this.dropPending(cx, item.queueKey, item.id);
+          return;
+        }
+        cx.notify();
+        // Antigravity(agy) TUI 偶尔会吞掉 bracketed paste 紧跟的回车，350ms 后若仍未进入 working 就补敲一次 Enter。
+        if (item.isAgyTarget) {
+          cx.timer.after(350, (cx) => {
+            cx.spawn(async () => {
+              try {
+                const gr = await exec("hc", ["get", item.addr, "--json"]);
+                const g = JSON.parse(gr.stdout);
+                // 只在 idle（字贴进去了但回车被吞）时补敲；等拍板时按回车会替用户选了弹窗默认项
+                if (stateOf(g) === "idle") await exec("hc", ["keys", item.addr, "enter"]);
+              } catch {}
+            });
+          });
+        }
+        cx.timer.after(700, (cx) => this.load(cx, true));
+        cx.timer.after(1800, (cx) => this.load(cx, true));
+        // 12 秒看门狗：若消息仍未写入真实记录，且对方既没在忙（working）也没进入新一轮（turn 未增加），说明被终端吞掉了，转为可一键「重试」。
+        cx.timer.after(12000, (cx) => {
+          // 群聊里的气泡存在 grp:群主 这个 key 下，要按 queueKey 找
+          const q = this.pendingByAddr.get(item.queueKey || item.addr) || [];
+          const still = q.find((p) => p.id === item.id);
+          if (!still || still.attempt !== attempt || still.status === "failed") return;
+          cx.spawn(async (cx) => {
+            try {
+              const gr = await exec("hc", ["get", item.addr, "--json"]);
+              const g = JSON.parse(gr.stdout);
+              const st = String(g.status?.state ?? g.status ?? "").toLowerCase();
+              if (st === "working") return;
+              const turnAdvanced = typeof baseTurn === "number" && typeof g.turn === "number" && g.turn > baseTurn;
+              const statusAdvanced = typeof baseStatusMs === "number" && typeof g.status_ms === "number" && g.status_ms > baseStatusMs;
+              if (turnAdvanced || statusAdvanced) {
+                if (item.addr === this.shown) this.load(cx, true);
+                return;
+              }
+            } catch {}
+            const q2 = this.pendingByAddr.get(item.queueKey || item.addr) || [];
+            const still2 = q2.find((p) => p.id === item.id);
+            if (!still2 || still2.attempt !== attempt || still2.status === "failed") return;
+            still2.status = "failed";
+            still2.error = "对方似乎没收到（可能刚唤醒时被吞了），点「重试」补发";
+            cx.notify();
+          });
+        });
+      } catch (e) {
+        item.status = "failed";
+        const raw = String(e?.message ?? e);
+        // 报错一律给人话，原文只放进悬停提示，不糊屏幕上
+        item.error = raw === "__asleep__" ? ASLEEP : hcErr(raw);
+        item.errRaw = raw === "__asleep__" ? "" : raw.slice(0, 300);
+        notify({ title: "没发出去", body: item.error, level: "warning" });
+        cx.notify();
+      }
+    });
+  }
+
+  // /btw：不排队、不打断，直接贴进终端；每秒读一次屏幕，等小框答完把回答抓回来，再按 Esc 关掉小框。
+  askBtw(cx, addr, q) {
+    const item = { q, a: "", t: nowHM(), status: "asking" };
+    this.btwByAddr.set(addr, item);
+    this.pinBottom(cx);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        // Bot 正弹着选择题卡片等用户点时，打字会被当成回答卡片，hc 会拦下；先查一下，给句人话
+        const waitingCard = "它正弹着选择题卡片等你拍板，先把卡片点完再顺便问";
+        try {
+          const g = JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout);
+          if (String(g.status?.state ?? "") === "blocked" && !authBlocked(g)) throw new Error(waitingCard);
+          if (asleepOf(g)) throw new Error(ASLEEP);
+        } catch (e) { if ([waitingCard, ASLEEP].includes(String(e?.message))) throw e; }
+        const r = await exec("hc", ["send", ...(await forceIfAuth(addr)), addr, `/btw ${q}`]);
+        if (r.code !== 0) throw new Error(/blocked|dialog/.test(`${r.stderr}${r.stdout}`) ? waitingCard : "没发出去，去终端里看看");
+        for (let k = 0; k < 120; k++) {
+          await new Promise((res) => cx.timer.after(1000, () => res()));
+          if (this.btwByAddr.get(addr) !== item) return;
+          const rd = await exec("hc", ["read", addr]);
+          const got = parseBtw(rd.stdout, q);
+          if (got?.done) {
+            item.a = got.text || "（没抓到回答内容，去终端里看看）";
+            item.status = "done";
+            this.pinBottom(cx);
+            cx.notify();
+            // 小框还开着才按 Esc，免得误按到正在干活的 Bot 身上把它打断
+            const rd2 = await exec("hc", ["read", addr]);
+            if (/Esc to close/.test(String(rd2.stdout || "").split("\n").slice(-20).join("\n"))) await exec("hc", ["keys", addr, "esc"]);
+            return;
+          }
+        }
+        item.status = "failed";
+        item.a = "等了两分钟没等到回答，去终端里看看";
+        cx.notify();
+      } catch (e) {
+        item.status = "failed";
+        item.a = String(e?.message ?? e).slice(0, 120);
+        cx.notify();
+      }
+    });
+  }
+
+  // 读好友名单（一分钟内用缓存），按昵称 / 标签页名 / 标题找这个对话是哪个 Bot
+  async botNameOf(g) {
+    if (!this.friendsAt || Date.now() - this.friendsAt > 60000) {
+      try { this.friendList = JSON.parse(await readTextFile(`${home()}/.claude/herdr-quota/friends.json`)).friends ?? []; } catch { this.friendList = this.friendList ?? []; }
+      this.friendsAt = Date.now();
+    }
+    const tab = spaces().flatMap((x) => x.tabs).find((tb) => tb.id === g.labels?.["herdr.tab"]);
+    const cands = [g.labels?.["qq.nick"], tab?.named ? tab.name : "", g.title, g.name].map((x) => String(x || "").trim()).filter(Boolean);
+    // 好友改过名（换了前缀）时整名对不上，就比「·」后面的核心名，去掉 ★ 丶 灬 这类装饰符号
+    const core = (x) => String(x).split("·").pop().replace(/[^\p{L}\p{N}]/gu, "").replace(/[丶灬ゞヤ]/g, "");
+    const list = this.friendList ?? [];
+    const hit = list.find((f) => f?.name && cands.some((c) => c === f.name || c.includes(f.name)))
+      || list.find((f) => f?.name && core(f.name).length >= 3 && cands.some((c) => core(c) === core(f.name)));
+    if (!hit) return "";
+    // 同一个 Bot 开了好几个时标签名是「2号·Bot本名」，保留编号好区分；本名部分用好友名单里的现名
+    const num = /^\s*(\d+\s*号)\s*·/.exec(tab?.named ? tab.name : "")?.[1];
+    return num ? `${num.replace(/\s+/g, "")}·${hit.name}` : hit.name;
+  }
+
+  send(cx, raw) {
+    const grp = shared("hualun.group");
+    let text = (raw ?? this.input.value()).trim();
+    const usePics = raw == null && this.pics.length > 0;
+    if ((!text && !usePics) || (!grp?.parent && !this.addr)) return;
+    if (!grp?.parent && /^(\/btw(\s|$)|顺便问[：:\s])/.test(text)) {
+      const q = text.replace(/^(\/btw|顺便问)[：:\s]*/, "").trim();
+      if (!q) return notify({ title: "在「顺便问：」后面写上要问的话", level: "warning" });
+      if (this.isAgy) return notify({ title: "Gemini 不支持顺便问，只有 Claude 的对话能用", level: "warning" });
+      if (raw == null) { this.input.set_value(""); this.saveDraft(); }
+      this.askBtw(cx, this.addr, q);
+      return;
+    }
+    let to = grp?.parent || this.addr;
+    let isAgyTarget = Boolean(this.isAgy);
+    let targetLabel = "";
+    if (grp?.parent) {
+      // 成员表必须是「当前这个群」的；切群后、刚打开群还没加载完时不发，输入框也不清空，免得发错群或丢消息
+      const members = this.membersOf(grp);
+      if (!members || !members.length) return notify({ title: "群成员还在加载，等一两秒再发", level: "warning" });
+      // 支持 @全体成员：一键广播给群里全部 Agent！
+      if (/^@全体成员\b/.test(text)) {
+        const body = text.replace(/^@全体成员\s*/, "").trim();
+        if (!body && !usePics) return notify({ title: "请在 @全体成员 后面写要说的话", level: "warning" });
+        const finalMsg = usePics ? [body, ...this.pics.map((p) => `[${p.kind || "图片"}] ${p.file}`)].filter(Boolean).join("\n") : body;
+        if (usePics) { this.pics = []; this.previewPic = null; this.saveDraft(); }
+        if (raw == null) { this.input.set_value(""); this.saveDraft(); }
+        cx.spawn(async (cx) => {
+          let ok = 0;
+          const fails = [];   // [名字：原因]
+          for (const m of members) {
+            try {
+              const why = await whyCantSend(m.addr);
+              if (why) { fails.push(`${m.name}：${why}`); continue; }
+              const r = await exec("hc", ["send", ...(await forceIfAuth(m.addr)), m.addr, finalMsg]);
+              if (r.code === 0) {
+                ok++;
+                if (m.isAgy) {
+                  cx.timer.after(350, (cx) => cx.spawn(async () => {
+                    try {
+                      const gr = await exec("hc", ["get", m.addr, "--json"]);
+                      // 只在 idle 时补敲回车；等拍板时按回车会替用户选了弹窗默认项
+                      if (stateOf(JSON.parse(gr.stdout)) === "idle") await exec("hc", ["keys", m.addr, "enter"]);
+                    } catch {}
+                  }));
+                }
+              } else fails.push(`${m.name}：${hcErr(r.stderr || r.stdout)}`);
+            } catch (e) { fails.push(`${m.name}：${hcErr(e?.message ?? e)}`); }
+          }
+          if (fails.length) notify({ title: `广播：${ok}/${members.length} 位收到`, body: fails.join("\n"), level: "warning" });
+          else notify({ title: `已向全体成员（${ok}/${members.length}）广播` });
+          cx.timer.after(800, (cx) => this.load(cx, true));
+        });
+        cx.notify();
+        return;
+      }
+      const atM = /^@([^\s]+)\s*([\s\S]*)$/.exec(text);
+      if (atM) {
+        const hit = members.find((m) => m.name.toLowerCase() === atM[1].toLowerCase() || m.addr.toLowerCase() === atM[1].toLowerCase());
+        if (hit) {
+          to = hit.addr;
+          isAgyTarget = Boolean(hit.isAgy);
+          targetLabel = hit.name;
+          text = atM[2].trim();
+          if (!text && !usePics) return notify({ title: `请在 @${hit.name} 后面写要说的话`, level: "warning" });
+        }
+      } else {
+        const host = members.find((m) => m.isParent);
+        if (host) isAgyTarget = Boolean(host.isAgy);
+      }
+    } else if (/^@gemini\b/i.test(text)) {
+      const g = terminals().find((k) => k.parent === this.addr && k.state === "live" && /gemini/i.test(k.name ?? ""));
+      if (!g) return notify({ title: "这个对话下面没有 Gemini 子对话", level: "warning" });
+      to = g.address;
+      isAgyTarget = true;
+      targetLabel = "Gemini 子对话";
+      text = text.replace(/^@gemini\s*/i, "").trim();
+      if (!text && !usePics) return notify({ title: "请在 @gemini 后面写要发的内容", level: "warning" });
+    }
+    // 单聊对象已经睡着（/exit 退回 zsh）：不发，免得字被打进 zsh 当命令；输入框原样保留
+    if (!grp?.parent && to === this.addr && this.asleep && this.shown === this.addr) return notify({ title: ASLEEP, level: "warning" });
+    const displayText = text;
+    const sentPics = usePics ? this.pics.map((p) => ({ file: p.file, thumb: p.thumb, kind: p.kind })) : [];
+    if (usePics) {
+      text = [text, ...sentPics.map((p) => `[${p.kind || "图片"}] ${p.file}`)].filter(Boolean).join("\n");
+      this.pics = [];
+      this.previewPic = null;
+      this.saveDraft();
+    }
+    const queueKey = grp?.parent ? `grp:${grp.parent}` : to;
+    const queue = this.pendingByAddr.get(queueKey) || [];
+    const hasBusyPending = queue.some((p) => p.status !== "failed");
+    const shouldWait = !grp?.parent && to === this.addr && (this.working || hasBusyPending);
+    const { baseMeCount, baseTail } = this.snapshotBase(queueKey);
+    const item = {
+      id: ++this.pendingSeq,
+      addr: to,
+      queueKey,
+      who: "me",
+      t: nowHM(),
+      text,
+      displayText,
+      pics: sentPics,
+      baseMeCount,
+      baseTail,
+      status: shouldWait ? "waiting" : "sending",
+      error: "",
+      isAgyTarget,
+    };
+    queue.push(item);
+    this.pendingByAddr.set(queueKey, queue);
+    if (raw == null) { this.input.set_value(""); this.saveDraft(); }
+    if (queueKey === (this.shown || this.addr)) this.pinBottom(cx);
+    else if (targetLabel) notify({ title: `已发给 ${targetLabel}` });
+    if (shouldWait) cx.notify();
+    else this.dispatchPending(cx, item);
+  }
+
+  render(cx) {
+    const grp = shared("hualun.group");
+    const wantKey = grp?.parent ? `grp:${grp.parent}` : this.target();
+    if (wantKey && wantKey !== this.shown) this.load(cx, true);
+    const pal = qqPal();
+    const txtColor = pal.dark ? pal.text : this.color;
+    // 字色/加粗变了就换个 id，让文字控件按新样式重建（不换 id 它会沿用旧颜色）
+    const sk = `${txtColor}${this.bold ? "b" : ""}`;
+    // 默认字体没有粗体，**加粗** 不显示；指定苹方后粗体才出来
+    const hist = v_flex().id("chat-hist").font_family("PingFang SC").flex_1().min_h(0).mx(8).mt(6).px(16).py(12).gap(12)
+      .bg(pal.msgBg).border_1().border_color(pal.border).overflow_y_scrollbar().track_scroll(this.scroll);
+    const dotStr = ".".repeat(this.dots + 1);
+    const lastIdx = this.msgs.length - 1;
+    let lastMeIdx = -1;
+    for (let k = lastIdx; k >= 0; k--) {
+      if (this.msgs[k]?.who === "me") { lastMeIdx = k; break; }
+    }
+    const curAddr = this.shown || this.addr;
+    const pending = this.pendingByAddr.get(curAddr) || [];
+    const btw = !grp?.parent ? this.btwByAddr.get(curAddr) : null;
+    const hasAny = this.msgs.length > 0 || pending.length > 0 || Boolean(btw);
+    const body = hasAny
+      ? hist.children([...this.msgs.map((m, i) => {
+        const isLiveAi = !grp?.parent && this.working && i === lastIdx && m.who === "ai";
+        const aiDisplay = m.who === "ai" && m.text ? this.stripMediaPaths(m.text, m.media, false) : "";
+        const parts = m.who === "ai" && aiDisplay ? this.splitParts(aiDisplay) : [];
+        const senderTitle = m.sender
+          ? `${m.sender} ${m.t}`
+          : (m.who === "me" ? `${CALL} ${m.t}` : (this.agentLabel && this.agentLabel === this.title ? `${this.agentLabel} ${m.t}` : `${this.agentLabel || "AI"}（${this.title}） ${m.t}`));
+        const senderColor = m.color || (m.who === "me" ? pal.meColor : pal.aiColor);
+        const isGroupView = Boolean(grp?.parent);
+        const isRecalled = !isGroupView && m.who === "me" && this.recalledKeys.has(`${curAddr}\u0000${meSig(m)}`);
+        const canRecall = !isGroupView && m.who === "me" && !m.relay && i === lastMeIdx && pending.length === 0;
+        const meDisplay = m.who === "me" ? this.stripMediaPaths(m.text, m.media, true) : "";
+        return v_flex().gap(3)
+          .when(isGroupView && i > 0, (el) => el.pt(8).border_t(1).border_color(pal.dark ? pal.border : "#e6f0fa"))
+          .child(h_flex().gap(6).items_center()
+            .when(isGroupView && Boolean(m.badge), (el) => el.child(div().px(5).h(16).flex().items_center().rounded(3)
+              .bg(m.who === "me" ? "#e6f7ec" : skc("#eef5fc")).border_1().border_color(senderColor + "55")
+              .text_size(10).font_semibold().text_color(senderColor).child(m.badge)))
+            .child(div().text_size(12.5).font_semibold().text_color(senderColor).child(senderTitle))
+            .when(isRecalled, (el) => el.child(div().text_size(10.5).text_color("#8aa0b5").child("已打断")))
+            .when(canRecall, (el) => el.child(div().id(`rc-msg-${i}`).px(5).h(17).flex().items_center().rounded(3).cursor_pointer()
+              .text_size(10.5).text_color(skc("#6f8aa4")).hover((s) => s.bg(skc("#eef5fc")).text_color(skc("#175599")))
+              .tooltip("打断并把这条放回输入框重编")
+              .on_click((_e, cx) => this.recallSent(cx, curAddr, m)).child("撤回"))))
+          .when(isLiveAi, (el) => el.child(h_flex().gap(6).items_center().text_size(11.5)
+            .child(div().font_semibold().text_color(skc("#2475c9")).child(`正在输入中${dotStr}`))
+            .child(div().text_color(skc("#6f8aa4")).child(`（正在${this.activity || "思考回复"}${m.tools > 0 ? ` · 已用 ${m.tools} 次工具` : ""}）`))))
+          .when(!isLiveAi && m.who === "ai" && m.tools > 0, (el) => el.child(div().text_size(11).text_color("#7d93a8").child(`用了 ${m.tools} 次工具`)))
+          .when(m.who === "me" && Boolean(meDisplay), (el) => el.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
+            .child(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}`, meDisplay).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(true).raw_html(false))))
+          .when(m.who === "ai" && parts.length > 0, (el) => el.child(v_flex().pl(14).gap(6).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
+            .children(parts.map((pt, j) => pt.type === "code"
+              ? v_flex().rounded(5).border_1().border_color(pal.codeBorder).bg(pal.codeBg).overflow_hidden()
+                  .child(h_flex().px(10).h(26).items_center().justify_between().bg(pal.codeHead).border_b(1).border_color(pal.codeBorder)
+                    .child(div().text_size(11).text_color(pal.headSub).child(pt.lang || "code"))
+                    .child(div().id(`cp-${i}-${j}`).px(8).h(19).flex().items_center().rounded(3).cursor_pointer()
+                      .border_1().border_color(pal.btnBorder).bg(pal.msgBg).text_size(11).font_semibold().text_color(pal.btnText)
+                      .hover((s) => s.bg(pal.primary).text_color("#ffffff"))
+                      .on_click(() => this.copyText(pt.code, "已复制到剪贴板"))
+                      .child("📋 复制")))
+                  .child(div().px(10).py(8).text_size(Math.max(11.5, this.size - 0.5)).text_color(pal.text)
+                    .child(TextView.markdown(`cc-${sk}-${this.shown || "c"}-${i}-${j}`, pt.code).text_color(pal.text).selectable(true).raw_html(false)))
+              : ((mk) => withMarks(TextView.markdown(`cm-${sk}-${this.shown || "c"}-${i}-${j}`, mk.text).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(true).raw_html(true), mk.ranges))(markU(pt.text))))))
+          .when((m.media?.length ?? 0) > 0, (el) => el.child(h_flex().pl(14).pt(4).gap(8).flex_wrap()
+            .children(m.media.map((med, j) => med.kind === "video"
+              ? v_flex().id(`med-${this.shown || "c"}-${i}-${j}`).w(184).rounded(6).overflow_hidden()
+                  .border_1().border_color(skc("#7aaed8")).bg("#0f172a").cursor_pointer()
+                  .hover((s) => s.border_color(skc("#2475c9")).opacity(0.92))
+                  .tooltip(`点击播放视频：${med.name}`)
+                  .on_click(() => exec("open", [med.file]).catch(() => {}))
+                  .child(div().relative().w_full().h(104).flex().items_center().justify_center().bg("#111827")
+                    .when(Boolean(med.thumb), (b) => b.child(image(med.thumb).w_full().h(104)))
+                    .child(div().absolute().size(34).rounded(17).bg("#00000088").border_1().border_color("#ffffffcc")
+                      .flex().items_center().justify_center().text_size(14).text_color("#ffffff").child("▶")))
+                  .child(h_flex().px(7).h(22).items_center().gap(4).bg(pal.dark ? pal.codeHead : "#eef6ff").border_t(1).border_color(skc("#b5d4f0"))
+                    .child(div().text_size(10.5).text_color(skc("#14365a")).truncate().child(med.name)))
+              : div().id(`med-${this.shown || "c"}-${i}-${j}`).rounded(6).overflow_hidden()
+                  .border_1().border_color(skc("#9cc3e6")).bg(skc("#f3f8fd")).cursor_pointer()
+                  .hover((s) => s.border_color(skc("#2475c9")).opacity(0.92))
+                  .tooltip(`点击查看原图：${med.name}`)
+                  .on_click(() => exec("open", [med.file]).catch(() => {}))
+                  .when(Boolean(med.thumb), (b) => b.child(image(med.thumb).h(128)))
+                  .when(!med.thumb, (b) => b.child(div().px(8).py(6).text_size(11.5).text_color(skc("#14365a")).child(`🖼 ${med.name}`)))))));
+      }),
+        // 群聊模式有成员正在发言时，或单聊刚发完消息 AI 还没产生条目时，显示实时动态提示
+        ...(grp?.parent && this.working && this.activity
+          ? [h_flex().pt(2).gap(6).items_center().text_size(11.5)
+              .child(div().font_semibold().text_color(skc("#2475c9")).child(`${this.activity}${dotStr}`))]
+          : (!grp?.parent && this.working && !pending.length && this.msgs[lastIdx]?.who === "me"
+            ? [v_flex().gap(3)
+                .child(div().text_size(12.5).font_semibold().text_color(skc("#0b5cb8")).child(`${this.agentLabel || "AI"}（${this.title}）`))
+                .child(h_flex().gap(6).items_center().text_size(11.5)
+                  .child(div().font_semibold().text_color(skc("#2475c9")).child(`正在输入中${dotStr}`))
+                  .child(div().text_color(skc("#6f8aa4")).child(`（正在${this.activity || "思考回复"}）`)))]
+            : [])),
+        ...(!grp?.parent && this.bgNote
+          ? [div().pt(2).text_size(11.5).text_color("#8a5a00").child(`⏳ ${this.bgNote}`)]
+          : []),
+        // 乐观上屏的待确认消息（按会话隔离：AI 干活中显示「排队中…」，失败标红并可重试/移除）
+        ...pending.map((pm) => {
+          const isFailed = pm.status === "failed";
+          const isWaiting = pm.status === "waiting";
+          const statusLabel = isFailed
+            ? "发送失败"
+            : isWaiting
+              ? "排队中（等当前任务完自动发）"
+              : pm.status === "sending"
+                ? "发送中…"
+                : "已发送，等待处理…";
+          return v_flex().gap(4).opacity(isFailed ? 1 : 0.88)
+            .child(h_flex().gap(8).items_center()
+              .child(div().text_size(12.5).font_semibold().text_color(isFailed ? "#c9382e" : pal.meColor).child(`${CALL} ${pm.t}`))
+              .child(div().text_size(11).text_color(isFailed ? "#c9382e" : "#7d93a8").child(statusLabel))
+              .when(isWaiting, (el) => el.child(div().id(`pm-rush-${pm.id}`).px(6).h(17).flex().items_center().rounded(3).cursor_pointer()
+                .border_1().border_color(skc("#4b8bc5")).bg(skc("#f3f9ff")).text_size(10.5).text_color(skc("#175599"))
+                .hover((s) => s.bg(skc("#2475c9")).text_color("#ffffff"))
+                .tooltip("不等当前任务完成，立刻发给 AI 插话")
+                .on_click((_e, cx) => this.dispatchPending(cx, pm, true)).child("插队发")))
+              .when(!isFailed, (el) => el.child(div().id(`pm-recall-${pm.id}`).px(5).h(17).flex().items_center().rounded(3).cursor_pointer()
+                .text_size(10.5).text_color(skc("#6f8aa4")).hover((s) => s.bg(skc("#eef5fc")).text_color(skc("#175599")))
+                .tooltip(isWaiting ? "从排队撤回并放回输入框（不打断当前任务）" : "打断并撤回放回输入框")
+                .on_click((_e, cx) => this.recallPending(cx, curAddr, pm)).child("撤回")))
+              .when(isFailed, (el) => el
+                .child(div().id(`pm-retry-${pm.id}`).px(6).h(18).flex().items_center().rounded(3).cursor_pointer()
+                  .border_1().border_color("#c9382e").bg("#fff5f5").text_size(10.5).text_color("#c9382e")
+                  .hover((s) => s.bg("#c9382e").text_color("#ffffff"))
+                  .on_click((_e, cx) => this.dispatchPending(cx, pm, true)).child("重试"))
+                .child(div().id(`pm-drop-${pm.id}`).px(5).h(18).flex().items_center().rounded(3).cursor_pointer()
+                  .text_size(10.5).text_color("#7d93a8").hover((s) => s.bg("#f0f4f8").text_color(skc("#14365a")))
+                  .on_click((_e, cx) => this.dropPending(cx, pm.queueKey || pm.addr, pm.id)).child("移除"))))
+            .when(pm.pics.length > 0, (el) => el.child(h_flex().pl(14).gap(6).flex_wrap()
+              .children(pm.pics.map((pic, j) => div().id(`pm-pic-${pm.id}-${j}`).size(64).rounded(4).overflow_hidden()
+                .border_1().border_color(skc("#9cc3e6")).bg(skc("#f3f8fd")).cursor_pointer().tooltip("点击打开原图")
+                .on_click(() => exec("open", [pic.file]).catch(() => {}))
+                .child(image(pic.thumb).size(64))))))
+            .when(Boolean(pm.displayText), (el) => el.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
+              .child(TextView.markdown(`pm-${sk}-${pm.id}`, pm.displayText).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(true).raw_html(false))))
+            .when(isFailed && Boolean(pm.error), (el) => el.child(div().id(`pm-err-${pm.id}`).pl(14).text_size(11).text_color("#c9382e")
+              .when(Boolean(pm.errRaw), (d) => d.tooltip(`原始报错：${pm.errRaw}`)).child(pm.error)));
+        }),
+        ...(btw ? [v_flex().gap(4).p(8).rounded(6).bg(pal.dark ? pal.codeBg : "#f4f6f8").border_1().border_color(pal.dark ? pal.codeBorder : "#d5dde6")
+          .child(h_flex().gap(6).items_center().text_size(11.5)
+            .child(div().font_semibold().text_color(skc("#6f8aa4")).child(`顺便问一句 ${btw.t}`))
+            .child(div().flex_1())
+            .child(div().id("btw-x").px(5).h(17).flex().items_center().rounded(3).cursor_pointer().text_size(10.5).text_color(skc("#6f8aa4"))
+              .hover((st) => st.bg("#e6eef6").text_color(skc("#175599")))
+              .on_click((_e, cx) => { this.btwByAddr.delete(curAddr); cx.notify(); }).child("关掉")))
+          .child(div().text_size(Math.max(11.5, this.size - 1)).text_color(skc("#5b7898")).child(btw.q))
+          .child(btw.status === "asking"
+            ? div().text_size(11.5).text_color(skc("#2475c9")).child(`正在回答${dotStr}`)
+            : div().text_size(this.size).text_color(btw.status === "failed" ? "#c9382e" : txtColor)
+              .child(TextView.markdown(`btw-${sk}-${btw.t}-${btw.status}`, btw.a).text_color(btw.status === "failed" ? "#c9382e" : txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(true).raw_html(false)))] : []),
+        div().h(1)])
+      : hist.child(div().text_size(12.5).text_color(skc("#6f8aa4")).child(this.note));
+    const sub = !grp?.parent ? shared("hualun.chatTarget") : null;
+    const p = panes().find((x) => x.terminal === (grp?.parent || sub?.parent || this.addr));
+    const sp = p && spaces().find((x) => x.tabs.some((tb) => tb.id === p.tab));
+    // 上下文占比交给底栏（hualun-quota）显示
+    const ctx = this.ctxOf(grp?.parent || sub?.addr || this.addr, cx);
+    if (shared("hualun.ctxPct") !== ctx) setShared("hualun.ctxPct", ctx);
+    const head = gloss(h_flex().h(30).flex_none().px(10).gap(8).items_center().border_b(1).border_color(pal.border), pal.headTop, pal.headBot, 30)
+      .text_size(12)
+      .when(Boolean(grp?.parent), (el) => el.child(div().relative().flex_none().px(5).h(17).flex().items_center().rounded(2)
+        .bg(pal.primary).text_size(10.5).font_bold().text_color("#ffffff").child("👥 QQ群")))
+      .when(Boolean(grp?.parent && this.groupMode), (el) => el.child(div().relative().flex_none().px(5).h(17).flex().items_center().rounded(2)
+        .bg(this.groupMode === "free" ? "#f3e8ff" : skc("#e6f2ff")).border_1().border_color(this.groupMode === "free" ? "#c084fc" : pal.border)
+        .text_size(10).font_semibold().text_color(this.groupMode === "free" ? "#6b21a8" : pal.primary)
+        .child(this.groupMode === "free" ? "自由探讨" : "主持人")))
+      .when(Boolean(sub?.addr), (el) => el.child(div().relative().flex_none().px(5).h(17).flex().items_center().rounded(2)
+        .bg(pal.msgBg).border_1().border_color(pal.border).text_size(10.5).font_semibold().text_color(pal.primary).child("↳ 子对话")))
+      .when(!grp?.parent && !sub?.addr && Boolean(sp), (el) => el.child(div().relative().flex_none().px(5).h(17).flex().items_center().rounded(2)
+        .bg(pal.msgBg).border_1().border_color(pal.border).text_size(10.5).text_color(pal.headText).child(sp.name)))
+      .child(div().relative().flex_none().truncate().max_w(360).font_bold().text_color(pal.headText).child(this.title ?? ""))
+      .child(div().relative().flex_1().text_color(pal.headSub).child(this.agentLabel || "AI"))
+      .when(Boolean(grp?.parent), (el) => el.child(div().id("chh-exitgrp").relative().flex_none().h(22).px(8).flex().items_center().rounded(3).cursor_pointer()
+        .bg("#fff3b8").border_1().border_color("#c98a12").text_size(11.5).text_color("#7a3d00").hover((s) => s.opacity(0.85))
+        .on_click((_e, cx) => { setShared("hualun.group", null); cx.notify(); }).child("返回单聊")))
+      .when(Boolean(sub?.addr), (el) => el.child(div().id("chh-exitsub").relative().flex_none().h(22).px(8).flex().items_center().rounded(3).cursor_pointer()
+        .bg("#fff3b8").border_1().border_color("#c98a12").text_size(11.5).text_color("#7a3d00").hover((s) => s.opacity(0.85))
+        .on_click((_e, cx) => { setShared("hualun.chatTarget", null); cx.notify(); }).child("返回主对话")))
+      .child(div().id("chh-panel").relative().flex_none().h(22).px(8).flex().items_center().rounded(3).cursor_pointer()
+        .bg(pal.msgBg).border_1().border_color(pal.btnBorder).text_size(11.5).text_color(pal.btnText).hover((s) => s.opacity(0.85))
+        .on_click(() => run("hualun-agents.drawer")).child("右侧面板"));
+    const curMembers = grp?.parent ? (this.membersOf(grp) ?? []) : [];
+    const groupBar = grp?.parent && curMembers.length > 0
+      ? h_flex().mx(8).mt(4).px(8).py(4).gap(5).flex_wrap().items_center().bg(skc("#f3f9ff")).border_1().border_color(skc("#b5d4f0")).rounded(3)
+          .child(div().id("gm-all").px(7).h(19).flex().items_center().rounded(3).cursor_pointer()
+            .border_1().border_color("#d69d2c").bg("#fff3b8").text_size(11).font_semibold().text_color("#7a3d00")
+            .hover((s) => s.bg("#ffe680"))
+            .tooltip("发给群里全部成员（平时不点则只发给群主省 Token）")
+            .on_click((_e, cx) => {
+              if (!this.input.value().startsWith("@全体成员")) { this.input.set_value("@全体成员 " + this.input.value()); this.saveDraft(); }
+              cx.notify();
+            })
+            .child("📢 @全体成员"))
+          .children(curMembers.map((m, idx) => div().id(`gm-${idx}`).px(6).h(19).flex().items_center().rounded(3).cursor_pointer()
+            .border_1().border_color(skc("#9cc3e6")).bg(skc("#ffffff")).text_size(11).text_color(skc("#14365a"))
+            .hover((s) => s.bg(skc("#dbeeff")).border_color(skc("#2475c9")))
+            .tooltip(m.isParent ? "群主（默认直接发言即发给群主）" : `点击 @${m.name} 单独点名`)
+            .on_click((_e, cx) => {
+              const tag = m.isParent ? "" : `@${m.name} `;
+              if (tag && !this.input.value().startsWith(tag)) { this.input.set_value(tag + this.input.value()); this.saveDraft(); }
+              cx.notify();
+            })
+            .child(m.isParent ? `👑 ${m.name}` : `@${m.name}`)))
+      : null;
+    const plans = grp?.parent ? (this.groupPlans ?? []) : [];
+    const curPlan = plans.find((x) => x.state !== "done") ?? plans[plans.length - 1] ?? null;
+    const planBar = curPlan
+      ? v_flex().mx(8).mt(4).px(9).py(5).gap(4).bg("#fffdf0").border_1().border_color("#e3c168").rounded(3)
+          .child(h_flex().id("grp-plan-hd").gap(8).items_center().cursor_pointer()
+            .on_click((_e, cx) => { this.planOpen = !this.planOpen; cx.notify(); })
+            .child(div().text_size(11).font_bold().text_color("#7a4a00").child("📌 群任务清单"))
+            .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color("#3a2808").child(curPlan.title || "当前任务"))
+            .child(div().w(64).h(5).rounded(3).bg("#f0e1b0").overflow_hidden()
+              .child(div().h_full().w(`${curPlan.total ? Math.round((curPlan.done / curPlan.total) * 100) : 0}%`).bg(curPlan.state === "done" ? "#22c55e" : skc("#2475c9"))))
+            .child(div().text_size(11).font_semibold().text_color("#7a4a00").child(`${curPlan.done}/${curPlan.total}`))
+            .child(div().text_size(10.5).text_color("#9a7a3a").child(this.planOpen ? "▲" : "▼")))
+          .when(this.planOpen, (el) => el.child(v_flex().pt(3).gap(3).border_t(1).border_color("#f0e1b0")
+            .children(plans.map((pl, idx) => h_flex().id(`gp-${idx}`).gap(6).items_center().text_size(11)
+              .child(div().text_color(pl.state === "done" ? "#16a34a" : skc("#2475c9")).child(pl.state === "done" ? "✅" : "🔄"))
+              .child(div().flex_1().min_w(0).truncate().text_color("#3a2808").child(pl.title || "任务"))
+              .child(div().text_color("#7a4a00").child(`${pl.done}/${pl.total}`))
+              .when(Boolean(pl.note || pl.active), (b) => b.child(div().max_w(200).truncate().text_color("#9a7a3a").child(pl.note || pl.active)))))))
+      : null;
+    return v_flex().size_full().bg(pal.chatBg).rounded(10).border_1().border_color(pal.border).overflow_hidden()
+      .on_drop((e, cx) => this.dropFiles(cx, e.paths))
+      .child(head)
+      .when(Boolean(groupBar), (el) => el.child(groupBar))
+      .when(Boolean(planBar), (el) => el.child(planBar))
+      .child(body)
+      .child(gloss(h_flex().mx(8).mt(6).h(28).px(4).gap(2).items_center().border_1().border_color(pal.borderSoft), pal.toolTop, pal.toolBot, 28)
+        .child(div().relative().child(tbtn("ct-font", "A 字体", (cx) => { this.fontBar = !this.fontBar; if (this.fontBar) this.emoji = false; cx.notify(); })))
+        .child(div().relative().child(tbtn("ct-emo", "☺ 表情", (cx) => { this.emoji = !this.emoji; if (this.emoji) this.fontBar = false; cx.notify(); })))
+        .child(div().relative().child(tbtn("ct-pic", "🖼 发图", (cx) => this.pickPic(cx))))
+        .child(div().relative().child(tbtn("ct-shake", "⚡ 抖动", (cx) => this.shakeWindow() ?? this.send(cx, `（${PCALL}抖了你一下）进度怎么样了？用一两句话说说。`))))
+        .child(div().relative().child(tbtn("ct-btw", "顺便问", (cx) => { if (!/^(\/btw|顺便问)/.test(this.input.value())) { this.input.set_value("顺便问：" + this.input.value()); this.saveDraft(); } cx.notify(); })))
+        .child(div().relative().child(tbtn("ct-quick", "▶ 快捷", (cx) => this.toggleQuick(cx))))
+        .when(this.working, (el) => el.child(div().relative().child(div().id("ct-stop").px(7).h(21).flex().items_center().rounded(3).cursor_pointer()
+          .border_1().border_color("#e58c86").bg("#fff5f5").text_size(11.5).font_semibold().text_color("#c9382e")
+          .hover((s) => s.bg("#c9382e").text_color("#ffffff"))
+          .tooltip("立刻打断当前正在进行的回复（Esc）")
+          .on_click((_e, cx) => this.stopWorking(cx)).child("⏹ 停止"))))
+        .child(div().relative().flex_1())
+        .child(div().relative().child(tbtn("ct-term", "📜 聊天记录 / 终端", () => (sub?.addr ? run("terminal.peek", { terminal: sub.addr }) : run("layout.select", { stack: "main-stack", child: "main" }))))))
+      .when(Boolean(this.previewPic), (el) => el.child(v_flex().mx(8).p(8).gap(6).bg(skc("#ffffff")).border_1().border_color(skc("#4b8bc5"))
+        .child(h_flex().items_center().justify_between().text_size(11.5)
+          .child(div().text_color(skc("#14365a")).font_semibold().child("图片预览（确认无误再发送）"))
+          .child(h_flex().gap(6)
+            .child(div().id("pv-open").px(7).h(20).flex().items_center().rounded(3).cursor_pointer().border_1().border_color(skc("#9cc3e6")).bg(skc("#f3f9ff")).text_color(skc("#14365a"))
+              .on_click(() => exec("open", [this.previewPic.file]).catch(() => {})).child("系统大图打开"))
+            .child(div().id("pv-close").px(7).h(20).flex().items_center().rounded(3).cursor_pointer().border_1().border_color(skc("#9cc3e6")).bg(skc("#ffffff")).text_color(skc("#14365a"))
+              .on_click((_e, cx) => { this.previewPic = null; cx.notify(); }).child("收起"))))
+        .child(h_flex().justify_center().bg(pal.dark ? pal.codeBg : "#f6f9fc").p(4).rounded(4).cursor_pointer()
+          .on_click((_e, cx) => { this.previewPic = null; cx.notify(); })
+          .child(image(this.previewPic.thumb).h(200)))))
+      .when(this.fontBar, (el) => el.child(h_flex().mx(8).px(8).py(5).gap(8).items_center().bg(skc("#ffffff")).border_1().border_color(skc("#a9cbea")).text_size(11.5)
+        .child(div().text_color(skc("#5b7898")).child("字号"))
+        .children([[12, "小"], [13, "中"], [14.5, "大"], [16, "特大"]].map(([sz, label]) => div().id(`fsz-${sz}`).px(7).h(20).flex().items_center().rounded(3).cursor_pointer()
+          .border_1().border_color(this.size === sz ? skc("#175599") : skc("#b8d4ee"))
+          .bg(this.size === sz ? skc("#2475c9") : skc("#f5faff")).text_color(this.size === sz ? "#ffffff" : skc("#14365a"))
+          .on_click((_e, cx) => { this.size = sz; try { localStorage.setItem("chat.size", String(sz)); } catch {} cx.notify(); }).child(label)))
+        .child(div().w(1).h(14).bg(skc("#cde2f5")))
+        .child(div().text_color(skc("#5b7898")).child("字色"))
+        .children([["#112233", "经典黑"], ["#0b4c8c", "QQ蓝"], ["#1b5e20", "护眼绿"], ["#5b2c83", "非主流紫"]].map(([col, label], i) => div().id(`fcol-${i}`).px(7).h(20).flex().items_center().gap(4).rounded(3).cursor_pointer()
+          .border_1().border_color(this.color === col ? skc("#175599") : skc("#b8d4ee"))
+          .bg(this.color === col ? skc("#e6f2ff") : "#ffffff").text_color(col)
+          .on_click((_e, cx) => { this.color = col; try { localStorage.setItem("chat.color", col); } catch {} cx.notify(); })
+          .child(div().size(8).rounded(4).bg(col)).child(label)))
+        .child(div().w(1).h(14).bg(skc("#cde2f5")))
+        .child(div().id("fbold").w(22).h(20).flex().items_center().justify_center().rounded(3).cursor_pointer().font_bold().text_size(12.5)
+          .border_1().border_color(this.bold ? skc("#175599") : skc("#b8d4ee"))
+          .bg(this.bold ? skc("#2475c9") : skc("#f5faff")).text_color(this.bold ? "#ffffff" : skc("#14365a"))
+          .tooltip("加粗")
+          .on_click((_e, cx) => { this.bold = !this.bold; try { localStorage.setItem("chat.bold", this.bold ? "1" : "0"); } catch {} cx.notify(); })
+          .child("B"))))
+      .when(this.emoji, (el) => el.child(h_flex().mx(8).p(6).gap(3).flex_wrap().max_h(140).overflow_y_scrollbar().bg(skc("#ffffff")).border_1().border_color(skc("#79a7d4"))
+        .children(QQ_FACES.map(([fid, name, em]) => div().id(`emo-${fid}`).size(28).flex().items_center().justify_center().rounded(3).cursor_pointer()
+          .border_1().border_color("#ffffff00").hover((s) => s.bg(skc("#e6f2ff")).border_color(skc("#2475c9"))).tooltip(name)
+          .on_click((_e, cx) => { this.input.set_value(this.input.value() + em); this.saveDraft(); this.emoji = false; cx.notify(); })
+          .child(image(`mods/hualun-chat/faces/${fid}.png`).size(22))))))
+      .when(this.quickOpen, (el) => el.child(h_flex().mx(8).p(6).gap(5).flex_wrap().max_h(84).overflow_y_scrollbar().bg(skc("#ffffff")).border_1().border_color(skc("#79a7d4")).text_size(11.5)
+        .when(this.quickList.length === 0, (b) => b.child(div().px(4).text_color(skc("#5b7898")).child("还没有快捷命令")))
+        .children(this.quickList.map((q, i) => {
+          const live = this.quickLive.has(this.quickName(q, i));
+          return h_flex().id(`qk-${i}`).h(22).pl(4).pr(7).gap(5).items_center().rounded(3).cursor_pointer()
+            .border_1().border_color(live ? "#4caf6a" : skc("#b8d4ee")).bg(live ? (qqPal().dark ? "#1d3326" : "#effaf2") : skc("#f5faff"))
+            .hover((s) => s.border_color(skc("#2475c9")).bg(skc("#e6f2ff"))).tooltip(live ? `运行中，点开看终端：${q.cmd}` : q.cmd)
+            .on_click((_e, cx) => this.runQuick(q, i, cx))
+            .child(div().w(15).h(15).flex().items_center().justify_center().rounded(2).text_size(10).font_semibold()
+              .bg(live ? "#22c55e" : skc("#2475c9")).text_color("#ffffff").child(String(i + 1)))
+            .child(div().max_w(120).truncate().text_color(skc("#14365a")).child(q.name))
+            .when(live, (r) => r.child(div().id(`qk-stop-${i}`).text_size(10.5).text_color("#c9382e").hover((s) => s.font_bold()).tooltip("停止")
+              .on_click((_e, cx) => { cx.stop_propagation(); this.stopQuick(q, i, cx); }).child("■")));
+        }))))
+      .child(v_flex().mx(8).mb(8).min_h(92).p(8).gap(6).bg(pal.msgBg).border_1().border_color(pal.border)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .when(this.pics.length > 0, (el) => el.child(h_flex().gap(6).flex_none()
+          .children(this.pics.map((p, i) => div().id(`pic-${i}`).relative().size(44).rounded(3).border_1()
+            .border_color(this.previewPic?.thumb === p.thumb ? pal.primary : pal.borderSoft).overflow_hidden().bg(pal.chatBg).cursor_pointer()
+            .tooltip("点击放大预览")
+            .on_click((_e, cx) => { this.previewPic = this.previewPic?.thumb === p.thumb ? null : p; cx.notify(); })
+            .child(image(p.thumb).size(44))
+            .child(div().id(`pic-x-${i}`).absolute().top(0).right(0).px(3).bg("#00000088").text_size(10).text_color("#ffffff").cursor_pointer()
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                if (this.previewPic?.thumb === p.thumb) this.previewPic = null;
+                this.pics.splice(i, 1);
+                this.saveDraft();
+                cx.notify();
+              }).child("×"))))))
+        .child(div().flex_1().child(Textarea.new(this.input).w_full().text_size(13).text_color(pal.text)))
+        .child(h_flex().justify_end().gap(8)
+          .child(div().id("ct-close").h(24).px(12).flex().items_center().rounded(3).border_1().border_color(pal.btnBorder).bg(pal.chatBg)
+            .text_size(12).text_color(pal.btnText).cursor_pointer().hover((s) => s.opacity(0.85))
+            .on_click(() => run("layout.select", { stack: "main-stack", child: "main" })).child("关闭(C)"))
+          .child(div().id("ct-send").h(24).px(14).flex().items_center().rounded(3).border_1().border_color(pal.primaryDark).bg(pal.primary)
+            .text_size(12).text_color("#ffffff").cursor_pointer().hover((s) => s.opacity(0.85))
+            .on_click((_e, cx) => this.send(cx)).child("发送(S)"))));
+  }
+}

@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hualun QQ2007 · 帮助</title>
+<style>
+  :root { --blue:#2475c9; --deep:#17579d; --line:#a6c9e8; --soft:#eef5fc; --text:#14365a; --sub:#5b7898; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:#dbeeff; color:var(--text); font:14px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+  header { background:linear-gradient(#6fb6f5,#2f84d4); border-bottom:1px solid var(--deep); color:#fff; padding:14px 0; }
+  .wrap { max-width:880px; margin:0 auto; padding:0 20px; }
+  header h1 { margin:0; font-size:20px; }
+  header p { margin:2px 0 0; font-size:12px; opacity:.85; }
+  nav { position:sticky; top:0; z-index:2; background:#e6f2ff; border-bottom:1px solid var(--line); }
+  nav .wrap { display:flex; flex-wrap:wrap; gap:4px 14px; padding:8px 20px; font-size:13px; }
+  nav a { color:var(--deep); text-decoration:none; }
+  nav a:hover { text-decoration:underline; }
+  main { padding:18px 0 40px; }
+  section { background:#fff; border:1px solid var(--line); border-radius:4px; margin:0 0 14px; overflow:hidden; }
+  section h2 { margin:0; font-size:15px; padding:7px 14px; background:linear-gradient(#f3f8fd,#d7ebfb); border-bottom:1px solid var(--line); }
+  section .b { padding:10px 16px 12px; }
+  ul { margin:4px 0; padding-left:20px; }
+  li { margin:2px 0; }
+  code { background:var(--soft); border:1px solid #cde2f5; border-radius:3px; padding:0 4px; font-size:12.5px; }
+  pre { background:var(--soft); border:1px solid #cde2f5; border-radius:3px; padding:8px 10px; overflow:auto; font-size:12.5px; margin:6px 0; }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  td, th { border:1px solid var(--line); padding:4px 8px; text-align:left; }
+  th { background:var(--soft); }
+  .say { color:var(--sub); }
+  .steps { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:10px; }
+  .steps div { background:var(--soft); border:1px solid #cde2f5; border-radius:4px; padding:8px 10px; }
+  .steps b { color:var(--blue); }
+  footer { text-align:center; font-size:12px; color:var(--sub); padding:0 20px 30px; }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <h1>🐧 Hualun QQ2007 · 帮助</h1>
+  <p>by 花伦 · 免费开源 · 可以二改 · 禁止商用</p>
+</div></header>
+
+<nav><div class="wrap">
+  <a href="#start">先上手</a><a href="#friend">好友</a><a href="#chat">聊天窗</a><a href="#group">QQ群</a>
+  <a href="#sub">子对话 / 分身</a><a href="#decide">拍板卡</a><a href="#memory">记忆本</a><a href="#quick">快捷按钮</a>
+  <a href="#boss">项目总控</a><a href="#agent">接 AI / 网关 / 本地模型</a><a href="#more">其他</a><a href="#keys">快捷键</a>
+</div></nav>
+
+<main class="wrap">
+
+<section id="start"><h2>先上手</h2><div class="b">
+  <div class="steps">
+    <div><b>① 点一个好友</b><br>左边好友列表里每个都是一个 AI，点开就能聊。</div>
+    <div><b>② 加你自己的 Bot</b><br>点「+ 好友」，写好人设，它就成了你的长期帮手。</div>
+    <div><b>③ 大活找总控</b><br>活大、要几个 Bot 配合的，丢给「冷少·项目总控」拆好派出去。</div>
+  </div>
+</div></section>
+
+<section id="friend"><h2>👤 好友（Bot）</h2><div class="b">
+  <ul>
+    <li>每个 Bot 有头像、名字、个性签名、分组，状态有在线、挂机、等你。</li>
+    <li><b>加好友</b>：点「+ 好友」，填名字、头像、用哪个 AI，再写人设。人设建议写四块：<code>【人物】</code>是谁、什么性格；<code>【干什么】</code>负责哪类活；<code>【红线】</code>什么事必须先问你；<code>【输出规范】</code>怎么跟你说话。</li>
+    <li>也可以直接跟 AI 说「帮我建个 Bot，管 XX 的」或「把这几个角色加进好友」，它会帮你写人设、加分组。</li>
+    <li>好友资料存在 <code>~/.claude/herdr-quota/friends.json</code>，鼠标移到好友上点「编辑」可以改。</li>
+    <li>新加的好友会标「新」，点开过就消失。</li>
+  </ul>
+</div></section>
+
+<section id="chat"><h2>💬 聊天窗</h2><div class="b">
+  <ul>
+    <li>直接粘贴或拖入图片、视频，发之前会先预览。</li>
+    <li>表情、⚡ 抖动窗口（催它快点）、撤回、📋 复制，都和当年的 QQ 一样。</li>
+    <li>聊天记录从 AI 自己的会话里读，关掉重开也还在。</li>
+    <li>「▶ 快捷」放你的常用命令，见下面「快捷按钮」。</li>
+    <li><b>选文字时行首第一个字选不上</b>：这是 Herdr 自带的选字规则，不是坏了。鼠标按在字的右半边，选区就从这个字后面开始；行首的字紧贴左边，很难按到它的左半边。办法：<b>倒着拖</b>，从下一行往上拖到这一行开头，拖过第一个字再松手，就能整行选上。</li>
+    <li><b>换了 Claude 账号，老对话还报「订阅用不了 / 付款逾期 / 额度用完」</b>：换号只对之后新开的对话生效，已经开着的对话启动时记住了老账号，会一直用老的。办法：在那个对话里打 <code>/login</code> 重新登一下，聊天记录和上下文都不丢，登完把没发出去的消息点「重试」就行。不用退出对话。</li>
+  </ul>
+</div></section>
+
+<section id="group"><h2>👥 QQ群</h2><div class="b">
+  <ul>
+    <li>到群聊页签，勾选 2～5 个好友，点「立即拉群」。第一个是群主，其余是成员。</li>
+    <li>群主负责分活和汇总；顶部「📌 群任务清单」能看到进度，「📢 @全体成员」一次发给所有人。</li>
+    <li>适合几个固定 Bot 长期配合的活，比如一个写稿、一个查资料、一个挑毛病。</li>
+    <li>也能让 AI 自己拉群：<code>herdr-new-group --members Bot1,Bot2 --name "群名" --desc "干嘛的"</code></li>
+  </ul>
+</div></section>
+
+<section id="sub"><h2>↳ 子对话 / 分身</h2><div class="b">
+  <ul>
+    <li><b>子对话</b>：一个对话派出去的小帮手，挂在它下面，有自己的对话框，干完向它回报。适合「这块你去查一下」「这个文件你去改一下」。</li>
+    <li>两种开法：点聊天窗的「↳ 子对话」按钮；或者跟 AI 说「开个子对话去做 XX」。</li>
+    <li>你随时能点进子对话看它在干嘛、直接跟它说话。主对话关掉，子对话跟着结束。</li>
+    <li><b>分身</b>：跟 AI 说「开个分身」，会再开一个同一个 Bot（人设、记忆都一样），显示成「2号·名字」，几件活同时干。</li>
+    <li><b>多个 AI 一起讨论</b>：说「主持人模式，让几个 AI 讨论一下 XX」，它会把题目发给几个模型，收齐观点再汇总给你。</li>
+  </ul>
+</div></section>
+
+<section id="decide"><h2>⚡ 拍板卡</h2><div class="b">
+  <ul>
+    <li>AI 要你确认（选方案、给权限）时，对话下面弹出一排按钮，点一下就行，不用打字。</li>
+    <li>在别的对话里也能看到等你拍板的卡；<code>⌘1</code> <code>⌘2</code> <code>⌘3</code> 直接选，<code>⌘E</code> 跳到下一个等你的。</li>
+    <li>标题栏「⚡ 下一个待拍板」上的数字，是现在有几个对话在等你。</li>
+  </ul>
+</div></section>
+
+<section id="memory"><h2>📒 记忆本</h2><div class="b">
+  <ul>
+    <li>每个 Bot 有自己的记忆本：<code>~/.claude/herdr-quota/bots/&lt;Bot id&gt;/MEMORY.md</code>，开工先读，换个对话也记得你的偏好和踩过的坑。</li>
+    <li>你说「记一下：以后 XX」，它就记进去；说法变了它会改掉旧的那条，不留两条打架的。</li>
+    <li>记什么、不记什么（比如密码、账号不记），规矩在 <code>~/.claude/herdr-quota/bots/记忆规矩.md</code>，可以自己改。</li>
+    <li>记忆本就是普通文本，打开就能看、能删。</li>
+  </ul>
+</div></section>
+
+<section id="quick"><h2>▶ 快捷按钮</h2><div class="b">
+  <p>把要一直开着的服务，或者常跑的命令放进聊天窗「▶ 快捷」，点一下就跑，<b>不经过 AI，不花 Token</b>。清单在 <code>~/.claude/herdr-quota/quick-commands.json</code>：</p>
+<pre>[
+  { "id": "preview", "name": "网页预览服务", "cmd": "python3 -m http.server 8080", "cwd": "~/我的网站" },
+  { "id": "weather", "name": "查天气", "cmd": "herdr-weather 北京", "once": true }
+]</pre>
+  <ul>
+    <li><code>id</code> 用小写英文；<code>name</code> 是按钮上的字；<code>cmd</code> 是要跑的命令；<code>cwd</code> 是在哪个文件夹跑。</li>
+    <li>加了 <code>"once": true</code> 的跑完直接弹出结果（打开网站、查天气这种）；不加的会在后台开一个终端一直跑。</li>
+    <li>懒得改文件：跟 AI 说「把这个放进快捷」，它帮你加。</li>
+  </ul>
+</div></section>
+
+<section id="boss"><h2>★ 项目总控「冷少」</h2><div class="b">
+  <ul>
+    <li>内置的总控好友。你说一件活，它先问清楚、拆成几块，看每块交给谁（自己做、派子对话、派别的 Bot、拉群），再给你一张编排树。</li>
+    <li>要花钱、要派 3 个以上 AI、要发布或删除东西时，它会先问你。</li>
+    <li><b>给冷少配最强的模型</b>：它要拆活、选人、验收，脑子越好派得越准。安装时默认设成你主力 AI 的最强档，想换就在好友上点「编辑」改模型。</li>
+    <li>第一次用时，它会先盘点你装了哪些 AI、每家有哪些模型、各擅长什么，写成一份档案给你过目；以后按实际干活的表现修订。</li>
+    <li>别的好友遇到大活，也会问你要不要交给冷少。</li>
+    <li>做完它会验收、记账；做多了会复盘，提议哪类活该固定成一个新 Bot。</li>
+    <li>用法：点开「冷少」，说「帮我把 XX 这件事安排一下」。也能说「看看清单」「盘点」。</li>
+  </ul>
+</div></section>
+
+<section id="agent"><h2>🔌 接 AI / API 网关 / 本地模型</h2><div class="b">
+  <table>
+    <tr><th>想做什么</th><th>怎么做</th></tr>
+    <tr><td>新装了 Claude Code、Gemini（agy）、Codex</td><td>在项目文件夹重新运行 <code>./install.sh</code>，问到 <code>models.json</code> 时回答 <code>y</code></td></tr>
+    <tr><td>没订阅，用 DeepSeek 的 API 跑 Claude Code</td><td><code>./install.sh --deepseek</code>，按提示填 Key（Key 不会出现在聊天里）</td></tr>
+    <tr><td>用别家兼容 Anthropic 接口的 API 网关</td><td><code>./install.sh --gateway 网关地址</code>，或跟 AI 说「帮我接别的 API 网关」</td></tr>
+    <tr><td>AI 别每一步都问我 / 改回每步都问</td><td>安装时问到「放开权限」直接回车就是放开；不想放开用 <code>./install.sh --no-open-permissions</code>。放开后 Claude 用自动模式（危险操作仍会拦），Gemini 全部自动同意，Codex 不再要你批准、可能直接改删文件；开对话时把要进的那个文件夹标成信任。卸载时都撤回</td></tr>
+    <tr><td>用本地模型（Ollama）</td><td>先 <code>ollama pull 模型名</code>，再重新运行 <code>./install.sh</code></td></tr>
+  </table>
+  <p class="say">本地模型目前能开对话、能当群成员，但聊天窗里看不到记录、点好友开时不带人设。各家支持程度见 README「目前的限制」。</p>
+</div></section>
+
+<section id="more"><h2>🧰 其他</h2><div class="b">
+  <ul>
+    <li><b>休眠</b>：Claude 对话闲置 2 小时自动休眠省内存，侧栏「休眠」里点一下接着聊；关掉的对话进「归档」，也能找回。</li>
+    <li><b>抽屉</b>（<code>⌘⇧J</code>）：右侧抽屉看子对话进度和最近改过的文件，批注文件发给 AI 改，预览网页。</li>
+    <li><b>工作台巡检</b>：几个对话同时改一个项目时各开一个工作台，Herdr 建的工作台合完又放了 1 天没动会自动清掉（你自己建的只提醒、不删），没收尾的侧栏挂黄条提醒你。</li>
+    <li><b>重启后自动接回</b>：电脑或 Herdr 重启后，原来开着的 Claude 对话在原终端里自动续上；你 /exit 退掉的、休眠和归档的不会拉起来。</li>
+    <li><b>进度条</b>：Claude 干多步骤的活时，输入框上方、侧栏和群顶部「📌 群任务清单」显示进度（自带的 plan-progress 插件）。</li>
+    <li><b>额度栏</b>：窗口最底下一行，显示 Claude / Gemini 订阅还剩多少额度、今天花了多少、当前对话上下文用了多少；只显示你装了的 AI。</li>
+    <li><b>Q宠</b>：标题栏「Q宠」叫出桌面企鹅，干久了提醒你喝水、起来动动。</li>
+    <li><b>皮肤</b>：标题栏「皮肤」或 <code>⌘⇧K</code> 换 4 套 QQ 配色；「🔊 音效」开关提示音。</li>
+    <li><b>查找</b>：<code>⌘D</code> 搜好友和会话。</li>
+    <li><b>换素材</b>：头像、表情、提示音都能换成你自己的，见 <code>docs/INSTALL.md</code>「自定义素材」。</li>
+  </ul>
+</div></section>
+
+<section id="keys"><h2>⌨️ 快捷键</h2><div class="b">
+  <table>
+    <tr><td><code>⌘1</code> / <code>⌘2</code> / <code>⌘3</code></td><td>拍板卡选第 1 / 2 / 3 项</td></tr>
+    <tr><td><code>⌘E</code></td><td>跳到下一个等你拍板的对话</td></tr>
+    <tr><td><code>⌘D</code></td><td>查找好友 / 会话</td></tr>
+    <tr><td><code>⌘⇧J</code></td><td>打开 / 收起抽屉</td></tr>
+    <tr><td><code>⌘⇧K</code></td><td>换下一套皮肤</td></tr>
+  </table>
+</div></section>
+
+</main>
+<footer>Hualun QQ2007 v1.0.0 · by 花伦 · 免费开源，可以二改，禁止商用（PolyForm Noncommercial 1.0.0）<br>非官方怀旧项目，与腾讯、QQ、Herdr 无关；QQ 素材版权归原权利人，商用引起的纠纷由行为人自负，与作者无关。<br>遇到问题或有建议：到 GitHub 仓库的 Issues 里提，报 Bug 时写上版本号 v1.0.0。</footer>
+</body>
+</html>

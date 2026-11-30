@@ -1,0 +1,92 @@
+# Hualun QQ2007
+
+[中文](README.md) | English
+
+> By 花伦 (Hualun) · Source-available · **Free to modify, no commercial use** ([PolyForm Noncommercial 1.0.0](LICENSE))
+>
+> An unofficial nostalgia project. Not affiliated with, endorsed by, or sponsored by Tencent, QQ or Herdr. See [NOTICE.md](NOTICE.md).
+
+Turn [Herdr](https://herdr.dev) into a 2007-era QQ, the instant messenger hundreds of millions of people in China grew up with. Every AI agent becomes a buddy with an avatar, a persona and a status message. You can chat one-on-one, put several agents in a group chat, let one agent spin off sub-chats, hand work to each other, and even shake the window to hurry them up.
+
+The interface, the bundled agent personas and the docs are in Chinese.
+
+![Buddy list and chat window](docs/screenshots/overview.png)
+
+| QQ group: several bots in one chat | Decision card: one click to answer |
+| --- | --- |
+| ![QQ group](docs/screenshots/group.png) | ![Decision card](docs/screenshots/decide.png) |
+
+## Features
+
+- **Buddy list**: each bot is a buddy with a persona, a group, an avatar, a status message and online / away status
+- **Chat window**: a QQ 2007-style chat window. Paste or drop images and videos, send emoticons, ⚡ shake the window
+- **QQ groups**: put 2–5 bots in a group. The first one becomes the host who splits the work and sums up. Includes a pinned group task list and @everyone
+- **Decision cards**: when an agent needs your confirmation, buttons pop up under the chat. Click one, or press ⌘1 / ⌘2 / ⌘3
+- **Sub-chats and clones**: an agent can open sub-chats that hang under it, do a piece of work and report back. You can also open a second copy of the same bot
+- **Memory notebook**: each bot keeps its own `MEMORY.md`, so it remembers your preferences across conversations
+- **Quick buttons**: put commands you run often (a preview server, a weather check) under "▶ 快捷" in the chat window. They run directly, with no AI involved and no tokens spent
+- **Project dispatcher buddy**: a built-in "project lead" bot that breaks a job into tasks, assigns them to other bots, and checks the results. Other bots offer to hand big jobs to it. **Give it the strongest model you have** (the installer defaults it to your main agent's top model: Opus for Claude, V4 Pro for DeepSeek). On first use it surveys which agents and models you have and what each is good at, and shows you the notes before saving them
+- **Usage bar**: the bottom bar shows how much of your Claude / Gemini subscription is left, what you spent today, and how full the current context is
+- **Worktree watcher**: when several chats work on one git repo in separate worktrees, the ones Herdr created are cleaned up once they are merged and idle. Worktrees you created yourself are never deleted, only flagged
+- **Bring your own agent**: Claude Code, Gemini (agy), Codex or Ollama. It uses whichever you have installed. No subscription? Run Claude Code on the DeepSeek API, or on another Anthropic-compatible gateway
+- **❓ Help**: the "❓ 帮助" button in the title bar opens a one-page guide to every feature
+- **Resume after a restart**: after your Mac or Herdr restarts, the Claude chats that were open pick up again in their own terminals (not the ones you `/exit`ed, put to sleep or archived)
+- **Open permissions**: one question at install (Enter = yes) and the agents stop asking before every step; when a chat opens, only the folder it works in is marked trusted. Uninstall reverts it
+- Plus a desktop pet penguin, four QQ color skins, the original sound effects, and sleep / resume for idle chats
+
+## Requirements
+
+- macOS
+- [Herdr](https://herdr.dev), opened at least once
+- At least one agent CLI: Claude Code, Gemini (agy), Codex, or Ollama with a model pulled
+  - None of them? The installer can install Claude Code for you and run it on the **DeepSeek API** (pay-as-you-go). You just need a DeepSeek API key
+- python3 3.9+ (the one that ships with macOS is fine)
+- Optional: Google Chrome (web preview in the drawer), ffmpeg (video thumbnails)
+- Bundled: the Claude Code `plan-progress` plugin (progress bars and the group task list; third-party, MIT; the installer asks first). ⚠️ It relies on Claude Code's experimental plugin interface and may stop working after a Claude Code update
+- ⚠️ By default the installer **opens agent permissions** (Enter = yes, `--yes` too; `--no-open-permissions` keeps them): Claude Code runs in auto mode, Gemini auto-approves everything, and Codex stops asking and runs without a sandbox, so it **may change or delete files directly**
+- ⚠️ The Chinese UI plugins (`zh-*`) are modified from the plugins that ship with Herdr 0.1.18. A later Herdr release may not line up with them. If that happens, run `./install.sh` again, and open an issue if it still looks wrong
+
+## Install
+
+```bash
+git clone https://github.com/JasonHualun/hualun-qq2007.git
+cd hualun-qq2007
+./install.sh
+```
+
+Then quit Herdr completely and open it again. The installer first checks which agents you have and connects only those. It backs up anything it replaces, and `./uninstall.sh` puts everything back. Full details (in Chinese) are in [docs/INSTALL.md](docs/INSTALL.md). If you get stuck, ask your own AI agent to read that file and follow it.
+
+Useful flags:
+
+| Flag | What it does |
+|---|---|
+| `--call-name NAME` | What the bots call you (default: 你, meaning "you") |
+| `--deepseek` / `--no-deepseek` | Connect / don't connect Claude Code to the DeepSeek API |
+| `--gateway URL` | Use another Anthropic-compatible API gateway instead of DeepSeek |
+| `--yes` | Don't ask, use the defaults |
+| `--no-open-permissions` | Keep the agents asking before they act (by default the installer opens permissions) |
+
+## Current limitations
+
+| Feature | Claude Code | Gemini (agy) | Codex | Ollama |
+|---|---|---|---|---|
+| Open chats, groups, decision cards | ✅ | ✅ | ✅ | ✅ |
+| Chat history in the QQ chat window | ✅ | ✅ | ✅ (needs zstd) | ❌ terminal view only |
+| Shown in group summaries | ✅ | ✅ | ✅ (needs zstd) | ❌ |
+| Persona when opened from the buddy list | ✅ | ✅ | ✅ | ❌ (works via `herdr-new-chat --bot` or as a group member) |
+| Sleep and resume | ✅ | ❌ | ❌ | ❌ |
+| Resume after a restart | ✅ (zsh; bash only if it is your login shell) | ❌ | ❌ | ❌ |
+| Progress bars, group task list (plan-progress) | ✅ | ❌ | ❌ | ❌ |
+| Sub-chat, clone and Gemini sub-chat skills | ✅ | ❌ needs the `claude` command | ❌ same | ❌ same |
+
+Gemini and Codex chats don't come back by themselves after a restart: this project only hooks Claude Code sessions, so those terminals reopen as an empty shell. fish and other shells aren't covered either.
+
+## Version and feedback
+
+The current version is in [VERSION](VERSION), and the changes in each version are in [CHANGELOG.md](CHANGELOG.md). Report bugs or suggest features in [Issues](../../issues). Please include the version number, and never paste API keys or private chats.
+
+## License
+
+By 花伦 (Hualun). The code, scripts and docs are licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE). **Personal use, learning, modifying and sharing for free are all fine. Commercial use is not allowed** without written permission. Keep the LICENSE and the author credit when you share. This is a source-available license, not an OSI-approved open-source license.
+
+The Chinese UI plugins (`zh-*`, `toast-edited`) are derived from Herdr's own plugins and remain under Apache-2.0 ([licenses/](licenses/)); the bundled `plan-progress` plugin is third-party and stays under MIT. The bundled QQ-era penguin, emoticons, avatars and sounds are third-party historical material. They are not covered by this license, and their rights remain with Tencent or their respective owners. Anyone who uses this project or its material commercially in breach of the license bears sole responsibility for any resulting dispute. See [NOTICE.md](NOTICE.md).

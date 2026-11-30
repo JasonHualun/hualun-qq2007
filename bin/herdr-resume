@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""电脑或 Herdr 重启后，在原来的终端里把 Claude Code 对话接回来。
+
+背景：Herdr 的对话终端都开着 keep。Herdr / 电脑重启后，herdr-core 不会重跑原来的命令，
+而是在同一个终端（编号、标签都不变）里换上一个新的 shell。这个 shell 读 ~/.zshrc 时，
+安装脚本加的那一段会调用本命令：
+
+    herdr-resume check --shell $$   看要不要接回；要的话打印一段 shell 代码（由 rc 那段在第一个提示符出现时执行），不要就什么都不打印
+    herdr-resume failed             刚才接回的 claude 几秒内就报错退出了：做个记号，以后不再自动试
+
+什么时候接回（全部满足）：
+- 终端上有 herdr-session-label 贴的会话标签（revive.agent=claude、revive.session、revive.at……）。
+  用户 /exit 退掉的，钩子已经把标签撤了，自然不接。
+- 调用本命令的 shell 就是终端自己的主程序（不是在终端里手动再开的 shell）。
+- 这个 shell 是在会话开始之后才启动的：说明原来的程序没了、换上了新 shell。
+  Herdr 开标签时包的那层 zsh 在 claude 退出后会 exec 成交互 shell，进程和启动时间都不变，所以不会误接。
+- 这个 shell 还没接过（herdr.resumed 记着接过的 shell）；上次自动接回没失败过（revive.failed）。
+- 会话不在 hualun-agents 的休眠清单 sleep.json、归档清单 sleep-archive.json 里。
+- 会话的聊天记录文件存在（一句话都没说过的会话接不回来）。
+- 文件夹还在、是你自己的、别人写不进去。
+- 没装 Revive 插件（装了的话由 Revive 接，不重复）。
+- 没设环境变量 HERDR_QQ_NO_RESUME=1。
+
+防注入：会话号只认标准 UUID；启动参数只认白名单里的几个，参数值逐个校验；
+拼出来的每个词都用 shlex.quote 加引号。任何一项不对就整个不接，并提示一行原因。
+出任何错都安静退出、返回 0，不影响 shell 启动。"""
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+HC = shutil.which("hc") or os.path.join(HOME, ".local/bin/hc")
+DATA = os.path.join(HOME, ".claude/herdr-quota")
+SID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# 接回时允许带上的启动参数：参数名 → 值的校验（None 表示不带值）
+FLAG_RULES = {
+    "--dangerously-skip-permissions": None,
+    "--allow-dangerously-skip-permissions": None,
+    "--permission-mode": lambda v: v in ("default", "manual", "acceptEdits", "plan", "bypassPermissions", "auto", "dontAsk"),
+    "--model": lambda v: re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,79}", v) is not None,
+    "--agent": lambda v: re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", v) is not None,
+    "--effort": lambda v: v in ("low", "medium", "high", "xhigh", "max"),
+    "--append-system-prompt-file": lambda v: own_file(v),
+}
+# 接回用哪个命令启动：普通的 claude，或者带 DeepSeek 配置目录的 deepseek-code
+LAUNCHERS = {"claude": os.path.join(HOME, ".claude"), "deepseek-code": os.path.join(HOME, ".claude-deepseek")}
+QUICK_FAIL_S = 15
+
+
+def hc(*args):
+    r = subprocess.run([HC, *args], capture_output=True, text=True, timeout=8)
+    return r.stdout if r.returncode == 0 else None
+
+
+def safe_text(v, limit=4096):
+    return isinstance(v, str) and 0 < len(v) <= limit and not any(ord(c) < 32 or ord(c) == 127 for c in v)
+
+
+def mine(path, want_dir):
+    """存在、类型对、属于当前用户、别人（其他用户、同组）写不进去。返回真实路径或 None。"""
+    try:
+        real = os.path.realpath(path)
+        st = os.stat(real)
+    except OSError:
+        return None
+    ok_type = os.path.isdir(real) if want_dir else os.path.isfile(real)
+    if not ok_type or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        return None
+    return real
+
+
+def own_file(v):
+    return safe_text(v) and os.path.isabs(v) and mine(v, False) is not None
+
+
+def check_flags(flags):
+    """标签里的启动参数逐个过白名单。返回 (参数列表, 错误原因)。"""
+    if not isinstance(flags, list) or not all(isinstance(x, str) for x in flags):
+        return None, "启动参数格式不对"
+    out, i = [], 0
+    while i < len(flags):
+        w = flags[i]
+        name, eq, val = w.partition("=")
+        if name not in FLAG_RULES:
+            return None, f"不认识的启动参数 {w[:40]!r}"
+        rule = FLAG_RULES[name]
+        if rule is None:
+            if eq:
+                return None, f"{name} 不该带值"
+            out.append(name)
+        else:
+            if not eq:
+                if i + 1 >= len(flags):
+                    return None, f"{name} 少了值"
+                i += 1
+                val = flags[i]
+            if not safe_text(val) or not rule(val):
+                return None, f"{name} 的值不合规"
+            out += [name, val]
+        i += 1
+    return out, None
+
+
+def shell_started_ms(pid):
+    """进程的启动时间（毫秒，精确到秒）。"""
+    env = dict(os.environ, LC_ALL="C")
+    s = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5, env=env).stdout.strip()
+    return int(time.mktime(time.strptime(s, "%a %b %d %H:%M:%S %Y"))) * 1000
+
+
+def tty_of(pid):
+    t = subprocess.run(["ps", "-o", "tty=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.strip()
+    return f"/dev/{t}" if re.fullmatch(r"ttys?[0-9]{1,4}|pts/[0-9]{1,4}", t) else None
+
+
+def revive_installed():
+    try:
+        d = json.load(open(os.path.join(HOME, ".claude/settings.json"), encoding="utf-8"))
+        return "revive.mjs" in json.dumps(d.get("hooks") or {})
+    except Exception:
+        return False
+
+
+def put_to_sleep(sid):
+    for name in ("sleep.json", "sleep-archive.json"):
+        try:
+            items = json.load(open(os.path.join(DATA, name), encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(items, list) and any(isinstance(z, dict) and z.get("session") == sid for z in items):
+            return True
+    return False
+
+
+def has_transcript(config_dir, sid):
+    projects = os.path.join(config_dir, "projects")
+    try:
+        return any(os.path.isfile(os.path.join(projects, d, f"{sid}.jsonl")) for d in os.listdir(projects))
+    except OSError:
+        return False
+
+
+def note(text):
+    return f"printf '\\033[2m%s\\033[0m\\n' {shlex.quote(text)}"
+
+
+def decide(t, shell_pid):
+    """返回要打印的 shell 代码；不接回返回空串。"""
+    raw = hc("get", t, "--json")
+    if not raw:
+        return ""
+    term = json.loads(raw)
+    lb = term.get("labels") or {}
+    sid = lb.get("revive.session") or ""
+    if lb.get("revive.agent") != "claude" or not sid:
+        return ""
+    if term.get("pid") != shell_pid:          # 终端里手动开的 shell，不是终端自己的主程序
+        return ""
+    started = shell_started_ms(shell_pid)
+    mark = f"{shell_pid}@{started}"
+    try:
+        at = int(lb.get("revive.at") or 0)
+    except ValueError:
+        at = 0
+    if not at or started <= at:              # shell 比会话还老：不是重启换上的新 shell
+        return ""
+    if lb.get("herdr.resumed") == mark or lb.get("revive.failed"):
+        return ""
+    if put_to_sleep(sid):
+        return ""
+    if not SID_RE.fullmatch(sid):
+        return note("↻ 没自动接回：终端标签里的会话号格式不对")
+    flags, why = check_flags(json.loads(lb.get("revive.flags") or "[]") if lb.get("revive.flags") else [])
+    if why:
+        return note(f"↻ 没自动接回对话 {sid[:8]}：{why}")
+    launcher = lb.get("herdr.launcher") or "claude"
+    if launcher not in LAUNCHERS:
+        return note(f"↻ 没自动接回对话 {sid[:8]}：启动命令不认识")
+    cwd = mine(lb.get("revive.cwd") or "", True) if safe_text(lb.get("revive.cwd") or "") else None
+    if not cwd:
+        return note(f"↻ 没自动接回对话 {sid[:8]}：原来的文件夹不在了，或不是你的")
+    if not has_transcript(os.environ.get("CLAUDE_CONFIG_DIR") if launcher == "claude" and os.environ.get("CLAUDE_CONFIG_DIR") else LAUNCHERS[launcher], sid):
+        return ""   # 一句话都没说过的会话，接不回来
+
+    hc("label", t, f"herdr.resumed={mark}")   # 先记下，同一个 shell 不会接第二次
+    argv = [launcher, *flags, "--resume", sid]
+    cmd = f"cd -- {shlex.quote(cwd)} && {' '.join(shlex.quote(w) for w in argv)}"
+    tty = tty_of(shell_pid)
+    redirect = f" <{shlex.quote(tty)} >{shlex.quote(tty)} 2>&1" if tty else ""
+    me = shlex.quote(os.path.abspath(sys.argv[0]))
+    return "\n".join([
+        note(f"↻ 接回 Herdr 重启前的对话 {sid[:8]}（不想自动接回：设 HERDR_QQ_NO_RESUME=1）"),
+        "__hq_t=$SECONDS",
+        f"{{ {cmd}; }}{redirect}",
+        f"if [ $? -ne 0 ] && [ $((SECONDS - __hq_t)) -lt {QUICK_FAIL_S} ]; then {me} failed; fi",
+        "unset __hq_t",
+    ])
+
+
+def main():
+    t = os.environ.get("HC_TERMINAL_ID", "")
+    a = sys.argv[1:]
+    if not t or not a:
+        return
+    if a[0] == "failed":
+        hc("label", t, f"revive.failed={int(time.time() * 1000)}")
+        return
+    if a[0] != "check" or os.environ.get("HERDR_QQ_NO_RESUME") == "1" or revive_installed():
+        return
+    try:
+        shell_pid = int(a[a.index("--shell") + 1])
+    except (ValueError, IndexError):
+        return
+    out = decide(t, shell_pid)
+    if out:
+        print(out)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass
+    sys.exit(0)

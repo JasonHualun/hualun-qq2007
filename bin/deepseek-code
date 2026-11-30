@@ -1,0 +1,31 @@
+#!/bin/sh
+# 用 Claude Code 外壳跑 DeepSeek（DeepSeek 官方的 Anthropic 兼容接口），和你的 Claude 订阅并存：
+#   claude          → 照常走你的 Claude 订阅
+#   deepseek-code   → 走 DeepSeek，按量付费
+# 单独的配置目录 ~/.claude-deepseek：不读你 ~/.claude 里的 CLAUDE.md、记忆和 Skill（这些不发给 DeepSeek），聊天记录也存在那边。
+# Key 从哪来（只现读，不写进命令行参数，别的程序用 ps 看不到）：
+#   1. 环境变量 DEEPSEEK_API_KEY
+#   2. 文件 ~/.claude-deepseek/deepseek-key（只放一行 sk-…，权限设成 600）
+# 模型可用环境变量改：DEEPSEEK_PRO_MODEL（默认 deepseek-v4-pro）、DEEPSEEK_FLASH_MODEL（默认 deepseek-v4-flash）。
+# 详见仓库 docs/INSTALL.md「同时用 Claude 订阅和 DeepSeek（deepseek-code）」。
+DIR="$HOME/.claude-deepseek"
+K="${DEEPSEEK_API_KEY:-}"
+if [ -z "$K" ] && [ -f "$DIR/deepseek-key" ]; then
+  K=$(tr -d ' \t\r\n"'"'" < "$DIR/deepseek-key")
+fi
+if [ -z "$K" ]; then
+  echo "没找到 DeepSeek 的 API Key：把 Key 放进 $DIR/deepseek-key（一行，chmod 600），或设环境变量 DEEPSEEK_API_KEY。" >&2
+  exit 1
+fi
+command -v claude >/dev/null 2>&1 || { echo "没找到 claude 命令：deepseek-code 借 Claude Code 外壳跑，先装 Claude Code。" >&2; exit 1; }
+mkdir -p "$DIR"
+export CLAUDE_CONFIG_DIR="$DIR"
+export ANTHROPIC_BASE_URL="https://api.deepseek.com/anthropic"
+export ANTHROPIC_AUTH_TOKEN="$K"
+unset ANTHROPIC_API_KEY
+export ANTHROPIC_DEFAULT_OPUS_MODEL="${DEEPSEEK_PRO_MODEL:-deepseek-v4-pro}"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="${DEEPSEEK_FLASH_MODEL:-deepseek-v4-flash}"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="${DEEPSEEK_FLASH_MODEL:-deepseek-v4-flash}"
+export CLAUDE_CODE_SUBAGENT_MODEL="${DEEPSEEK_FLASH_MODEL:-deepseek-v4-flash}"
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+exec claude "$@"

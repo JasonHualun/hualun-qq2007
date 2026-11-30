@@ -1,0 +1,97 @@
+# Hualun QQ2007
+
+中文 | [English](README.en.md)
+
+> 作者：花伦 · 免费公开源码 · **可以二改，禁止商用**（[PolyForm Noncommercial 1.0.0](LICENSE)）
+>
+> 非官方怀旧项目，与腾讯、QQ、Herdr 无隶属、授权或背书关系。详见 [NOTICE.md](NOTICE.md)。
+
+把 [Herdr](https://herdr.dev) 变成一个 2007 年风格的 QQ：你的每个 AI Agent 都是一个好友，有头像、人设和个性签名，能单聊、拉群、开子对话、互相派活，还能抖动窗口催进度。
+
+![好友列表和聊天窗](docs/screenshots/overview.png)
+
+| QQ 群：几个 Bot 一起聊 | 拍板卡：点一下就行 |
+| --- | --- |
+| ![QQ 群](docs/screenshots/group.png) | ![拍板卡](docs/screenshots/decide.png) |
+
+## 能做什么
+
+- **好友列表**：每个 Bot 是一个有人设的好友，分组、头像、签名、在线 / 挂机状态
+- **聊天窗**：QQ 2007 样式的对话窗，粘贴或拖入图片、视频，表情，⚡ 抖动
+- **群聊**：几个 Bot 拉进一个群，一起讨论或分工
+- **拍板卡**：AI 需要你确认时，卡片弹出来点一下就行
+- **工作台巡检**：几个对话各开 git worktree 并行改同一个项目，Herdr 建的工作台合完自动清掉（你自己建的只提醒不删），没收尾的在侧栏挂一条黄条，点一下开个对话帮你查清楚再决定合并还是丢掉
+- **接你已有的 Agent**：Claude Code、Gemini（agy）、Codex、本地模型，装了哪个用哪个（支持程度见下面「目前的限制」）
+- **总控好友**：内置「冷少·项目总控」，帮你把一件活拆成任务、排好先后、派给别的 Bot、盯着验收。别的 Bot 遇到大活也会提议交给它。**冷少最好用你电脑上最强的模型**（安装时默认设成你主力 AI 的最强档：Claude 用 Opus、DeepSeek 用 V4 Pro），第一次用时它会先盘点你装了哪些 AI、各自擅长什么，写成档案给你过目
+- **子对话 / 分身**：让一个对话派出挂在它下面的子对话去干活，干完回报；也能开同一个 Bot 的分身
+- **记忆本**：每个 Bot 有自己的记忆本，换个对话还记得你的偏好
+- **快捷按钮**：常用的命令（开预览、查天气、开网站）放进聊天窗「▶ 快捷」，点一下就跑，不经过 AI
+- **接网关和本地模型**：没有订阅可以接 DeepSeek 或别家 API 网关；也能接 Ollama 本地模型
+- **重启后自动接回**：电脑或 Herdr 重启后，原来开着的 Claude 对话在原终端里自动续上（/exit 退掉的、休眠和归档的不拉）
+- **放开权限**：安装时一问（回车就放开），AI 做事不再一步步问你；开对话时只把要进的那个文件夹标成信任，卸载撤回
+- **额度栏**：窗口底部显示 Claude / Gemini 订阅还剩多少额度、今天花了多少、当前对话上下文用了多少
+- **❓ 帮助**：标题栏右上角的「❓ 帮助」打开一页功能说明，装完先看这个
+
+## 要求
+
+- macOS（窗口抖动、粘贴图片等用到系统自带工具）
+- 已安装 Herdr
+- 一个 AI Agent 命令行：Claude Code、Gemini（agy）、Codex 或 Ollama（本地模型要先 `ollama pull` 一个模型）
+  - 一个都没有也行：安装脚本会问你要不要帮你装 Claude Code，并用 **DeepSeek 的 API** 跑起来（按量付费，比订阅便宜），你只需要一个 DeepSeek API Key
+- python3 3.9 或更新（macOS 自带的就够）
+- 可选：Google Chrome（抽屉网页预览、浏览器小窗）、ffmpeg（视频缩略图）
+- 已自带：Claude Code 的进度条插件 plan-progress（侧栏进度条、群顶部「📌 群任务清单」，MIT 许可的第三方插件，安装时问你要不要装）。⚠️ 它用的是 Claude Code 的**试验性插件接口**，Claude Code 升级后可能失效，见 [docs/INSTALL.md](docs/INSTALL.md)「群任务清单」一节
+- ⚠️ 安装时默认**放开 Agent 权限**（回车 = 放开，`--yes` 也放开，`--no-open-permissions` 不放开）：Claude Code 用自动模式，Gemini 全部自动同意，Codex 不再要你批准、不隔离运行，**可能直接改动或删除文件**，见 [docs/INSTALL.md](docs/INSTALL.md)「放开 Agent 权限」
+- ⚠️ 界面汉化插件（`zh-*`）是照 Herdr 0.1.18 自带的插件改的，Herdr 升级后界面可能对不上；到时重新运行 `./install.sh`，还不对就回报 Issue
+
+详细见 [docs/INSTALL.md](docs/INSTALL.md)。
+
+## 目前的限制
+
+各家 Agent 的支持程度不一样，Claude Code 和 Gemini（agy）最完整：
+
+| 功能 | Claude Code | Gemini（agy） | Codex | 本地模型（Ollama） |
+|---|---|---|---|---|
+| 开对话、拉群、拍板卡 | ✅ | ✅ | ✅ | ✅ |
+| QQ 聊天窗里看聊天记录 | ✅ | ✅ | ✅（需要 zstd） | ❌ 只能在终端视图里看 |
+| 群聊汇总里显示它的发言 | ✅ | ✅ | ✅（需要 zstd） | ❌ |
+| 在图形界面里点好友开对话时带上人设 | ✅ | ✅ | ✅ | ❌ 没有人设（用命令行 `herdr-new-chat --bot` 开、或当群成员时有） |
+| 休眠、点一下接着聊 | ✅ | ❌ | ❌ | ❌ |
+| 电脑或 Herdr 重启后自动接回对话 | ✅（zsh；bash 要求登录 shell 是 bash） | ❌ | ❌ | ❌ |
+| 进度条、群任务清单（plan-progress） | ✅ | ❌ | ❌ | ❌ |
+| 子对话、分身、Gemini 子对话这几个 Skill | ✅ | ❌ 要本机有 claude 命令 | ❌ 同左 | ❌ 同左 |
+
+Gemini、Codex 不能自动接回：本项目只有 Claude Code 的会话钩子（给终端贴会话号），没有给 agy、Codex 接钩子，重启后只剩一个空 shell，要自己重开。fish 等其他 shell 也不会自动接回。
+
+侧栏的 DeepSeek 图标只认用 `deepseek-code` 启动的对话；用安装脚本接的 DeepSeek 会显示成 Claude Code，不影响使用。
+
+这几处以后会单独补。想用 DeepSeek 的 API 跑 Claude Code，安装时会问你要不要接，步骤见 [docs/INSTALL.md](docs/INSTALL.md#用-deepseek-的-api-跑-claude-code)。想用别家的 API 网关，装好后跟你的 AI 说「帮我接别的 API 网关」，或者运行 `./install.sh --gateway 网关地址`，见 [docs/INSTALL.md](docs/INSTALL.md#接别的-api-网关不用-deepseek)。
+
+## 安装
+
+```bash
+git clone https://github.com/JasonHualun/hualun-qq2007.git
+cd hualun-qq2007
+./install.sh
+```
+
+装完完全退出 Herdr 再打开。详细说明见 [docs/INSTALL.md](docs/INSTALL.md)。安装脚本会先查你电脑上有哪些 Agent，只接已有的；一个都没有会问你要不要帮忙装 Claude Code 并接 DeepSeek（用 `--yes` 不提问时不会帮装），其余情况不替你装任何东西。
+
+## 版本和反馈
+
+当前版本见 [VERSION](VERSION)，每版改了什么见 [CHANGELOG.md](CHANGELOG.md)。遇到问题或有建议，到 [Issues](../../issues) 里提，报 Bug 时写上版本号。
+
+## 发布前检查（维护者）
+
+```bash
+python3 scripts/check_privacy.py   # 个人路径、邮箱、密钥
+python3 scripts/check_assets.py    # 每个素材都已登记来源、指纹对得上
+```
+
+改版本号时同时改三处：`VERSION`、`CHANGELOG.md`、`mods/hualun-qqbar/help.html` 底部。
+
+## 许可
+
+作者：花伦。代码、脚本和文档采用 [PolyForm Noncommercial 1.0.0](LICENSE)：**个人用、学习、二改、免费分享都可以，禁止商用**；分享时保留 LICENSE 和作者署名。它不是 OSI 认定的开源许可，准确说是「源码公开、非商用」。
+
+界面汉化插件（`zh-*`、`toast-edited`）是 Herdr 代码的衍生作品，仍按 Apache-2.0；自带的进度条插件 plan-progress 是第三方作品，仍按 MIT。QQ 时代怀旧素材不在许可范围内，版权归各自权利人；违反许可商用引起的纠纷由行为人自行承担，与作者无关。详见 [NOTICE.md](NOTICE.md)。

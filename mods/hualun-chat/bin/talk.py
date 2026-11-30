@@ -1,0 +1,739 @@
+# 把 Claude 或 Antigravity(Gemini) 对话记录整理成聊天消息 JSON（最近 30 轮）：[{who: me|ai, t: "09:05", text, tools}]
+# 用法：
+#   talk.py claude <session_id>            （或兼容旧写法：talk.py <session_id>）
+#   talk.py agy <pid> <cwd> [created_ms]   读取 Antigravity 对话记录 + 标题
+#   talk.py agy-title <pid> <cwd> [created_ms]  只取 Antigravity 自动生成的对话标题
+import json, re, sys, glob, os, sqlite3, subprocess, hashlib, shutil
+from datetime import datetime
+from urllib.parse import unquote
+from zoneinfo import ZoneInfo
+
+def _call_name():
+    # 用户称呼：~/.claude/herdr-quota/profile.json 的 callName，没填默认「你」
+    try:
+        with open(os.path.expanduser("~/.claude/herdr-quota/profile.json"), encoding="utf-8") as fh:
+            v = str(json.load(fh).get("callName") or "").strip()
+            return v or "你"
+    except Exception:
+        return "你"
+
+CALL_NAME = _call_name()
+BJ = ZoneInfo("Asia/Shanghai")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+VID_EXTS = {".mp4", ".mov", ".mkv", ".webm"}
+MEDIA_QUICK_RE = re.compile(r"\.(?:png|jpe?g|webp|gif|mp4|mov|mkv|webm)\b", re.I)
+MEDIA_PATTERNS = [
+    re.compile(r"file://([^)\s\"'<>]+?\.(?:png|jpe?g|webp|gif|mp4|mov|mkv|webm))", re.I),
+    re.compile(r"\]\(((?:/|~/)[^)\n]+?\.(?:png|jpe?g|webp|gif|mp4|mov|mkv|webm))\)", re.I),
+    re.compile(r"`((?:/|~/)[^`\n]+?\.(?:png|jpe?g|webp|gif|mp4|mov|mkv|webm))`", re.I),
+    re.compile(r"^\[(?:图片|视频)\]\s+(.+?\.(?:png|jpe?g|webp|gif|mp4|mov|mkv|webm))\s*$", re.I | re.M),
+    re.compile(r"((?:/|~/)[^\n\"'<>`()\[\]]+?\.(?:png|jpe?g|webp|gif|mp4|mov|mkv|webm))", re.I),
+]
+THUMBS_DIR = os.path.expanduser("~/.config/herdr-app/mods/hualun-chat/thumbs")
+
+def find_ffmpeg():
+    for cand in (shutil.which("ffmpeg"), "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"):
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+def make_thumb(path, kind):
+    try:
+        st = os.stat(path)
+        key = hashlib.md5(f"{path}:{int(st.st_mtime)}:{st.st_size}".encode("utf-8", "ignore")).hexdigest()[:14]
+        os.makedirs(THUMBS_DIR, exist_ok=True)
+        name = f"{key}.png"
+        dst = os.path.join(THUMBS_DIR, name)
+        rel = f"mods/hualun-chat/thumbs/{name}"
+        if os.path.isfile(dst) and os.path.getsize(dst) > 0:
+            return rel
+        if kind == "image":
+            sips = shutil.which("sips") or ("/usr/bin/sips" if os.path.isfile("/usr/bin/sips") else None)
+            if sips:
+                subprocess.run([sips, "-s", "format", "png", "-Z", "320", path, "--out", dst],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                if os.path.isfile(dst) and os.path.getsize(dst) > 0:
+                    return rel
+            ff = find_ffmpeg()
+            if ff:
+                subprocess.run([ff, "-y", "-i", path, "-vframes", "1", "-vf", "scale='min(320,iw)':-2", dst],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+                if os.path.isfile(dst) and os.path.getsize(dst) > 0:
+                    return rel
+        else:
+            ff = find_ffmpeg()
+            if ff:
+                for ss in ("0.5", "0"):
+                    subprocess.run([ff, "-y", "-ss", ss, "-i", path, "-vframes", "1", "-vf", "scale='min(360,iw)':-2", dst],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+                    if os.path.isfile(dst) and os.path.getsize(dst) > 0:
+                        return rel
+    except Exception:
+        pass
+    return ""
+
+def extract_media(text):
+    if not text or not MEDIA_QUICK_RE.search(text):
+        return []
+    found = []
+    seen = set()
+    for pat in MEDIA_PATTERNS:
+        for m in pat.finditer(text):
+            raw = unquote(m.group(1)).strip()
+            p = os.path.expanduser(raw)
+            if p in seen or not os.path.isfile(p):
+                continue
+            ext = os.path.splitext(p)[1].lower()
+            kind = "image" if ext in IMG_EXTS else ("video" if ext in VID_EXTS else "")
+            if not kind:
+                continue
+            seen.add(p)
+            thumb = make_thumb(p, kind)
+            found.append({"kind": kind, "file": p, "name": os.path.basename(p), "thumb": thumb})
+            if len(found) >= 6:
+                return found
+    return found
+
+def attach_media(msgs):
+    for m in msgs:
+        txt = m.get("text") or ""
+        if isinstance(txt, str) and txt:
+            med = extract_media(txt)
+            if med:
+                m["media"] = med
+    return msgs
+
+def hm(ts):
+    if not ts:
+        return ""
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).astimezone(BJ).strftime("%H:%M")
+    except Exception:
+        return ""
+
+def tool_label(name):
+    n = str(name or "").lower()
+    if any(k in n for k in ("run_command", "bash", "exec", "shell", "terminal")): return "执行命令"
+    if any(k in n for k in ("read_file", "read", "view", "grep", "glob", "find", "list")): return "查看文件"
+    if any(k in n for k in ("edit_file", "write_file", "edit", "write", "replace")): return "修改代码"
+    if any(k in n for k in ("search_web", "web", "browser", "fetch")): return "上网查找资料"
+    if any(k in n for k in ("image", "shot", "screenshot")): return "处理图片"
+    if any(k in n for k in ("subagent", "agent", "workflow")): return "派子助手干活"
+    if "update_steps" in n: return "整理任务清单"
+    return f"调用 {name}" if name else "思考回复"
+
+def doing_of(name, inp):
+    if name == "AskUserQuestion":
+        parts = []
+        for q in (inp.get("questions") or [])[:2]:
+            parts.append(f"问你「{q.get('question', '')}」")
+        return "；".join(parts) or "问你一个问题"
+    desc = inp.get("description") or inp.get("file_path") or inp.get("command") or inp.get("prompt") or ""
+    return tool_label(name) + (f"：{str(desc)[:120]}" if desc else "")
+
+_NICK = {}
+def relay_nick(attr):
+    """<hc from="t70 f_clip_02_5330_1"> → 那个 Bot 的 QQ 昵称；查不到就用 Bot 编号"""
+    parts = attr.split()
+    addr, bid = (parts + ["", ""])[:2]
+    if attr in _NICK:
+        return _NICK[attr]
+    name = title = ""
+    try:
+        g = json.loads(subprocess.run(["hc", "get", addr, "--json"], capture_output=True, text=True, timeout=3).stdout)
+        name = (g.get("labels") or {}).get("qq.nick", "")
+        title = re.sub(r"^[^\w\u4e00-\u9fff]+", "", str(g.get("title") or "")).strip()
+    except Exception:
+        pass
+    if not name:
+        try:
+            fr = json.load(open(os.path.expanduser("~/.claude/herdr-quota/friends.json"), encoding="utf-8"))
+            fr = fr if isinstance(fr, list) else fr.get("friends", [])
+            name = next((f.get("name", "") for f in fr if bid.startswith(f.get("id", "\0") + "_") or bid == f.get("id")), "")
+        except Exception:
+            pass
+    _NICK[attr] = name or (f"另一个对话（{title}）" if title else "") or bid or "另一个对话"
+    return _NICK[attr]
+
+RELAY_ONE = re.compile(r'<hc\s+from="([^"]*)"[^>]*>([\s\S]*?)(?:</hc>|$)')
+def tidy_relay(q):
+    """把成员经 hc 转来的汇报去掉标签，返回 (正文, 发送者昵称或空)"""
+    hits = RELAY_ONE.findall(q)
+    if not hits:
+        return q, ""
+    rest = RELAY_ONE.sub("", q).strip()
+    if len(hits) == 1 and not rest:
+        return hits[0][1].strip(), relay_nick(hits[0][0])
+    lines = [f"{relay_nick(a)}：{b.strip()}" for a, b in hits]
+    return "\n".join(lines + ([rest] if rest else [])), "成员汇报"
+
+SYS_TAGS = re.compile(r"<(system-reminder|task-notification|agent-message|teammate-message|command-[a-z]+|local-command-[a-z]+)[^>]*>[\s\S]*?</\1>")
+def clean_user(q):
+    """用户这一侧要显示的话：去掉终端/系统塞进来的标签。返回 (正文, 发送者)；正文为空就整条不显示。"""
+    q = SYS_TAGS.sub("", q or "").strip()
+    if re.match(r"\s*<(agent-message|teammate-message)\b", q):  # 子代理回报是系统塞进来的，不是用户说的
+        return "", ""
+    q = re.sub(r"<hc>[\s\S]*?(?:</hc>|$)", "", q).strip()  # 不带发送者的 <hc> 是 Herdr 系统通知（某对话卡住了等），终端里看
+    q = re.sub(r"</?pasted_content\b[^>]*>", "", q).strip()  # 粘贴块的包装标签，只留内容
+    q, relay_from = tidy_relay(q)
+    if relay_from and re.match(r"\s*你现在的固定身份是", q):  # 开 Bot 时塞进去的人设，不是对话
+        return "", ""
+    return q, relay_from
+
+def to_ts(ts):
+    if not ts:
+        return 0.0
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+def run_claude(sid):
+    files = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{sid}.jsonl")) or glob.glob(os.path.expanduser(f"~/.claude-deepseek/projects/*/{sid}.jsonl"))  # 后者是 DeepSeek（deepseek-code）的记录
+    if not files:
+        return {"stamp": "", "msgs": [], "activity": ""}
+    f = files[0]
+    def text(c):
+        if isinstance(c, str):
+            return c
+        return "\n\n".join(x.get("text", "") for x in (c or []) if x.get("type") == "text")
+    rounds = []
+    last_tool = ""
+    last_doing = ""  # 最近一次工具调用的大白话说明（被打断时告诉用户它在干嘛）
+    last_mid = ""    # 最近一段干活中途的话（不进聊天框，被打断时才拿出来）
+    with open(f, encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if '"type":"user"' not in line and '"type":"assistant"' not in line and '"type":"queued_command"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except Exception:
+                continue
+            c = (e.get("message") or {}).get("content")
+            if e.get("type") == "user":
+                if e.get("isMeta") or e.get("isCompactSummary"):
+                    continue
+                if isinstance(c, list) and any(x.get("type") == "tool_result" for x in c):
+                    continue
+                q, relay_from = clean_user(text(c))
+                if re.search(r"\[Request interrupted by user", q):  # Claude 内部英文提示，换成中文并说明打断时它在干嘛
+                    q = re.sub(r"\[Request interrupted by user[^\]]*\]", "", q).strip()
+                    q = ("（打断了）" + (f"\n它当时正在：{last_doing}" if last_doing else "") + (f"\n它刚说到：{last_mid[:300]}" if last_mid else "") + (f"\n{q}" if q else "")).strip()
+                if not q or q.startswith("This session is being continued"):
+                    continue
+                last_tool = last_doing = last_mid = ""
+                ts = to_ts(e.get("timestamp", ""))
+                me = {"who": "me", "t": hm(e.get("timestamp", "")), "ts": ts, "text": q[:2000]}
+                if relay_from:
+                    me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
+                rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
+            elif e.get("type") == "attachment":
+                # Claude Code 在干活中途被插队（absorbed_mid_turn）的用户消息，会记成 attachment/queued_command 而不是普通 user
+                att = e.get("attachment") or {}
+                if att.get("type") == "queued_command" and att.get("commandMode", "prompt") == "prompt":
+                    q, relay_from = clean_user(str(att.get("prompt") or ""))
+                    if q:
+                        last_tool = ""
+                        raw_ts = att.get("timestamp") or e.get("timestamp", "")
+                        ts = to_ts(raw_ts)
+                        me = {"who": "me", "t": hm(raw_ts), "ts": ts, "text": q[:2000]}
+                        if relay_from:
+                            me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
+                        rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
+            elif rounds:
+                ai = rounds[-1][1]
+                sr = (e.get("message") or {}).get("stop_reason")
+                a = text(c).strip()
+                # 只把最终回复（非 tool_use 中间自言自语）展示到聊天框；干活中的过程只记工具次数和当前动作。
+                if a and sr != "tool_use":
+                    ai["text"].append(a[:6000])
+                    last_mid = ""
+                elif a:
+                    last_mid = a
+                if not ai["t"]:
+                    ai["t"] = hm(e.get("timestamp", ""))
+                    t_ai = to_ts(e.get("timestamp", ""))
+                    if t_ai:
+                        ai["ts"] = t_ai
+                if isinstance(c, list):
+                    for x in c:
+                        if x.get("type") == "tool_use":
+                            ai["tools"] += 1
+                            last_tool = x.get("name", "")
+                            last_doing = doing_of(last_tool, x.get("input") or {})
+            if len(rounds) > 80:
+                rounds = rounds[-30:]
+    msgs = []
+    for me, ai in rounds[-30:]:
+        msgs.append(me)
+        if ai["text"] or ai["tools"]:
+            ai["text"] = "\n\n".join(ai["text"])
+            msgs.append(ai)
+    return {"stamp": str(os.path.getmtime(f)), "msgs": attach_media(msgs), "activity": tool_label(last_tool)}
+
+def agy_db_path():
+    return os.path.expanduser("~/.gemini/antigravity-cli/conversation_summaries.db")
+
+def find_agy_cid(pid, cwd, created_ms=0):
+    cands = []
+    lsof_ok = False
+    # 1. 用 lsof 收集该 agy 进程打开的所有 conversations/<uuid> 或 brain/<uuid>（可能同时包含子代理！）
+    if pid and str(pid).isdigit():
+        try:
+            out = subprocess.check_output(["lsof", "-Fn", "-p", str(pid)], stderr=subprocess.DEVNULL, text=True, timeout=3)
+            lsof_ok = True
+            seen = set()
+            for line in out.splitlines():
+                if not line.startswith("n"):
+                    continue
+                p = line[1:]
+                if "/antigravity-cli/conversations/" in p or "/antigravity-cli/brain/" in p:
+                    m = UUID_RE.search(p)
+                    if m and m.group(0) not in seen:
+                        seen.add(m.group(0))
+                        cands.append(m.group(0))
+        except Exception:
+            pass
+
+    db = agy_db_path()
+    # 过滤掉子代理（parent_conversation_id 非空），只选真正的主对话（优先最新修改且有 transcript 的）
+    if cands:
+        if len(cands) == 1:
+            return cands[0]
+        if os.path.exists(db):
+            try:
+                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+                placeholders = ",".join("?" for _ in cands)
+                rows = con.execute(
+                    f"SELECT conversation_id, parent_conversation_id, last_modified_time FROM conversation_summaries WHERE conversation_id IN ({placeholders})",
+                    cands,
+                ).fetchall()
+                con.close()
+                roots = [r for r in rows if not (r[1] or "").strip()]
+                if roots:
+                    roots.sort(key=lambda r: r[2] or "", reverse=True)
+                    return roots[0][0]
+            except Exception:
+                pass
+        # 若查库失败，选 transcript.jsonl 中包含 USER_INPUT 的第一个候选
+        for cid in cands:
+            f = os.path.expanduser(f"~/.gemini/antigravity-cli/brain/{cid}/.system_generated/logs/transcript.jsonl")
+            if os.path.exists(f):
+                try:
+                    with open(f, encoding="utf-8", errors="ignore") as fh:
+                        if '"USER_INPUT"' in fh.read(65536):
+                            return cid
+                except Exception:
+                    pass
+        return cands[0]
+
+    # lsof 成功执行但该进程未打开任何会话文件 → 说明是刚拉起、还没发过消息的新对话，直接返回 None，绝不按 cwd 串台读同目录其他活跃对话。
+    if lsof_ok:
+        return None
+
+    # 2. 兜底：按 cwd 在 conversation_summaries.db 里找最近活跃的非子代理主对话
+    # 若提供了终端创建时间 created_ms，则只认创建时间之后（允许 5 秒误差）才活跃过的对话，避免新建对话未发言前串台读到旧对话。
+    if cwd and os.path.exists(db):
+        try:
+            norm = os.path.normpath(cwd)
+            min_ts = (int(created_ms) / 1000.0 - 5.0) if int(created_ms or 0) > 0 else 0.0
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+            rows = con.execute(
+                "SELECT conversation_id, workspace_uris, last_modified_time, parent_conversation_id FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 50"
+            ).fetchall()
+            con.close()
+            for cid, uris_raw, lm, parent_id in rows:
+                if (parent_id or "").strip():
+                    continue
+                if min_ts > 0:
+                    lm_ts = to_ts(lm)
+                    if lm_ts <= 0 or lm_ts < min_ts:
+                        continue
+                try:
+                    uris = json.loads(uris_raw) if uris_raw else []
+                except Exception:
+                    uris = []
+                for u in uris:
+                    if isinstance(u, str) and u.startswith("file://") and os.path.normpath(unquote(u[7:])) == norm:
+                        return cid
+        except Exception:
+            pass
+    return None
+
+def get_agy_title(cid):
+    db = agy_db_path()
+    if not cid or not os.path.exists(db):
+        return ""
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+        row = con.execute("SELECT title FROM conversation_summaries WHERE conversation_id = ?", (cid,)).fetchone()
+        con.close()
+        return (row[0] or "").strip() if row else ""
+    except Exception:
+        return ""
+
+def extract_agy_user_text(raw):
+    if not raw:
+        return ""
+    m = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", raw)
+    if m:
+        return m.group(1).strip()
+    cleaned = re.sub(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>[\s\S]*?</\1>", "", raw)
+    return cleaned.strip()
+
+def has_cjk(s):
+    return bool(re.search(r"[\u4e00-\u9fff]", s or ""))
+
+def first_user_cn(f):
+    if not os.path.exists(f):
+        return ""
+    try:
+        with open(f, encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if '"USER_INPUT"' not in line:
+                    continue
+                e = json.loads(line)
+                if e.get("type") == "USER_INPUT":
+                    q = extract_agy_user_text(e.get("content", ""))
+                    if q and not q.startswith("/"):
+                        first = q.splitlines()[0].strip()
+                        first = re.sub(r"^(请|帮我|麻烦|你能|能不能|给我|把|一下)+", "", first).strip()
+                        return first[:12]
+    except Exception:
+        pass
+    return ""
+
+def run_agy(pid, cwd, created_ms=0, title_only=False):
+    cid = find_agy_cid(pid, cwd, created_ms)
+    if not cid:
+        return {"stamp": "", "cid": "", "title": "", "msgs": []}
+    title = get_agy_title(cid)
+    f = os.path.expanduser(f"~/.gemini/antigravity-cli/brain/{cid}/.system_generated/logs/transcript.jsonl")
+    # 保证起名优先是中文：若数据库自动标题是纯英文，就从用户第一句中文消息提炼短标题
+    if not title or not has_cjk(title):
+        cn = first_user_cn(f)
+        if cn and has_cjk(cn):
+            title = cn
+    if title_only:
+        return {"cid": cid, "title": title}
+    if not os.path.exists(f):
+        return {"stamp": "", "cid": cid, "title": title, "msgs": []}
+    rounds = []
+    last_tool = ""
+    with open(f, encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if '"USER_INPUT"' not in line and '"PLANNER_RESPONSE"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except Exception:
+                continue
+            et = e.get("type")
+            if et == "USER_INPUT":
+                q, relay_from = clean_user(extract_agy_user_text(e.get("content", "")))
+                media = e.get("media") or []
+                if media:
+                    q = (q + f"\n[附带 {len(media)} 张图片]").strip()
+                if not q:
+                    continue
+                last_tool = ""
+                ts = to_ts(e.get("created_at", ""))
+                me = {"who": "me", "t": hm(e.get("created_at", "")), "ts": ts, "text": q[:2000]}
+                if relay_from:
+                    me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
+                rounds.append([
+                    me,
+                    {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0},
+                ])
+            elif et == "PLANNER_RESPONSE" and rounds:
+                ai = rounds[-1][1]
+                tcs = e.get("tool_calls") or []
+                c = (e.get("content") or "").strip()
+                # 只把最终回复（不带 tool_calls）展示到聊天框，滤掉调工具前的中间碎碎念。
+                if c and not tcs:
+                    ai["text"].append(c[:6000])
+                if not ai["t"]:
+                    ai["t"] = hm(e.get("created_at", ""))
+                    t_ai = to_ts(e.get("created_at", ""))
+                    if t_ai:
+                        ai["ts"] = t_ai
+                ai["tools"] += len(tcs)
+                if tcs:
+                    last_tool = tcs[-1].get("name", "")
+            if len(rounds) > 80:
+                rounds = rounds[-30:]
+    msgs = []
+    for me, ai in rounds[-30:]:
+        msgs.append(me)
+        if ai["text"] or ai["tools"]:
+            ai["text"] = "\n\n".join(ai["text"])
+            msgs.append(ai)
+    return {"stamp": str(os.path.getmtime(f)), "cid": cid, "title": title, "msgs": attach_media(msgs), "activity": tool_label(last_tool)}
+
+# ---------- Codex ----------
+# Codex 的会话记录在 ~/.codex/sessions/YYYY/MM/DD/rollout-<本地时间>-<id>.jsonl[.zst]。
+# 新版本默认 zstd 压缩；解压优先用系统 zstd 命令，其次 Python 3.14+ 的 compression.zstd，
+# 再其次 pip 的 zstandard。都没有就返回空（界面提示看终端），不影响别的功能。
+CODEX_NAME_RE = re.compile(r"rollout-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})")
+CODEX_INJECT_PREFIXES = (
+    "# AGENTS.md instructions", "# Files mentioned by the user:", "<user_instructions",
+    "<environment_context", "<external_codex", "<turn_aborted", "<INSTRUCTIONS>",
+)
+
+def codex_sessions_root():
+    return os.path.expanduser("~/.codex/sessions")
+
+def _codex_read(path):
+    """读 Codex 会话文件（可能是 zstd 压缩）。读不了返回 None。"""
+    if path.endswith(".zst"):
+        z = shutil.which("zstd")
+        if z:
+            try:
+                r = subprocess.run([z, "-dc", path], capture_output=True, timeout=20)
+                if r.returncode == 0:
+                    return r.stdout.decode("utf-8", "ignore")
+            except Exception:
+                pass
+        try:  # Python 3.14+
+            from compression import zstd as _zstd
+            with open(path, "rb") as fh:
+                return _zstd.decompress(fh.read()).decode("utf-8", "ignore")
+        except Exception:
+            pass
+        try:  # pip install zstandard
+            import zstandard
+            with open(path, "rb") as fh:
+                return zstandard.ZstdDecompressor().decompress(fh.read()).decode("utf-8", "ignore")
+        except Exception:
+            return None
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            return fh.read()
+    except Exception:
+        return None
+
+def _codex_meta(path):
+    """只读会话文件第一行（session_meta），拿到 cwd 和时间。"""
+    raw = _codex_read(path)
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw.split("\n", 1)[0]).get("payload") or {}
+    except Exception:
+        return {}
+
+def find_codex_file(cwd, created_ms=0):
+    """按「开终端的时间 + 工作目录」找这次对话对应的会话文件。"""
+    root = codex_sessions_root()
+    if not os.path.isdir(root):
+        return ""
+    start = (created_ms or 0) / 1000.0
+    cands = []
+    for p in glob.glob(os.path.join(root, "*", "*", "*", "rollout-*.jsonl*")):
+        m = CODEX_NAME_RE.search(os.path.basename(p))
+        if not m:
+            continue
+        try:
+            # 文件名里是本地时间（不带时区），直接按本地时区换算
+            t = datetime(*[int(x) for x in m.groups()]).timestamp()
+        except Exception:
+            continue
+        if start and t < start - 120:
+            continue
+        cands.append((t, p))
+    if not cands:
+        return ""
+    cands.sort()
+    if not start:
+        return cands[-1][1]
+    want = os.path.normpath(cwd or "")
+    for _t, p in cands[:8]:
+        meta = _codex_meta(p)
+        got = os.path.normpath(str(meta.get("cwd") or ""))
+        if want and got == want:
+            return p
+    # 工作目录都对不上：多半是它自己的记录还没写出来，宁可先空着，也别显示成别的 Codex 对话的
+    return ""
+
+def clean_codex_user(q):
+    """Codex 会把 AGENTS.md 和一堆内部 XML 当 user 消息记下来，这些不显示。"""
+    s = (q or "").strip()
+    if not s:
+        return "", ""
+    for pre in CODEX_INJECT_PREFIXES:
+        if s.startswith(pre):
+            return "", ""
+    if s.startswith("<") and re.match(r"^<[a-z_]+>[\s\S]*</[a-z_]+>$", s):
+        return "", ""
+    return clean_user(s)
+
+def run_codex(pid, cwd, created_ms=0):
+    f = find_codex_file(cwd, created_ms)
+    if not f:
+        return {"stamp": "", "msgs": [], "activity": ""}
+    raw = _codex_read(f)
+    if raw is None:
+        return {"stamp": "", "msgs": [], "activity": "", "noread": True}
+    rounds = []
+    last_tool = ""
+    for line in raw.splitlines():
+        try:
+            e = json.loads(line)
+        except Exception:
+            continue
+        if e.get("type") != "response_item":
+            continue
+        p = e.get("payload") or {}
+        t = p.get("type")
+        ts_raw = e.get("timestamp", "")
+        if t == "message" and p.get("role") == "user":
+            c = "\n".join(x.get("text", "") for x in (p.get("content") or []) if x.get("type") == "input_text")
+            q, relay_from = clean_codex_user(c)
+            if not q:
+                continue
+            last_tool = ""
+            ts = to_ts(ts_raw)
+            me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": q[:2000]}
+            if relay_from:
+                me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
+            rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
+        elif t == "message" and p.get("role") == "assistant" and rounds:
+            ai = rounds[-1][1]
+            a = "\n".join(x.get("text", "") for x in (p.get("content") or []) if x.get("type") == "output_text").strip()
+            if a:
+                ai["text"].append(a[:6000])
+            if not ai["t"]:
+                ai["t"] = hm(ts_raw)
+                t_ai = to_ts(ts_raw)
+                if t_ai:
+                    ai["ts"] = t_ai
+        elif t in ("function_call", "custom_tool_call") and rounds:
+            ai = rounds[-1][1]
+            ai["tools"] += 1
+            last_tool = p.get("name", "")
+        if len(rounds) > 80:
+            rounds = rounds[-30:]
+    msgs = []
+    for me, ai in rounds[-30:]:
+        msgs.append(me)
+        if ai["text"] or ai["tools"]:
+            ai["text"] = "\n\n".join(ai["text"])
+            msgs.append(ai)
+    return {"stamp": str(os.path.getmtime(f)), "msgs": attach_media(msgs), "activity": tool_label(last_tool)}
+
+GROUP_COLORS = ["#0b5cb8", "#7c3aed", "#b45309", "#0f766e", "#be185d", "#4338ca"]
+
+HC_RELAY = re.compile(r"<hc\b[^>]*>[\s\S]*?(</hc>|$)")
+
+def run_group(members_json):
+    try:
+        members = json.loads(members_json)
+    except Exception:
+        return {"stamp": "", "msgs": []}
+    # 计算最早一个子对话的创建时间（往前宽限 90 秒，保留拉群指令，滤掉更早的旧单聊）
+    # 2026-11-29：成员是「用原会话 id 重新拉回来」的时，终端创建时间是新造的时间，会把群里的旧消息全滤掉，
+    # 群看起来像空的。这种情况改用它那个会话里最早一条消息的时间当初点（拿不到就还按创建时间）。
+    kid_starts = []
+    for _m in members:
+        if _m.get("isParent"):
+            continue
+        _cms = int(_m.get("created_ms") or 0) / 1000.0
+        _start = _cms if _cms > 0 else 0.0
+        _sid = _m.get("sid") or ""
+        if _sid and not _m.get("isAgy") and not _m.get("isCodex"):
+            try:
+                _ts0 = [x.get("ts") for x in run_claude(_sid).get("msgs", []) if x.get("ts")]
+                if _ts0 and (_start == 0.0 or min(_ts0) < _start):
+                    _start = min(_ts0)
+            except Exception:
+                pass
+        if _start > 0:
+            kid_starts.append(_start)
+    since_ts = (min(kid_starts) - 90.0) if kid_starts else 0.0
+
+    merged = []
+    stamps = []
+    for idx, m in enumerate(members):
+        is_parent = bool(m.get("isParent"))
+        is_agy = bool(m.get("isAgy"))
+        name = m.get("name") or m.get("addr") or "成员"
+        color = GROUP_COLORS[idx % len(GROUP_COLORS)]
+        if is_agy:
+            res = run_agy(m.get("pid", ""), m.get("cwd", ""), int(m.get("created_ms") or 0), title_only=False)
+        elif m.get("isCodex"):
+            res = run_codex(m.get("pid", ""), m.get("cwd", ""), int(m.get("created_ms") or 0))
+        else:
+            res = run_claude(m.get("sid", "")) if m.get("sid") else {"stamp": "", "msgs": []}
+        stamps.append(f"{m.get('addr')}:{res.get('stamp', '')}")
+        for msg in res.get("msgs", []):
+            ts = msg.get("ts") or 0.0
+            if since_ts > 0 and ts > 0 and ts < since_ts:
+                continue
+            if msg.get("who") == "me":
+                if msg.get("relay"):
+                    continue  # 成员经 hc 转给群主的汇报，成员自己的回复已单独显示
+                # 经 hc 转来的（群主派活、成员互相汇报）带 <hc from=…> 标记，不算用户发言；剩下的才是用户自己打的字
+                t = HC_RELAY.sub("", str(msg.get("text") or ""))
+                t = re.sub(r"</?pasted_content[^>]*>", "", t).strip()
+                if not t:
+                    continue
+                core = t
+                if not is_parent:
+                    t = f"@{name} {t}"  # 用户在群里 @ 单个成员发的话
+                merged.append({**msg, "text": t, "sender": CALL_NAME, "badge": "群主老板", "color": "#008a2e", "_core": core})
+            else:
+                if not msg.get("text") and not msg.get("tools"):
+                    continue
+                badge = "👑 群主" if is_parent else "成员"
+                merged.append({**msg, "sender": name, "badge": badge, "color": color})
+    merged.sort(key=lambda x: x.get("ts") or 0.0)
+    # @全体成员是给每个成员各发一份，每个人的记录里都有这句：15 秒内正文相同的用户发言合并成一条，标成 @全体成员
+    deduped = []
+    for msg in merged:
+        core = msg.pop("_core", None)
+        if core is not None:
+            prev = next((x for x in reversed(deduped[-12:]) if x.get("_core2") == core and abs((x.get("ts") or 0) - (msg.get("ts") or 0)) < 15), None)
+            if prev is not None:
+                prev["_hits"] = prev.get("_hits", 1) + 1
+                prev["text"] = f"@全体成员 {core}"
+                continue
+            msg["_core2"] = core
+        deduped.append(msg)
+    for msg in deduped:
+        msg.pop("_core2", None)
+        msg.pop("_hits", None)
+    merged = deduped
+    return {"stamp": "|".join(stamps), "msgs": merged[-60:]}
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print(json.dumps({"stamp": "", "msgs": []}))
+        return
+    mode = args[0]
+    if mode == "claude":
+        res = run_claude(args[1] if len(args) > 1 else "")
+    elif mode == "agy":
+        pid = args[1] if len(args) > 1 else ""
+        cwd = args[2] if len(args) > 2 else ""
+        cms = int(args[3]) if len(args) > 3 and args[3].isdigit() else 0
+        res = run_agy(pid, cwd, cms, title_only=False)
+    elif mode == "agy-title":
+        pid = args[1] if len(args) > 1 else ""
+        cwd = args[2] if len(args) > 2 else ""
+        cms = int(args[3]) if len(args) > 3 and args[3].isdigit() else 0
+        res = run_agy(pid, cwd, cms, title_only=True)
+    elif mode == "codex":
+        pid = args[1] if len(args) > 1 else ""
+        cwd = args[2] if len(args) > 2 else ""
+        cms = int(args[3]) if len(args) > 3 and args[3].isdigit() else 0
+        res = run_codex(pid, cwd, cms)
+    elif mode == "group":
+        res = run_group(args[1] if len(args) > 1 else "[]")
+    else:
+        res = run_claude(mode)
+    print(json.dumps(res, ensure_ascii=False))
+
+if __name__ == "__main__":
+    main()

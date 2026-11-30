@@ -1,0 +1,221 @@
+// 底部额度栏：按当前打开/聚焦的大模型显示对应额度（Claude 显示 Claude，Antigravity/Gemini 显示 Gemini 真实 5小时/本周进度条与重置倒计时）。
+// 只显示本机装了的：看 ~/.claude/herdr-quota/models.json 里有哪些 provider（安装脚本按本机找到的 Agent 生成）。
+// Claude 订阅额度：读 ~/.claude/herdr-quota/quota.json（Claude Code 状态栏命令 herdr-statusline 写入，安装脚本经你同意后接上）。
+// Gemini 订阅额度：通过官方 `agy -p "/usage"` 获取并缓存到 ~/.claude/herdr-quota/gemini-quota.json（本 mod 自带的 agy_usage.py）。
+// 今日花费：hualun-agents 的 scan.py 汇总进 hualun-desk.json 的 today（按 API 价折算，订阅用户只是参考）。
+import { View, div, svg } from "gpui-kit";
+import { h_flex } from "gpui-base";
+import { exec, home, readTextFile, watchFolder, theme, notify, run, layout, focused, panes, agents, shared } from "herdr";
+
+const findNode = (n, id) => n?.id === id ? n : (n?.children ?? []).reduce((f, c) => f ?? findNode(c, id), null);
+
+const WINDOWS = [["five_hour", "5小时"], ["seven_day", "本周"]];
+
+function resetMs(v) {
+  if (v == null) return null;
+  if (typeof v === "number") return v < 1e12 ? v * 1000 : v;
+  const ms = Date.parse(v);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function span(ms) {
+  const m = Math.max(0, Math.round(ms / 60000));
+  if (m < 60) return `${m}分`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}时${m % 60 ? `${m % 60}分` : ""}`;
+  const d = Math.floor(h / 24);
+  return `${d}天${h % 24 ? `${h % 24}时` : ""}`;
+}
+
+export default class Quota extends View {
+  init(_props, cx) {
+    this.dir = `${home()}/.claude/herdr-quota`;
+    this.data = null;
+    this.gemini = null;
+    this.gemBusy = false;
+    this.lastAddr = null;
+    this.installed = null;   // null = 还没读到 models.json，先当全装了
+    this.load(cx);
+    this.refreshGemini(cx, false);
+    // 每分钟刷新本地文件与倒计时，每 5 分钟后台刷新一次 Gemini 实时额度。
+    cx.timer.every(60000, (cx) => this.load(cx));
+    cx.timer.every(5 * 60000, (cx) => this.refreshGemini(cx, false));
+    cx.spawn(async (cx) => {
+      await exec("mkdir", ["-p", this.dir]);
+      for (;;) {
+        try { await watchFolder(this.dir); } catch { return; }
+        this.load(cx);
+      }
+    });
+  }
+
+  activeProvider() {
+    const f = focused();
+    if (f?.terminal) this.lastAddr = f.terminal;
+    else if (!this.lastAddr) this.lastAddr = panes().find((p) => p.terminal && p.focused)?.terminal ?? panes().find((p) => p.terminal)?.terminal ?? null;
+    const addr = this.lastAddr;
+    if (!addr) return "both";
+    const a = agents().find((x) => x.address === addr) ?? panes().find((p) => p.terminal === addr);
+    const sig = `${a?.program?.key ?? ""} ${a?.program?.name ?? ""} ${a?.title ?? ""}`.toLowerCase();
+    if (/antigravity|agy|gemini/.test(sig)) return "gemini";
+    if (/claude/.test(sig)) return "claude";
+    return "both";
+  }
+
+  load(cx) {
+    cx.spawn(async (cx) => {
+      const text = await readTextFile(`${this.dir}/quota.json`).catch(() => "");
+      try { this.data = text ? JSON.parse(text) : null; } catch {}
+      const mtext = await readTextFile(`${this.dir}/models.json`).catch(() => "");
+      try {
+        const ids = (JSON.parse(mtext)?.providers ?? []).map((x) => x?.id);
+        this.installed = { claude: ids.includes("claude") || ids.includes("deepseek"), gemini: ids.includes("gemini") };
+      } catch {}
+      const desk = await readTextFile(`${this.dir}/hualun-desk.json`).catch(() => "");
+      try { this.today = desk ? JSON.parse(desk).today : null; } catch {}
+      const gtext = await readTextFile(`${this.dir}/gemini-quota.json`).catch(() => "");
+      try {
+        const g = gtext ? JSON.parse(gtext) : null;
+        if (g?.windows?.length) this.gemini = g;
+      } catch {}
+      this.warn();
+      cx.notify();
+    });
+  }
+
+  has(p) { return this.installed ? this.installed[p] : true; }
+
+  refreshGemini(cx, force = false) {
+    if (this.gemBusy || !this.has("gemini")) return;
+    this.gemBusy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const args = [`${home()}/.config/herdr-app/mods/hualun-quota/agy_usage.py`, ...(force ? ["--force"] : [])];
+        const r = await exec("python3", args, { timeout: 30000 });
+        if (r.code === 0 && r.stdout) {
+          const g = JSON.parse(r.stdout);
+          if (g?.windows?.length) this.gemini = g;
+        }
+      } catch {}
+      this.gemBusy = false;
+      this.warn();
+      cx.notify();
+    });
+  }
+
+  // 快见底提醒：任何一格到 90% 提醒一次（同一个重置周期只提醒一次）。
+  warn() {
+    this.warned ??= new Set();
+    const rl = this.data?.rate_limits ?? {};
+    const all = [
+      ...WINDOWS.filter(([k]) => rl[k]).map(([k, label]) => [`Claude ${label}`, rl[k]]),
+      ...(this.gemini?.windows ?? []).map(([label, w]) => [`Gemini ${label}`, w]),
+    ];
+    for (const [name, w] of all) {
+      const key = `${name}@${w.resets_at}`;
+      if ((w.used_percentage ?? 0) >= 90 && !this.warned.has(key)) {
+        this.warned.add(key);
+        notify({ title: `${name}额度快用完了`, body: `已用 ${Math.round(w.used_percentage)}%`, level: "warning" });
+      }
+    }
+  }
+
+  color(t, pct) {
+    if (pct >= 90) return t.blocked;
+    if (pct >= 70) return t.working;
+    return t.accent;
+  }
+
+  item(t, label, w, now, key = label) {
+    const pct = Math.round(w.used_percentage ?? 0);
+    const rem = Math.max(0, 100 - pct);
+    const reset = resetMs(w.resets_at);
+    const resetTip = reset != null && reset > now ? ` · ${span(reset - now)}后重置` : "";
+    return h_flex().id(`q-${key}`).gap(6).items_center().tooltip(`${label}：已用 ${pct}%，剩余 ${rem}%${resetTip}`)
+      .child(div().text_color(t.dim).child(label))
+      .child(div().w(44).h(5).rounded(3).bg(t.border)
+        .child(div().h_full().w(Math.min(44, (44 * pct) / 100)).rounded(3).bg(this.color(t, pct))))
+      .child(div().text_color(pct >= 70 ? this.color(t, pct) : t.foreground).child(`${pct}%`))
+      .when(reset != null && reset > now, (el) => el.child(div().id(`reset-${key}`).text_color(t.dim).child(`↻${span(reset - now)}`)));
+  }
+
+  // 聊天窗正在看的那个对话用了多少上下文（hualun-chat 算好放在 shared 里）
+  ctxItem(t) {
+    const pct = shared("hualun.ctxPct");
+    const col = pct >= 80 ? t.blocked ?? "#e5534b" : pct >= 50 ? "#d69d2c" : "#3fa34d";
+    return h_flex().id("q-ctx").gap(6).items_center()
+      .tooltip(`正在看的这个对话已用 ${pct}% 上下文。到 80% 以上快自动压缩了，聊完一段时可以发 /compact 主动压缩。`)
+      .child(div().text_color(t.dim).child("上下文"))
+      .child(div().text_color(pct >= 50 ? col : t.foreground).child(`${pct}%`));
+  }
+
+  render() {
+    const t = theme();
+    const now = Date.now();
+    const provider = this.activeProvider();
+    // 只显示本机装了的；聚焦的是 Codex / 本地模型这类没有额度数据的，就两边都显示（装了的才显示）
+    const showClaude = this.has("claude") && (provider === "claude" || provider === "both" || !this.has("gemini"));
+    const showGemini = this.has("gemini") && (provider === "gemini" || provider === "both" || !this.has("claude"));
+    const rl = this.data?.rate_limits;
+    const shown = WINDOWS.filter(([k]) => rl?.[k]);
+    const age = this.data?.updated ? now - this.data.updated * 1000 : 0;
+    const hasGem = Boolean(this.gemini?.windows?.length);
+    const gAge = hasGem && this.gemini.at ? now - this.gemini.at : 0;
+
+    let bar = h_flex().size_full().px(14).gap(14).items_center().bg(t.chrome).border_t(1).border_color(t.border)
+      .text_size(11.8).text_color(t.muted);
+
+    if (showClaude) {
+      bar = bar.child(div().text_color(t.foreground).child("Claude"));
+      if (!shown.length) {
+        bar = bar.child(div().id("q-none").text_color(t.dim)
+          .tooltip("订阅额度来自 Claude Code 的状态栏命令 herdr-statusline（安装脚本会问要不要接上）。用 API Key / DeepSeek 的没有订阅额度，这里一直空着是正常的。")
+          .child("发一条消息后显示"));
+      } else {
+        bar = bar
+          .children(shown.map(([k, label]) => this.item(t, label, rl[k], now)))
+          .when(this.today > 0, (el) => el.child(h_flex().id("today").gap(6).tooltip("今天按 API 价折算的花费")
+            .child(div().text_color(t.dim).child("今日"))
+            .child(div().text_color(t.foreground).child(`$${this.today.toFixed(2)}`))))
+          .when(age > 10 * 60000, (el) => el.child(div().text_color(t.dim).child(`${span(age)}前`)));
+      }
+    }
+
+    if (showClaude && showGemini) {
+      bar = bar.child(div().w(1).h(12).bg(t.border));
+    }
+
+    if (showGemini) {
+      bar = bar.child(div().text_color(t.foreground).child("Gemini"));
+      if (hasGem) {
+        bar = bar
+          .children(this.gemini.windows.map(([label, w]) => this.item(t, label, w, now, `g-${label}`)))
+          .when(gAge > 10 * 60000, (el) => el.child(div().id("g-age").text_color(t.dim).child(`${span(gAge)}前`)));
+      } else {
+        bar = bar.child(div().text_color(t.dim).child(this.gemBusy ? "正在查询 Gemini 额度…" : "点右侧 ↻ 刷新 Gemini 额度"));
+      }
+      bar = bar.child(div().id("g-refresh").px(5).h(18).flex().items_center().rounded(4).cursor_pointer()
+        .text_size(11).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("立即刷新 Gemini 实时额度")
+        .on_click((_e, cx) => this.refreshGemini(cx, true))
+        .child(this.gemBusy ? "…" : "↻"));
+    }
+
+    return bar
+      // 聊天窗正在看的那个对话的上下文占比（Claude、Gemini 都有）
+      .when(shared("hualun.ctxPct") != null, (el) => el.child(div().w(1).h(12).bg(t.border)).child(this.ctxItem(t)))
+      .child(div().flex_1())
+      // 右栏开关：右栏收起后从这里放出来（同 ⌘⇧J）。
+      .child(div().id("q-drawer").p(3).rounded(5).cursor_pointer().text_color(t.dim)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("右栏：协作与交付 / 网页预览（⌘⇧J）")
+        .on_click(() => {
+          const panel = findNode(layout(), "panel");
+          if (panel && !panel.hidden && findNode(layout(), "panel-body")?.active === "drawer") return run("layout.hide", { id: "panel" });
+          run("layout.select", { stack: "panel-body", child: "drawer" });
+          run("layout.show", { id: "panel" });
+        })
+        .child(svg("mods/workspace-chrome/panel-right.svg").size(14)));
+  }
+}

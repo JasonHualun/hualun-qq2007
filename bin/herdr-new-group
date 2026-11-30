@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""
+herdr-new-group: 由 Agent 或命令行自动拉起 Herdr QQ 群（自动注入 Bot 人设、记忆本、qq.group/qq.nick 标记）。
+
+两种用法：
+1. 在当前主对话内直接拉成员进群（如口播总控自己拉群）：
+   herdr-new-group --members f_clip_02,f_clip_03,f_clip_04 --name "口播剪辑群"
+2. 从外部（如项目总控）开一个全新群主 + 成员群：
+   herdr-new-group --project "1-真人口播" --host f_clip_01 --members f_clip_02,f_clip_03,f_clip_04 --name "口播剪辑群"
+
+权限（开群那一刻定死，之后改要重新拉这个人）：
+- 默认每个成员都「只能看」：能读文件、能讨论、能用 hc send/read/wait/ls/get 传话，不能改文件、不能跑别的命令。
+- 群主用 --can-edit 指定谁能改文件：写成员序号（1 起，按 --members 顺序）或 Bot id，逗号分隔，如 --can-edit 1,3。
+- 群主自己是只读的，就不能给成员改文件的权限。只读只管得住 Claude Code 外壳的成员（Claude、DeepSeek），Gemini 等会在 warnings 里提醒。
+同一个 Bot 拉进来好几个时，名字显示成「群名·1号·Bot 本名」「群名·2号·Bot 本名」，和分身（「2号·Bot 本名」）分开。
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+FRIENDS_FILE = os.path.join(HOME, ".claude/herdr-quota/friends.json")
+MODELS_FILE = os.path.join(HOME, ".claude/herdr-quota/models.json")
+NEW_CHAT_BIN = os.path.join(HOME, ".local/bin/herdr-new-chat")
+HC_BIN = "hc"
+
+SUPPORTED_PROVIDERS = ("claude", "gemini", "codex", "ollama", "deepseek")
+# 每家 provider 实际要启动的命令（检查有没有装用）
+# deepseek：用 Claude Code 外壳跑 DeepSeek 的 deepseek-code 启动器（单独配置目录，见 docs/INSTALL.md）
+PROVIDER_CMD = {"claude": "claude", "gemini": "agy", "codex": "codex", "ollama": "ollama", "deepseek": "deepseek-code"}
+SHELL_NAMES = {"zsh", "bash", "fish", "sh", "dash", "-zsh", "-bash", "-sh", "login"}
+# ollama 模型名只许这些字符（如 qwen3:8b、library/llama3.2:latest），不许以 - 开头
+OLLAMA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+
+
+class CliError(Exception):
+    """要按约定输出 {"ok": false, "error": ...} 的错误"""
+
+    def __init__(self, msg, **extra):
+        super().__init__(msg)
+        self.extra = extra
+
+
+def _call_name():
+    """用户称呼：~/.claude/herdr-quota/profile.json 的 callName；没填默认「用户」（写进给 AI 的提示词）。"""
+    try:
+        with open(os.path.expanduser("~/.claude/herdr-quota/profile.json"), encoding="utf-8") as fh:
+            return str(json.load(fh).get("callName") or "").strip() or "用户"
+    except Exception:
+        return "用户"
+
+CALL_NAME = _call_name()
+
+HERDR_CHAT_STYLE = (
+    f"【Herdr 对话口吻】你正在 Herdr 聊天窗里跟{CALL_NAME}说话。如果你有固定人设就按人设聊；"
+    "没有就正常说人话。直接讲重点，不要套「已修复 / 改动内容 / 验证结果」这种终端报告模板，"
+    f"也不要堆小标题和废话；真要分点可以简短 123，验证过了就一句带过，别把一堆文件路径和长日志刷屏，{CALL_NAME}问细节再展开。"
+)
+
+# 班子记忆规矩只写在 teams/班子记忆规矩.md 一处，这里只指过去
+# 只读成员：整类禁掉写文件、改文件，跑命令先过门卫 herdr-readonly-guard（只放行 hc 传话命令）
+READONLY_FLAGS = [
+    "--disallowedTools", "Edit", "Write", "NotebookEdit",
+    "--settings", json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": os.path.expanduser("~/.local/bin/herdr-readonly-guard")}]}]}}),
+]
+
+
+def is_readonly_argv(argv):
+    argv = [str(x) for x in (argv or [])]
+    return any("herdr-readonly-guard" in x for x in argv) or any(argv[i] == "--permission-mode" and i + 1 < len(argv) and argv[i + 1] in ("plan", "dontAsk") for i in range(len(argv)))
+
+
+def short_group(name):
+    # 群名太长侧栏放不下，取前 8 个字
+    return str(name or "群").strip()[:8]
+
+
+TEAM_MEMORY = f"【班子记忆】先读 {os.path.expanduser('~')}/.claude/herdr-quota/teams/班子记忆规矩.md，按它判断这件活要不要建班子记忆、读哪本。"
+
+
+
+def trust_folder(provider, folder):
+    """安装时放开了权限，才把要进的这个文件夹标成信任（herdr-trust 自己判断；出错不影响开对话）。"""
+    tool = os.path.join(HOME, ".local/bin/herdr-trust")
+    if folder and os.path.exists(tool):
+        try:
+            subprocess.run([tool, provider, folder], capture_output=True, timeout=10)
+        except Exception:
+            pass
+
+def run_cmd(argv, timeout=20):
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+
+
+def load_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def lookup_bot(query):
+    data = load_json(FRIENDS_FILE, {}) or {}
+    friends = data.get("friends") or []
+    q = query.strip()
+    for f in friends:
+        if f.get("id") == q or f.get("name") == q:
+            return f
+    ql = q.lower()
+    for f in friends:
+        if str(f.get("id") or "").lower() == ql:
+            return f
+    # 子串命中多个就不猜，报错列出候选（以前取第一个，可能拉错 Bot）
+    hits = [f for f in friends if ql in str(f.get("name") or "").lower()]
+    if len(hits) > 1:
+        raise LookupError("「%s」对上了好几个 Bot：%s，请写全名或用 id" % (q, "、".join(f"{f.get('name')}({f.get('id')})" for f in hits)))
+    return hits[0] if hits else None
+
+
+def human_err(raw):
+    """hc 的英文报错翻成人话"""
+    s = str(raw or "")
+    if re.search(r"blocked|answer its dialog|refused", s, re.I):
+        return "它正等你在卡片里拍板，先点卡片"
+    if re.search(r"not_found|no terminal|exited|finished|lost", s, re.I):
+        return "这个对话已经关了"
+    return "没发出去，去终端看看"
+
+
+def state_of(g):
+    st = (g or {}).get("status")
+    return str(st.get("state") if isinstance(st, dict) else st or "").lower()
+
+
+def fg_name(g):
+    return str(((g or {}).get("foreground") or {}).get("name") or "").lower()
+
+
+def send_when_ready(addr, text, pid, wait=25.0):
+    """等对方真起来（idle/done；本地模型看前台是不是 ollama）才发；没起来就不发，返回 (成功, 人话原因)。
+    AI 没装或已退出时前台是裸 shell，这时发出去的文字会被当成命令执行，所以宁可报错。"""
+    deadline = time.time() + wait
+    seen_agent = False
+    ollama_hits = 0
+    ready = False
+    why = f"等了 {int(wait)} 秒还没起来（可能没装、没登录或启动报错），没发"
+    while time.time() < deadline:
+        g = hc_get(addr)
+        if g:
+            fg = fg_name(g)
+            is_shell = fg in SHELL_NAMES
+            if state_of(g) in ("idle", "done") and not is_shell:
+                ready = True
+                break
+            if pid == "ollama" and fg == "ollama":
+                ollama_hits += 1
+                if ollama_hits >= 4:
+                    ready = True
+                    break
+            else:
+                ollama_hits = 0
+            if fg and not is_shell:
+                seen_agent = True
+            elif is_shell and seen_agent:
+                why = "AI 进程已经退出，终端回到了 shell，没发"
+                break
+        time.sleep(0.5)
+    if not ready:
+        return False, why
+    r = run_cmd([HC_BIN, "send", addr, text], timeout=15)
+    if r.returncode != 0:
+        return False, human_err(r.stderr or r.stdout)
+    return True, ""
+
+
+def bot_memory_block(bot):
+    bid = re.sub(r"[^A-Za-z0-9_-]+", "_", str(bot.get("id") or "")).strip("_")
+    if not bid:
+        return ""
+    bdir = os.path.join(HOME, ".claude/herdr-quota/bots", bid)
+    os.makedirs(bdir, exist_ok=True)
+    rules = os.path.join(HOME, ".claude/herdr-quota/bots/记忆规矩.md")
+    return f"【我的记忆】开工先读 {rules}，按它读写你的记忆本 {bdir}/MEMORY.md。"
+
+
+def load_models():
+    """读 models.json；没有或坏了直接报错，不再悄悄回退成内置的 Claude 配置"""
+    try:
+        with open(MODELS_FILE, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        raise CliError(f"没找到 {MODELS_FILE}，先运行仓库里的 install.sh")
+    except Exception as e:
+        raise CliError(f"{MODELS_FILE} 读不了（{e}），修好或重新运行 install.sh 生成")
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("providers"), list) or not cfg["providers"]:
+        raise CliError(f"{MODELS_FILE} 里没有可用的 providers，重新运行 install.sh 生成")
+    return cfg
+
+
+def resolve_provider(models_cfg, provider_id):
+    """按 id 找 provider；找不到就报错，不再静默换成第一个"""
+    ps = models_cfg.get("providers") or []
+    have = [str(x.get("id")) for x in ps if isinstance(x, dict)]
+    if not provider_id:
+        raise CliError("没指定模型，models.json 里也没有 defaultProvider")
+    pv = next((x for x in ps if isinstance(x, dict) and x.get("id") == provider_id), None)
+    if not pv:
+        raise CliError(f"models.json 里没有「{provider_id}」（现有：{'、'.join(have) or '无'}）；装了新 Agent 后重新运行 install.sh")
+    if pv.get("id") not in SUPPORTED_PROVIDERS:
+        raise CliError(f"不支持的模型提供商「{provider_id}」，只支持：{'、'.join(SUPPORTED_PROVIDERS)}")
+    return pv
+
+
+def command_exists(cmd):
+    """Herdr 用登录 shell 起命令，PATH 可能比当前进程多几处，一起查"""
+    import shutil
+    extra = [os.path.join(HOME, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    path = os.pathsep.join([os.environ.get("PATH", "")] + extra)
+    return shutil.which(cmd, path=path) is not None
+
+
+def build_launch_argv(pv, submodel=None, level=None, persona=""):
+    m = submodel if submodel is not None else (pv.get("defaultModel") or "")
+    lv = level if level is not None else (pv.get("defaultLevel") or "")
+    pid = pv.get("id")
+    cmd = PROVIDER_CMD[pid]
+    if not command_exists(cmd):
+        raise CliError(f"本机没装 {cmd} 命令（模型「{pid}」要用它）")
+    if pid == "gemini":
+        if m:
+            full = f"{m}-{lv}" if (lv and not re.search(r"-(low|medium|high|xhigh)$", m)) else m
+        else:
+            full = "gemini-4-neon-medium"
+        return ["agy", "--model", full]
+    if pid == "codex":
+        argv = ["codex"]
+        if m:
+            argv += ["--model", m]
+        if lv:
+            argv += ["-c", f'model_reasoning_effort="{lv}"']
+        return argv
+    if pid == "ollama":
+        model_name = m or pv.get("defaultModel") or ""
+        if not model_name:
+            raise CliError("没配本地模型名：在 models.json 的 ollama.defaultModel 填 ollama list 里的名字，或用 --submodel 指定")
+        if not OLLAMA_NAME_RE.match(model_name):
+            raise CliError(f"本地模型名不合法：{model_name!r}（只能有字母、数字和 . _ : / -）")
+        # 模型名作为独立参数传给 ollama，不经过 shell 拼接；ollama 服务要先开着（Ollama.app 或 ollama serve）
+        return ["ollama", "run", model_name]
+    argv = ["deepseek-code" if pid == "deepseek" else "claude"]
+    if m:
+        argv += ["--model", m]
+    if lv:
+        argv += ["--effort", lv]
+    full_prompt = "\n\n".join(x for x in (persona, HERDR_CHAT_STYLE) if x)
+    if full_prompt:
+        # 人设写成文件再用 --append-system-prompt-file 带上：重启后「复活」会连这个参数一起接回，人设不丢
+        import hashlib
+        pdir = os.path.expanduser("~/.claude/herdr-quota/personas")
+        os.makedirs(pdir, exist_ok=True)
+        ppath = os.path.join(pdir, hashlib.sha1(full_prompt.encode("utf-8")).hexdigest()[:16] + ".md")
+        if not os.path.exists(ppath):
+            tmp = ppath + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(full_prompt)
+            os.replace(tmp, ppath)
+        argv += ["--append-system-prompt-file", ppath]
+    return argv
+
+
+def hc_get(addr):
+    r = run_cmd([HC_BIN, "get", addr, "--json"], timeout=8)
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return None
+
+
+class JsonArgParser(argparse.ArgumentParser):
+    """参数写错时也按约定输出 JSON"""
+
+    def error(self, message):
+        raise CliError(f"参数不对：{message}")
+
+
+def main():
+    ap = JsonArgParser(description="从命令行自动拉起 Herdr QQ 群")
+    ap.add_argument("--host-addr", help="已有群主终端号（不传 --host 时默认取当前 $HC_TERMINAL_ID）")
+    ap.add_argument("--host", help="新建群主 Bot 的 id 或名称（与 --project 配合，先开新群主再拉成员）")
+    ap.add_argument("--project", help="新建群主时的目标项目名或路径")
+    ap.add_argument("--cwd", help="成员工作目录（默认继承群主的 cwd）")
+    ap.add_argument("--members", required=True, help="成员 Bot 列表，逗号分隔，如 f_clip_02,f_clip_03,f_clip_04")
+    ap.add_argument("--name", help="QQ 群名（如：AI时代人人必做自媒体 剪辑群）")
+    ap.add_argument("--desc", default="", help="这个群是干嘛的（可选，显示在群卡片和悬停提示里）")
+    ap.add_argument("--mode", choices=["host", "free"], default="host", help="群模式：host 主持人（默认）| free 自由探讨")
+    ap.add_argument("--focus", action="store_true", help="新建群主时是否切焦点")
+    ap.add_argument("--can-edit", default="", help="谁能改文件：成员序号（1 起）或 Bot id，逗号分隔；不写就全员只能看")
+    args = ap.parse_args()
+
+    member_queries = [x.strip() for x in args.members.split(",") if x.strip()]
+    if not member_queries:
+        raise CliError("至少指定 1 位成员（--members）")
+
+    member_bots = []
+    for q in member_queries:
+        try:
+            b = lookup_bot(q)
+        except LookupError as e:
+            raise CliError(str(e))
+        if not b:
+            raise CliError(f"在 friends.json 中找不到成员 Bot: {q}")
+        member_bots.append(b)
+
+    models_cfg = load_models()
+    host_addr = args.host_addr or ""
+    host_name = "群主"
+    host_provider = ""
+    host_cwd = args.cwd or ""
+
+    # 若传了 --host，先用 herdr-new-chat 拉起全新正式群主对话
+    if args.host:
+        cmd = [NEW_CHAT_BIN, "--bot", args.host]
+        if args.project:
+            cmd += ["--project", args.project]
+        if args.cwd:
+            cmd += ["--cwd", args.cwd]
+        if args.name:
+            cmd += ["--title", args.name]
+        if args.focus:
+            cmd.append("--focus")
+        try:
+            r = run_cmd(cmd, timeout=90)
+        except subprocess.TimeoutExpired:
+            raise CliError("拉起群主超时（90 秒没回应），去 Herdr 里看一眼")
+        try:
+            h_out = json.loads((r.stdout or "").strip().splitlines()[-1])
+        except Exception:
+            h_out = None
+        if r.returncode != 0 or not isinstance(h_out, dict) or not h_out.get("ok") or not h_out.get("address"):
+            why = (h_out or {}).get("error") if isinstance(h_out, dict) else (r.stderr or r.stdout).strip()[:300]
+            raise CliError(f"拉起群主失败: {why}", host_addr=(h_out or {}).get("address") if isinstance(h_out, dict) else None)
+        host_addr = h_out["address"]
+        host_provider = h_out.get("provider") or ""
+        host_name = h_out.get("bot_name") or args.host
+        # 群主的标签页名是群名，界面按 qq.nick 认 Bot 头像
+        if h_out.get("bot_name"):
+            run_cmd([HC_BIN, "label", host_addr, f"qq.nick={host_name}"], timeout=10)
+        g_host = hc_get(host_addr) or {}
+        host_cwd = host_cwd or g_host.get("cwd") or ""
+    else:
+        host_addr = host_addr or os.environ.get("HC_TERMINAL_ID", "").strip()
+        if not host_addr:
+            raise CliError("未检测到 $HC_TERMINAL_ID，请传 --host-addr 或 --host")
+        g_host = hc_get(host_addr)
+        if not g_host:
+            raise CliError(f"找不到群主终端: {host_addr}")
+        host_cwd = host_cwd or (g_host.get("foreground") or {}).get("cwd") or g_host.get("cwd") or os.getcwd()
+        where = (g_host.get("labels") or {}).get("where") or ""
+        host_name = where.split(" / ")[-1] if " / " in where else (g_host.get("title") or host_addr)
+
+    group_name = args.name or f"{host_name} 协作群"
+
+    # 谁能改文件：序号或 Bot id
+    edit_keys = {x.strip() for x in str(args.can_edit or "").split(",") if x.strip()}
+    can_edit = {i for i, b in enumerate(member_bots, 1) if str(i) in edit_keys or str(b.get("id") or "") in edit_keys}
+    bad_keys = edit_keys - {str(i) for i in can_edit} - {str(member_bots[i - 1].get("id")) for i in can_edit}
+    if bad_keys:
+        fail("--can-edit 里有对不上的：%s（写成员序号或 Bot id）" % "、".join(sorted(bad_keys)))
+    if can_edit and is_readonly_argv((hc_get(host_addr) or {}).get("argv")):
+        fail("群主自己只能看、不能改文件，不能给成员改文件的权限（去掉 --can-edit）")
+
+    # 同一个 Bot 拉进来好几个：名字带「群名·N号·」，和分身的「N号·」分开
+    from collections import Counter
+    dup = Counter(str(b.get("id")) for b in member_bots)
+    seen_no = Counter()
+    stamp = str(int(time.time() * 1000))[-4:]
+    spawned = []
+    failed = []
+
+    for i, bot in enumerate(member_bots, 1):
+        base = re.sub(r"[^a-z0-9_-]+", "_", str(bot.get("id") or f"m{i}").lower()).strip("_") or f"m{i}"
+        slug = f"{base[:22]}_{stamp}_{i}"[:32]
+        try:
+            pv = resolve_provider(models_cfg, bot.get("model") or models_cfg.get("defaultProvider"))
+        except CliError as e:
+            failed.append({"bot": bot.get("id"), "name": bot.get("name"), "error": str(e)})
+            continue
+        provider = pv["id"]
+        # 按实际解析出的 provider 判断人设走启动参数还是首条消息
+        is_claude = provider in ("claude", "deepseek")
+        bid = str(bot.get("id"))
+        nick = bot.get("name", slug)
+        if dup[bid] > 1:
+            seen_no[bid] += 1
+            nick = f"{short_group(group_name)}·{seen_no[bid]}号·{nick}"
+        editable = i in can_edit
+        perm_text = "能改文件" if editable else ("只能看" if is_claude else "只能看（这个模型管不住，实际能改）")
+        persona_parts = [
+            f"你现在的固定身份是「{bot.get('name', '')}」。",
+            f"【身份与职责】\n{bot['role']}" if bot.get("role") else "",
+            f"【输出规范】\n{bot['output']}" if bot.get("output") else "",
+            bot_memory_block(bot),
+            (
+                f"【QQ 群成员纪律】你是 QQ 群「{group_name}」的成员，群主是「{host_name}」（终端号 {host_addr}）。"
+                f"收到群主或{CALL_NAME}的任务/讨论邀请时认真回应；完成后务必执行 hc send {host_addr} \"<你的核心结果或文件路径>\" 汇报给群主。"
+                + (f"你在群里的名字是「{nick}」。" if nick != bot.get("name") else "")
+            ),
+            ("【群里的权限】你能改文件、跑命令，动手前先跟群主说一声。" if editable else
+             "【群里的权限】你只能看、只能讨论：能读文件、上网查，能用 hc send / hc read / hc wait / hc ls / hc get 传话和看进度；"
+             "不能改文件、不能跑别的命令（会被直接拒绝，别想办法绕）。需要动手就告诉群主。"),
+        ]
+        kid_persona = "\n\n".join(p for p in persona_parts if p)
+        try:
+            argv = build_launch_argv(pv, bot.get("submodel"), bot.get("level"), kid_persona if is_claude else "")
+            if not editable and is_claude:
+                # 门卫不在时 Claude Code 会把钩子出错当成放行，所以先确认它在，不在就不拉这个成员
+                if not os.access(os.path.expanduser("~/.local/bin/herdr-readonly-guard"), os.X_OK):
+                    raise CliError("只读门卫 ~/.local/bin/herdr-readonly-guard 不在或不能执行，没法保证只读；重新运行 ./install.sh 后再拉群，或用 --can-edit")
+                argv = argv[:1] + READONLY_FLAGS + argv[1:]
+        except CliError as e:
+            failed.append({"bot": bot.get("id"), "name": bot.get("name"), "error": str(e)})
+            continue
+        trust_folder(provider, host_cwd)
+        hc_cmd = [
+            HC_BIN, "run", "--bg", "--json", "--keep",
+            "--parent", host_addr,
+            "--name", slug,
+            "--cwd", host_cwd,
+            "--label", f"qq.nick={nick}",
+            "--label", f"qq.perm={'edit' if editable else 'read'}",
+            "--label", f"qq.group={group_name}",
+            "--label", f"qq.mode={args.mode}",
+            *(["--label", f"qq.desc={args.desc.strip()}"] if args.desc.strip() else []),
+            "--", *argv,
+        ]
+        try:
+            rr = run_cmd(hc_cmd, timeout=15)
+        except subprocess.TimeoutExpired:
+            failed.append({"bot": bot.get("id"), "name": bot.get("name"), "error": "hc run 超时没回应"})
+            continue
+        if rr.returncode != 0:
+            failed.append({"bot": bot.get("id"), "name": bot.get("name"), "error": human_err(rr.stderr or rr.stdout), "raw": (rr.stderr or rr.stdout).strip()[:300]})
+            continue
+        try:
+            out = json.loads(rr.stdout or "{}")
+            addr = out.get("address")
+        except Exception:
+            addr = None
+        if not addr:
+            failed.append({"bot": bot.get("id"), "name": bot.get("name"), "error": "未返回终端号"})
+            continue
+        spawned.append({
+            "bot": bot.get("id"),
+            "name": nick,
+            "perm": perm_text,
+            "address": addr,
+            "slug": slug,
+            "provider": provider,
+            "is_claude": is_claude,
+            "persona": kid_persona,
+        })
+
+    # 非 Claude 成员通过首条消息注入人设：等它就绪再发，发不出去记进 warnings
+    warnings = []
+    for m in spawned:
+        if not m["is_claude"]:
+            init_msg = f"{m['persona']}\n\n{HERDR_CHAT_STYLE}\n\n已入群，先不用发言，等群主（{host_addr}）或{CALL_NAME}点名再回复。"
+            ok, why = send_when_ready(m["address"], init_msg, m["provider"])
+            if not ok:
+                warnings.append(f"{m['name']} 的人设没发出去：{why}")
+        if "管不住" in m["perm"]:
+            warnings.append(f"{m['name']} 不是 Claude Code 外壳，「只能看」管不住它，它实际能改文件")
+
+    # 新开的群主（--host）不知道成员终端号：补发一份花名册（UI 建群也会发）
+    if args.host and spawned:
+        roster = "\n".join([f"- 👑 群主：{host_name}（{host_addr}）"] + [f"- 成员：{m['name']}（{m['address']}）· {m['perm']}" for m in spawned])
+        brief = (f"【QQ 群「{group_name}」成员已就位】\n{roster}\n\n"
+                 f"{CALL_NAME}抛题后，用 hc send <成员终端号> 派给成员，再用 hc wait --children all 收齐，汇总「共识、分歧、你的建议」交{CALL_NAME}拍板。\n{TEAM_MEMORY}\n现在先一句话告诉{CALL_NAME}群已建好、请抛题。")
+        ok, why = send_when_ready(host_addr, brief, host_provider)
+        if not ok:
+            warnings.append(f"群主花名册没发出去：{why}")
+
+    result = {
+        "ok": len(spawned) > 0,
+        "team_memory": TEAM_MEMORY,
+        "group_name": group_name,
+        "mode": args.mode,
+        "host_addr": host_addr,
+        "host_name": host_name,
+        "cwd": host_cwd,
+        "members": [{"bot": m["bot"], "name": m["name"], "address": m["address"], "provider": m["provider"], "perm": m["perm"]} for m in spawned],
+        # 群主照这个在群里说一声谁拿了什么权限
+        "perm_note": "群成员权限：" + "；".join(f"{m['name']}{m['perm']}" for m in spawned) + "。没写能改的都只能看。",
+        "failed": failed,
+        "warnings": warnings,
+    }
+    print(json.dumps(result, ensure_ascii=False))
+    if not spawned:
+        sys.exit(1)
+
+
+def fail(msg, **extra):
+    print(json.dumps({"ok": False, "error": msg, **extra}, ensure_ascii=False))
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except CliError as e:
+        fail(str(e), **e.extra)
+    except subprocess.TimeoutExpired as e:
+        fail(f"命令超时没回应：{' '.join(map(str, e.cmd or []))[:120]}")
+    except FileNotFoundError as e:
+        fail(f"找不到命令或文件：{e.filename}（hc、herdr-app 是 Herdr 自带的，确认 Herdr 装好、~/.local/bin 在 PATH 里）")
+    except KeyboardInterrupt:
+        fail("被中断了")
+    except Exception as e:
+        fail(f"出错了：{type(e).__name__}: {e}")
+

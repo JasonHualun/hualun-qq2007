@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Claude Code 的 SessionStart / SessionEnd 钩子：把对话的会话号贴到它所在的 Herdr 终端上。
+
+Herdr QQ 的聊天窗（读聊天记录）、休眠后点一下接着聊、归档，都要靠终端上的这几个标签认出对话：
+    revive.agent=claude  revive.session=<会话号>  revive.cwd=<文件夹>  revive.flags=<要带上的启动参数>
+标签名和 Revive 插件一样：装了 Revive 的，安装脚本不接本钩子（Revive 会贴同样的标签，还能开机自动接回）。
+
+规矩（照 Revive 的做法）：
+- 不在 Herdr 终端里（没有 HC_TERMINAL_ID）、claude -p 这种一问一答的、或者是别的程序顺手调起来的 claude，都不贴。
+- /clear、/resume 结束的不管（新会话的 SessionStart 会重贴）；崩溃（reason=other）留着；/exit 等自己退出的撤掉。
+- 出任何错都安静退出、返回 0，不影响 Claude Code。
+- herdr-core 已经停了（电脑关机、Herdr 退出时 claude 跟着结束，SessionEnd 在那之后才来）就什么都不做：
+  这时调用 hc 会用 Claude Code 的环境另起一个 core，后面开的终端都会带上这些变量。
+重启后自动接回对话（bin/herdr-resume）也读这几个标签；用 deepseek-code 开的对话另记 herdr.launcher=deepseek-code。
+接法：安装脚本经你同意后写进 ~/.claude/settings.json 的 hooks；卸载时撤回。"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HC = shutil.which("hc") or os.path.expanduser("~/.local/bin/hc")
+# 接回对话时要带上的启动参数：参数名 → 后面跟几个值（和 Revive 的 carry 表一致，外加思考等级和 Bot 人设文件）
+CARRY = {
+    "--dangerously-skip-permissions": 0,
+    "--allow-dangerously-skip-permissions": 0,
+    "--permission-mode": 1,
+    "--model": 1,
+    "--agent": 1,
+    "--effort": 1,
+    "--append-system-prompt-file": 1,
+}
+KEYS = ("agent", "session", "cwd", "flags", "at", "failed")
+OUR_KEYS = ("herdr.launcher", "herdr.resumed")
+
+
+def core_up():
+    sock = os.environ.get("HC_TERMINAL_SOCKET")
+    return not sock or os.path.exists(sock)
+
+
+def hc(*args):
+    # 不把 Claude Code 自己的环境变量带给 hc（万一它要起 core，core 会把它们传给以后所有终端）
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC_"))}
+    r = subprocess.run([HC, *args], capture_output=True, text=True, timeout=8, env=env)
+    return r.stdout if r.returncode == 0 else None
+
+
+def ps_table():
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5).stdout
+    table = {}
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) > 2 else "")
+    return table
+
+
+def is_claude(cmd):
+    # 原生安装的是 claude 程序；npm 装的是 node …/@anthropic-ai/claude-code/cli.js
+    words = cmd.split()[:2]
+    return any(os.path.basename(w) == "claude" or "claude-code/cli" in w for w in words)
+
+
+def owned_by(target):
+    """钩子是不是终端前台那个 claude 发的：从本进程往上找，先碰到 claude，再一路到前台进程，中间不能隔着别的 claude。"""
+    table = ps_table()
+    pid, seen_agent, left_agent = os.getppid(), False, False
+    for _ in range(64):
+        if pid <= 1 or pid not in table:
+            return False
+        ppid, cmd = table[pid]
+        agent = is_claude(cmd)
+        if agent and left_agent:
+            return False
+        if agent:
+            seen_agent = True
+        elif seen_agent:
+            left_agent = True
+        if pid == target:
+            return seen_agent
+        pid = ppid
+    return False
+
+
+def carried(argv):
+    out, i = [], 1
+    while i < len(argv):
+        w = str(argv[i])
+        name = w.split("=", 1)[0]
+        if name in CARRY:
+            if "=" in w and CARRY[name] == 1:
+                out.append(w)
+            elif CARRY[name] == 0:
+                out.append(w)
+            elif i + 1 < len(argv):
+                out += [w, str(argv[i + 1])]
+                i += 1
+        i += 1
+    return out
+
+
+def main():
+    t = os.environ.get("HC_TERMINAL_ID", "")
+    try:
+        p = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return
+    sid = str(p.get("session_id") or "")
+    event = str(p.get("hook_event_name") or "")
+    if not t or not re.fullmatch(r"[A-Za-z0-9-]{1,80}", sid) or event not in ("SessionStart", "SessionEnd"):
+        return
+    if not core_up():
+        return
+    raw = hc("get", t, "--json")
+    if not raw:
+        return
+    term = json.loads(raw)
+    fg = term.get("foreground") or {}
+    target = fg.get("pid") or term.get("pid")
+    if not target or not owned_by(int(target)):
+        return
+    labels = term.get("labels") or {}
+
+    if event == "SessionStart":
+        argv = fg.get("argv") or term.get("argv") or []
+        if not any(is_claude(str(w)) for w in argv[:2]):
+            argv = ["claude"]
+        if any(str(w) in ("-p", "--print") for w in argv):
+            return
+        at = labels.get("revive.at") if labels.get("revive.session") == sid else None
+        vals = {
+            "agent": "claude",
+            "session": sid,
+            "cwd": p.get("cwd") or fg.get("cwd") or term.get("cwd") or "",
+            "flags": json.dumps(carried(argv), ensure_ascii=False),
+            "at": at or str(int(time.time() * 1000)),
+            "failed": "",
+        }
+        ds = os.path.realpath(os.path.expanduser("~/.claude-deepseek"))
+        cfg = os.environ.get("CLAUDE_CONFIG_DIR")
+        launcher = "deepseek-code" if cfg and os.path.realpath(cfg) == ds else ""
+        hc("label", t, *[f"revive.{k}={v}" for k, v in vals.items()], f"herdr.launcher={launcher}")
+        return
+
+    # SessionEnd
+    if labels.get("revive.session") != sid:
+        return
+    reason = str(p.get("reason") or "")
+    if reason in ("clear", "resume", "other"):
+        return
+    hc("label", t, *[f"revive.{k}=" for k in KEYS], *[f"{k}=" for k in OUR_KEYS])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass
+    sys.exit(0)

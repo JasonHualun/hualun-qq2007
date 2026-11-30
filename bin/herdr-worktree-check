@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""工作台（git worktree）巡检：兜底收拾没闭环的工作台。
+
+- 只有 Herdr 建的工作台（在 ~/.herdr/worktrees/ 下面）才可能自动删：已合并进主工作台、没有没保存的改动、
+  超过 1 天没动、也没有对话在里面干活的，自动删掉（worktree remove + 删分支）。
+  别处的工作台（用户自己建的）永远不自动删，超过 1 天没动就只提醒。
+  （刚建好还没提交的工作台，分支和主分支一样，看起来也是「已合并」，所以必须闲置够 1 天才删；
+  问不到 hc、不知道哪些对话在用时，这一轮一个都不删，只提醒。）
+- 没合并、超过 1 天没动、也没有对话在里面干活（含休眠区）的：不删，列出来提醒用户。
+- 有对话在里面干活的：不管放了多久都不打扰。
+
+扫哪里：~/.claude/herdr-quota/profile.json 里的 "worktreeRoots"（目录列表）；没填就扫
+~/Documents、~/Projects、~/code、~/dev、~/src、~/workspace、~/GitHub 里存在的那些，各往下 3 层。
+
+用法：herdr-worktree-check [--dry-run] [--root 目录 ...]
+输出一行 JSON：{"removed": [...], "remind": [...], "errors": [...]}
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+DEFAULT_ROOTS = [f"{HOME}/{d}" for d in ("Documents", "Projects", "projects", "code", "Code", "dev", "src", "workspace", "GitHub", "github")]
+
+
+def roots_from_profile():
+    try:
+        v = json.load(open(f"{HOME}/.claude/herdr-quota/profile.json")).get("worktreeRoots")
+        if isinstance(v, list) and v:
+            return [os.path.expanduser(str(x)) for x in v]
+    except Exception:
+        pass
+    seen, out = set(), []
+    for d in DEFAULT_ROOTS:
+        if os.path.isdir(d) and os.path.realpath(d) not in seen:
+            seen.add(os.path.realpath(d)); out.append(d)
+    return out
+STALE = 24 * 3600
+# Herdr 自己建工作台的地方：只有这下面的才会自动删
+HERDR_WT = os.path.realpath(os.path.join(HOME, ".herdr", "worktrees"))
+
+
+def git(repo, *args):
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def find_repos(roots):
+    """项目根下三层以内的 git 主仓库（有 .git 文件夹的；.git 是文件的是工作台，不算）。"""
+    out = []
+    for root in roots:
+        root = root.rstrip("/")
+        base = root.count("/")
+        for d, subs, _ in os.walk(root):
+            if os.path.isdir(os.path.join(d, ".git")):
+                out.append(d)
+                subs[:] = []
+                continue
+            if d.count("/") - base >= 3:
+                subs[:] = []
+            subs[:] = [s for s in subs if not s.startswith(".") and s not in ("node_modules", "venv", ".venv")]
+    return out
+
+
+def busy_dirs():
+    """正在干活的对话所在目录：活着的终端 + 休眠区里的对话。第二个返回值：hc 问到了没有。"""
+    dirs, ok = [], False
+    hc = shutil.which("hc") or os.path.join(HOME, ".local/bin/hc")   # Herdr 里跑时 PATH 里常常没有 ~/.local/bin
+    try:
+        r = subprocess.run([hc, "ls", "--json"], capture_output=True, text=True, timeout=10)
+        for t in json.loads(r.stdout).get("terminals", []):
+            if t.get("state") == "live" and t.get("cwd"):
+                dirs.append(t["cwd"])
+        ok = r.returncode == 0
+    except Exception:
+        pass
+    try:
+        for z in json.load(open(f"{HOME}/.claude/herdr-quota/sleep.json")):
+            if z.get("cwd"):
+                dirs.append(z["cwd"])
+    except Exception:
+        pass
+    return [os.path.realpath(d) for d in dirs], ok
+
+
+def worktrees(repo):
+    code, out, _ = git(repo, "worktree", "list", "--porcelain")
+    items, cur = [], {}
+    for line in out.splitlines() + [""]:
+        if not line:
+            if cur:
+                items.append(cur)
+            cur = {}
+        elif line.startswith("worktree "):
+            cur["path"] = line[9:]
+        elif line.startswith("branch "):
+            cur["branch"] = line[7:].replace("refs/heads/", "")
+        elif line in ("detached", "locked", "prunable") or line.startswith(("locked ", "prunable ")):
+            cur[line.split()[0]] = True
+    return items
+
+
+def last_touch(path):
+    """工作台最后一次动静：最近一次提交时间和没提交文件的修改时间，取较晚的。"""
+    t = 0
+    code, out, _ = git(path, "log", "-1", "--format=%ct")
+    if code == 0 and out.isdigit():
+        t = int(out)
+    code, out, _ = git(path, "status", "--porcelain")
+    for line in out.splitlines():
+        f = os.path.join(path, line[3:].strip().strip('"'))
+        try:
+            t = max(t, int(os.path.getmtime(f)))
+        except OSError:
+            pass
+    return t
+
+
+def main():
+    args = sys.argv[1:]
+    dry = "--dry-run" in args
+    roots = [args[i + 1] for i, a in enumerate(args) if a == "--root" and i + 1 < len(args)] or roots_from_profile()
+    busy, hc_ok = busy_dirs()
+    now = time.time()
+    res = {"removed": [], "remind": [], "errors": []}
+    for repo in find_repos(roots):
+        wts = worktrees(repo)
+        if len(wts) < 2:
+            continue
+        main_head = wts[0].get("branch") or "HEAD"
+        for w in wts[1:]:
+            path, br = w.get("path", ""), w.get("branch")
+            info = {"repo": repo, "path": path, "branch": br or "(无分支)"}
+            if w.get("prunable") or not os.path.isdir(path):
+                if not dry:
+                    git(repo, "worktree", "prune")
+                res["removed"].append({**info, "why": "文件夹已经不在了，清掉登记"})
+                continue
+            real = os.path.realpath(path)
+            if any(d == real or d.startswith(real + "/") for d in busy):
+                continue  # 有对话在里面干活，不打扰
+            ok, _, _ = git(path, "rev-parse", "--git-dir")
+            if ok != 0:
+                # 登记坏了：这个文件夹自己指向别的仓库，git 读不了它。不删，按文件修改时间算闲置，交给用户看。
+                newest = max([os.lstat(os.path.join(path, f)).st_mtime for f in os.listdir(path)] or [now])
+                if now - newest > STALE:
+                    res["remind"].append({**info, "idle_days": round((now - newest) / 86400, 1), "state": "登记对不上（指向别的仓库），要人看"})
+                continue
+            _, dirty, _ = git(path, "status", "--porcelain")
+            merged = False
+            if br:
+                code, out, _ = git(repo, "merge-base", "--is-ancestor", br, main_head)
+                merged = code == 0
+            idle = now - last_touch(path)
+            ours = real.startswith(HERDR_WT + "/")
+            if ours and merged and not dirty and not w.get("locked") and hc_ok and idle > STALE:
+                if not dry:
+                    c1, _, e1 = git(repo, "worktree", "remove", path)
+                    if c1 != 0:
+                        res["errors"].append({**info, "error": e1})
+                        continue
+                    git(repo, "branch", "-d", br)
+                res["removed"].append({**info, "why": f"已合并进 {main_head}"})
+                continue
+            if idle > STALE:
+                res["remind"].append({**info, "idle_days": round(idle / 86400, 1),
+                                      "state": "有没保存的改动" if dirty else ("已合并但被锁住" if merged and w.get("locked") else ("已合并" if merged else "没合并"))})
+    print(json.dumps(res, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

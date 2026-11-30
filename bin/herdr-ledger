@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""项目总控的账本命令：查必填项，再往账本末尾追加一行（只追加，不改旧行）。
+
+用法（总控目录默认 ~/项目总控，用 --dir 或环境变量 HERDR_DISPATCH_DIR 指定别处）：
+  herdr-ledger [--dir 目录] add '{"派活人":"项目总控","活":"一句话","执行者":["sonnet"],"派活理由":"……", ...}'
+  echo '{...}' | herdr-ledger [--dir 目录] add -
+  herdr-ledger [--dir 目录] tail [条数]      看最近几条（默认 5）
+必填：派活人、活、执行者、派活理由（每个执行者一句：为什么是它，为什么不自己做或不用更便宜的）。
+「时间」不填就自动补；时区规则同 herdr-card（总控目录 .herdr-card.json 的 tz）。
+"""
+import json, os, sys
+from datetime import datetime
+
+REQUIRED = ["派活人", "活", "执行者", "派活理由"]
+
+
+def die(msg, code=1):
+    print(f"herdr-ledger：{msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def now(base):
+    try:
+        tz = json.load(open(os.path.join(base, ".herdr-card.json"), encoding="utf-8")).get("tz")
+        if tz:
+            from zoneinfo import ZoneInfo
+            return datetime.now(ZoneInfo(tz))
+    except Exception:
+        pass
+    return datetime.now().astimezone()
+
+
+def main():
+    args = sys.argv[1:]
+    base = os.environ.get("HERDR_DISPATCH_DIR") or os.path.expanduser("~/项目总控")
+    if args[:1] == ["--dir"]:
+        if len(args) < 2: die("--dir 后面要跟目录")
+        base, args = os.path.expanduser(args[1]), args[2:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__); return
+    if not os.path.isdir(base):
+        die(f"找不到总控目录 {base}")
+    path = os.path.join(base, "账本.jsonl")
+    if args[0] == "tail":
+        n = int(args[1]) if len(args) > 1 and args[1].isdigit() else 5
+        if os.path.exists(path):
+            for line in open(path, encoding="utf-8").read().splitlines()[-n:]:
+                print(line)
+        return
+    if args[0] != "add" or len(args) != 2:
+        die("用法：herdr-ledger add '<一行 JSON>'（或 add - 从标准输入读）")
+    raw = sys.stdin.read() if args[1] == "-" else args[1]
+    try:
+        rec = json.loads(raw)
+    except ValueError as e:
+        die(f"不是合法 JSON：{e}")
+    if not isinstance(rec, dict):
+        die("要一个 JSON 对象 {...}")
+    miss = [k for k in REQUIRED if not rec.get(k)]
+    if miss:
+        die("缺必填项：" + "、".join(miss))
+    if not rec.get("时间"):
+        rec = {"时间": f"{now(base):%Y-%m-%d %H:%M}", **rec}
+    line = json.dumps(rec, ensure_ascii=False) + "\n"
+    # 一次 O_APPEND 写入：几个总控同时记也只会各加一整行，不会互相覆盖
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+    print(f"已记一行：{rec['活']}")
+
+
+if __name__ == "__main__":
+    main()

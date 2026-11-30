@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""
+herdr-new-chat: 由 Agent 或命令行在 Herdr 桌面端新建一个正式对话（带项目/标签页登记，独立于发起方）。
+
+用法示例：
+  herdr-new-chat --project "1-真人口播" --bot f_clip_01 --prompt-file /tmp/task.txt
+  herdr-new-chat --project /path/to/dir --bot "口播总控" --prompt "开始干活"
+  herdr-new-chat --project "Herdr" --model claude --title "临时调研" --prompt "帮我看下..."
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+FRIENDS_FILE = os.path.join(HOME, ".claude/herdr-quota/friends.json")
+MODELS_FILE = os.path.join(HOME, ".claude/herdr-quota/models.json")
+HERDR_APP = os.path.join(HOME, ".local/bin/herdr-app")
+HC_BIN = "hc"
+
+SUPPORTED_PROVIDERS = ("claude", "gemini", "codex", "ollama", "deepseek")
+# 每家 provider 实际要启动的命令（检查有没有装用）
+# deepseek：用 Claude Code 外壳跑 DeepSeek 的 deepseek-code 启动器（单独配置目录，见 docs/INSTALL.md）
+PROVIDER_CMD = {"claude": "claude", "gemini": "agy", "codex": "codex", "ollama": "ollama", "deepseek": "deepseek-code"}
+SHELL_NAMES = {"zsh", "bash", "fish", "sh", "dash", "-zsh", "-bash", "-sh", "login"}
+# ollama 模型名只许这些字符（如 qwen3:8b、library/llama3.2:latest），不许以 - 开头
+OLLAMA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+
+
+class CliError(Exception):
+    """要按约定输出 {"ok": false, "error": ...} 的错误"""
+
+    def __init__(self, msg, **extra):
+        super().__init__(msg)
+        self.extra = extra
+
+
+def _call_name():
+    """用户称呼：~/.claude/herdr-quota/profile.json 的 callName；没填默认「用户」（写进给 AI 的提示词）。"""
+    try:
+        with open(os.path.expanduser("~/.claude/herdr-quota/profile.json"), encoding="utf-8") as fh:
+            return str(json.load(fh).get("callName") or "").strip() or "用户"
+    except Exception:
+        return "用户"
+
+CALL_NAME = _call_name()
+
+HERDR_CHAT_STYLE = (
+    f"【Herdr 对话口吻】你正在 Herdr 聊天窗里跟{CALL_NAME}说话。如果你有固定人设就按人设聊；"
+    "没有就正常说人话。直接讲重点，不要套「已修复 / 改动内容 / 验证结果」这种终端报告模板，"
+    f"也不要堆小标题和废话；真要分点可以简短 123，验证过了就一句带过，别把一堆文件路径和长日志刷屏，{CALL_NAME}问细节再展开。"
+)
+
+
+
+def trust_folder(provider, folder):
+    """安装时放开了权限，才把要进的这个文件夹标成信任（herdr-trust 自己判断；出错不影响开对话）。"""
+    tool = os.path.join(HOME, ".local/bin/herdr-trust")
+    if folder and os.path.exists(tool):
+        try:
+            subprocess.run([tool, provider, folder], capture_output=True, timeout=10)
+        except Exception:
+            pass
+
+def run_cmd(argv, timeout=15):
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+
+
+def find_herdr_app():
+    if os.path.isfile(HERDR_APP) and os.access(HERDR_APP, os.X_OK):
+        return HERDR_APP
+    return "herdr-app"
+
+
+def load_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def load_models():
+    """读 models.json；没有或坏了直接报错，不再悄悄回退成内置的 Claude 配置"""
+    try:
+        with open(MODELS_FILE, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        raise CliError(f"没找到 {MODELS_FILE}，先运行仓库里的 install.sh")
+    except Exception as e:
+        raise CliError(f"{MODELS_FILE} 读不了（{e}），修好或重新运行 install.sh 生成")
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("providers"), list) or not cfg["providers"]:
+        raise CliError(f"{MODELS_FILE} 里没有可用的 providers，重新运行 install.sh 生成")
+    return cfg
+
+
+def resolve_provider(models_cfg, provider_id):
+    """按 id 找 provider；找不到就报错，不再静默换成第一个"""
+    ps = models_cfg.get("providers") or []
+    have = [str(x.get("id")) for x in ps if isinstance(x, dict)]
+    if not provider_id:
+        raise CliError("没指定模型，models.json 里也没有 defaultProvider")
+    pv = next((x for x in ps if isinstance(x, dict) and x.get("id") == provider_id), None)
+    if not pv:
+        raise CliError(f"models.json 里没有「{provider_id}」（现有：{'、'.join(have) or '无'}）；装了新 Agent 后重新运行 install.sh")
+    if pv.get("id") not in SUPPORTED_PROVIDERS:
+        raise CliError(f"不支持的模型提供商「{provider_id}」，只支持：{'、'.join(SUPPORTED_PROVIDERS)}")
+    return pv
+
+
+def command_exists(cmd):
+    """Herdr 用登录 shell 起命令，PATH 可能比当前进程多几处，一起查"""
+    import shutil
+    extra = [os.path.join(HOME, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    path = os.pathsep.join([os.environ.get("PATH", "")] + extra)
+    return shutil.which(cmd, path=path) is not None
+
+
+def build_launch_argv(pv, submodel=None, level=None, persona=""):
+    m = submodel if submodel is not None else (pv.get("defaultModel") or "")
+    lv = level if level is not None else (pv.get("defaultLevel") or "")
+    pid = pv.get("id")
+    cmd = PROVIDER_CMD[pid]
+    if not command_exists(cmd):
+        raise CliError(f"本机没装 {cmd} 命令（模型「{pid}」要用它）")
+    if pid == "gemini":
+        if m:
+            full = f"{m}-{lv}" if (lv and not re.search(r"-(low|medium|high|xhigh)$", m)) else m
+        else:
+            full = "gemini-4-neon-medium"
+        return ["agy", "--model", full]
+    if pid == "codex":
+        argv = ["codex"]
+        if m:
+            argv += ["--model", m]
+        if lv:
+            argv += ["-c", f'model_reasoning_effort="{lv}"']
+        return argv
+    if pid == "ollama":
+        model_name = m or pv.get("defaultModel") or ""
+        if not model_name:
+            raise CliError("没配本地模型名：在 models.json 的 ollama.defaultModel 填 ollama list 里的名字，或用 --submodel 指定")
+        if not OLLAMA_NAME_RE.match(model_name):
+            raise CliError(f"本地模型名不合法：{model_name!r}（只能有字母、数字和 . _ : / -）")
+        # 模型名作为独立参数传给 ollama，不经过 shell 拼接；ollama 服务要先开着（Ollama.app 或 ollama serve）
+        return ["ollama", "run", model_name]
+    argv = ["deepseek-code" if pid == "deepseek" else "claude"]
+    if m:
+        argv += ["--model", m]
+    if lv:
+        argv += ["--effort", lv]
+    full_prompt = "\n\n".join(x for x in (persona, HERDR_CHAT_STYLE) if x)
+    if full_prompt:
+        # 人设写成文件再用 --append-system-prompt-file 带上：重启后「复活」会连这个参数一起接回，人设不丢
+        import hashlib
+        pdir = os.path.expanduser("~/.claude/herdr-quota/personas")
+        os.makedirs(pdir, exist_ok=True)
+        ppath = os.path.join(pdir, hashlib.sha1(full_prompt.encode("utf-8")).hexdigest()[:16] + ".md")
+        if not os.path.exists(ppath):
+            tmp = ppath + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(full_prompt)
+            os.replace(tmp, ppath)
+        argv += ["--append-system-prompt-file", ppath]
+    return argv
+
+
+def bot_memory_block(bot):
+    bid = re.sub(r"[^A-Za-z0-9_-]+", "_", str(bot.get("id") or "")).strip("_")
+    if not bid:
+        return ""
+    bdir = os.path.join(HOME, ".claude/herdr-quota/bots", bid)
+    os.makedirs(bdir, exist_ok=True)
+    rules = os.path.join(HOME, ".claude/herdr-quota/bots/记忆规矩.md")
+    return f"【我的记忆】开工先读 {rules}，按它读写你的记忆本 {bdir}/MEMORY.md。"
+
+
+def build_bot_persona(bot):
+    parts = [
+        f"你现在的固定身份是「{bot.get('name', '')}」。",
+        (
+            f"【基础资料】{bot['profile']}（自然融在语气里即可，不要动不动自我介绍报户口；"
+            "方言或火星文只偶尔点缀，不影响正事阅读）"
+        )
+        if bot.get("profile")
+        else "",
+        f"【个性签名】{bot['sig']}" if bot.get("sig") else "",
+        f"【身份与职责】\n{bot['role']}" if bot.get("role") else "",
+        f"【输出规范】\n{bot['output']}" if bot.get("output") else "",
+        bot_memory_block(bot),
+    ]
+    return "\n\n".join(p for p in parts if p)
+
+
+def lookup_bot(query):
+    data = load_json(FRIENDS_FILE, {}) or {}
+    friends = data.get("friends") or []
+    q = query.strip()
+    # 1. 精确匹配 id 或 name
+    for f in friends:
+        if f.get("id") == q or f.get("name") == q:
+            return f
+    # 2. 忽略大小写匹配 id；再子串匹配 name——子串命中多个就不猜，报错列出候选
+    ql = q.lower()
+    for f in friends:
+        if str(f.get("id") or "").lower() == ql:
+            return f
+    hits = [f for f in friends if ql in str(f.get("name") or "").lower()]
+    if len(hits) > 1:
+        raise LookupError("「%s」对上了好几个 Bot：%s，请写全名或用 id" % (q, "、".join(f"{f.get('name')}({f.get('id')})" for f in hits)))
+    return hits[0] if hits else None
+
+
+def human_err(raw):
+    """hc / herdr-app 的英文报错翻成人话，原文另放 raw 字段"""
+    s = str(raw or "")
+    if re.search(r"blocked|answer its dialog|refused", s, re.I):
+        return "新对话正等你在卡片里拍板（比如信任这个文件夹），先点卡片"
+    if re.search(r"not_found|no terminal|exited|finished|lost", s, re.I):
+        return "这个对话已经关了"
+    return "没发出去，去终端看看"
+
+
+def herdr_ls():
+    r = run_cmd([find_herdr_app(), "ls"], timeout=10)
+    if r.returncode != 0:
+        raise RuntimeError(f"herdr-app ls 失败: {(r.stderr or r.stdout).strip()}")
+    return json.loads(r.stdout)
+
+
+def all_terminals_map(ls_data):
+    out = {}
+    for sp in ls_data.get("spaces") or []:
+        for tb in sp.get("tabs") or []:
+            for tm in tb.get("terminals") or []:
+                addr = tm.get("terminal")
+                if addr:
+                    out[addr] = {
+                        "address": addr,
+                        "space_id": sp.get("id"),
+                        "space_name": sp.get("name"),
+                        "tab_id": tb.get("id"),
+                        "tab_name": tb.get("name"),
+                    }
+    return out
+
+
+def resolve_target_space(ls_data, project, explicit_cwd, bot_cwd):
+    spaces = ls_data.get("spaces") or []
+    proj_norm = os.path.normpath(os.path.expanduser(project)) if project else ""
+    cwd_norm = os.path.normpath(os.path.expanduser(explicit_cwd)) if explicit_cwd else ""
+    bot_cwd_norm = os.path.normpath(os.path.expanduser(bot_cwd)) if bot_cwd else ""
+
+    # 1. 若 project 精确匹配已有 space id 或 name
+    if project:
+        for sp in spaces:
+            if sp.get("id") == project or sp.get("name") == project:
+                return sp, cwd_norm or sp.get("folder") or bot_cwd_norm
+        # 2. 若 project 是目录路径，优先使用该路径（不被 bot.cwd 覆盖）
+        if os.path.isabs(proj_norm) or project.startswith("~"):
+            for sp in spaces:
+                if sp.get("folder") and os.path.normpath(sp["folder"]) == proj_norm:
+                    return sp, cwd_norm or proj_norm
+            base = os.path.basename(proj_norm.rstrip("/"))
+            for sp in spaces:
+                if sp.get("name") == base:
+                    return sp, cwd_norm or proj_norm
+            return None, cwd_norm or proj_norm
+
+    # 3. 没传 project（或传了不存在的项目名），按 explicit_cwd / bot_cwd 向上匹配已有 space
+    fallback_cwd = cwd_norm or bot_cwd_norm
+    if fallback_cwd:
+        for sp in spaces:
+            if sp.get("folder") and os.path.normpath(sp["folder"]) == fallback_cwd:
+                return sp, fallback_cwd
+        segs = [s for s in fallback_cwd.split("/") if s]
+        for seg in reversed(segs):
+            for sp in spaces:
+                if sp.get("name") == seg:
+                    return sp, fallback_cwd
+        return None, fallback_cwd
+
+    return None, ""
+
+
+def hc_get(addr):
+    r = run_cmd([HC_BIN, "get", addr, "--json"], timeout=8)
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return None
+
+
+def fg_name(g):
+    return str(((g or {}).get("foreground") or {}).get("name") or "").lower()
+
+
+def wait_agent_ready(addr, pid, timeout):
+    """等新终端里的 AI 真起来：返回 (就绪, 人话原因)。
+    Herdr 开标签会包一层 zsh，AI 没装、崩了或退出时前台会回到 shell；这时绝不能发首条消息，
+    否则整段文字会被当成 shell 命令执行。"""
+    deadline = time.time() + max(3.0, timeout)
+    seen_agent = False
+    ollama_hits = 0
+    while time.time() < deadline:
+        g = hc_get(addr)
+        if g:
+            fg = fg_name(g)
+            is_shell = fg in SHELL_NAMES
+            if g.get("status") is not None and fg and not is_shell:
+                return True, ""
+            # 本地模型 Herdr 不报 status，看前台进程是不是 ollama 且稳定了一会儿
+            if pid == "ollama" and fg == "ollama":
+                ollama_hits += 1
+                if ollama_hits >= 4:
+                    return True, ""
+            else:
+                ollama_hits = 0
+            if fg and not is_shell:
+                seen_agent = True
+            elif is_shell and seen_agent:
+                return False, "AI 进程已经退出，终端回到了 shell"
+        time.sleep(0.4)
+    return False, f"等了 {int(max(3.0, timeout))} 秒 AI 还没起来（可能没装、没登录或启动报错）"
+
+
+class JsonArgParser(argparse.ArgumentParser):
+    """参数写错时也按约定输出 JSON，别把调用方带崩"""
+
+    def error(self, message):
+        raise CliError(f"参数不对：{message}")
+
+
+def main():
+    ap = JsonArgParser(description="在 Herdr 桌面端新建一个正式对话（带项目/标签登记，独立于发起方）")
+    ap.add_argument("--project", help="目标项目名（已有 Space 名）或项目文件夹绝对路径")
+    ap.add_argument("--cwd", help="工作目录（可选，覆盖项目默认目录或 Bot 默认目录）")
+    ap.add_argument("--bot", help="Bot 的 id（如 f_clip_01）或名称关键词（只读 friends.json）")
+    ap.add_argument("--model", choices=list(SUPPORTED_PROVIDERS), help="模型提供商（不传则跟 Bot，再不行用 models.json 的 defaultProvider）")
+    ap.add_argument("--submodel", help="子模型版本（可选）")
+    ap.add_argument("--level", choices=["low", "medium", "high"], help="思考等级（可选）")
+    ap.add_argument("--title", help="标签页标题；带 --bot 时只写编号（如 2号），会显示成「2号·<Bot 本名>」，本名不会被替换")
+    ap.add_argument("--prompt", help="首条提示词文本")
+    ap.add_argument("--prompt-file", help="首条提示词文件路径")
+    ap.add_argument("--focus", action="store_true", help="创建后切焦点到新对话（默认不抢焦点）")
+    ap.add_argument("--wait-ready", type=float, default=20.0, help="等待新对话就绪的最长秒数（默认 20）")
+    args = ap.parse_args()
+
+    bot = None
+    if args.bot:
+        try:
+            bot = lookup_bot(args.bot)
+        except LookupError as e:
+            raise CliError(str(e))
+        if not bot:
+            raise CliError(f"在 friends.json 中找不到 Bot: {args.bot}")
+
+    prompt_text = ""
+    if args.prompt_file:
+        try:
+            with open(os.path.expanduser(args.prompt_file), encoding="utf-8") as f:
+                prompt_text = f.read().strip()
+        except OSError as e:
+            raise CliError(f"读不了提示词文件 {args.prompt_file}：{e.strerror or e}")
+    elif args.prompt:
+        prompt_text = args.prompt.strip()
+
+    models_cfg = load_models()
+    provider = args.model or (bot.get("model") if bot else None) or models_cfg.get("defaultProvider")
+    pv = resolve_provider(models_cfg, provider)
+    provider = pv["id"]
+    submodel = args.submodel if args.submodel is not None else (bot.get("submodel") if bot else None)
+    level = args.level if args.level is not None else (bot.get("level") if bot else None)
+
+    persona = build_bot_persona(bot) if bot else ""
+    # 按实际解析出的 provider 判断人设走启动参数（Claude）还是首条消息（其他家）
+    is_claude = provider in ("claude", "deepseek")
+    is_agy = provider == "gemini"
+    argv = build_launch_argv(pv, submodel, level, persona if is_claude else "")
+
+    ls_before = herdr_ls()
+    before_terms = all_terminals_map(ls_before)
+
+    space, folder = resolve_target_space(ls_before, args.project, args.cwd or "", (bot.get("cwd") if bot else "") or "")
+
+    if not space and not folder:
+        raise CliError("找不到目标项目，请通过 --project 传已有项目名或存在的文件夹路径，或配合 --cwd 指定目录")
+
+    if folder and not os.path.isdir(folder):
+        raise CliError(f"目标目录不存在: {folder}")
+
+    # 按 Bot 开的对话必须保留 Bot 本名（界面靠名字认 Bot 配头像）；--title 只当编号加在前面，如「2号·<Bot 本名>」
+    if bot:
+        bname = bot.get("name") or ""
+        t = (args.title or "").strip()
+        tab_title = t if (t and bname in t) else (f"{t}·{bname}" if t else bname)
+    else:
+        tab_title = args.title or ""
+
+    if space:
+        cmd_name = "tab.new"
+        payload = {"space": space["id"], "argv": argv, "focus": bool(args.focus)}
+        if folder:
+            payload["folder"] = folder
+        if tab_title:
+            payload["name"] = tab_title
+    else:
+        cmd_name = "space.new"
+        space_name = (
+            os.path.basename(folder.rstrip("/"))
+            if (not args.project or os.path.isabs(os.path.expanduser(args.project)) or args.project.startswith("~"))
+            else args.project
+        )
+        payload = {"name": space_name, "folder": folder, "argv": argv, "focus": bool(args.focus)}
+        if tab_title:
+            payload["tab"] = tab_title
+
+    trust_folder(provider, folder or (space or {}).get("folder") or "")
+    r_do = run_cmd([find_herdr_app(), "do", cmd_name, json.dumps(payload, ensure_ascii=False)], timeout=15)
+    if r_do.returncode != 0:
+        raise CliError(f"herdr-app do {cmd_name} 失败: {(r_do.stderr or r_do.stdout).strip()}")
+
+    # 轮询 herdr-app ls 找到刚创建的新终端地址
+    created = None
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        time.sleep(0.3)
+        try:
+            ls_now = herdr_ls()
+        except Exception:
+            continue  # 偶尔一次 ls 失败就再试，不要把已建好的窗口丢下不管
+        now_terms = all_terminals_map(ls_now)
+        new_addrs = [a for a in now_terms if a not in before_terms]
+        # 只认「启动命令和我们发的完全一样」的新终端：同一时间别人也开了对话时，不会把首条任务发错人
+        # Herdr 开标签会包一层 zsh（/bin/zsh -lic '"$@"; exec "$0" -li' /bin/zsh <命令…>），所以比结尾
+        mine = [a for a in new_addrs if ((hc_get(a) or {}).get("argv") or [])[-len(argv):] == argv]
+        if space:
+            mine_sp = [a for a in mine if now_terms[a]["space_id"] == space["id"]]
+            mine = mine_sp or mine
+        if len(mine) == 1:
+            created = now_terms[mine[0]]
+            break
+        if len(mine) > 1:
+            raise CliError("同时冒出好几个一模一样的新对话，认不出哪个是这次开的，首条提示词没发；去 Herdr 里看一眼", candidates=mine)
+
+    if not created:
+        raise CliError("已下发建窗命令，但 10 秒内未在 herdr-app ls 中检测到新终端")
+
+    addr = created["address"]
+
+    # 拼装需要通过首条消息注入的内容（非 Claude 的人设 + 用户的首条提示词）
+    first_parts = []
+    if persona and not is_claude:
+        first_parts.append(f"{persona}\n\n{HERDR_CHAT_STYLE}")
+    if prompt_text:
+        first_parts.append(prompt_text)
+    elif persona and not is_claude:
+        first_parts.append("请简短确认已就位。")
+    first_msg = "\n\n".join(first_parts).strip()
+
+    prompt_sent = False
+    if first_msg:
+        # 等新终端里的 AI 真起来再发；没起来就报错不发（否则文字会被当成 shell 命令执行）
+        ready, why = wait_agent_ready(addr, provider, args.wait_ready)
+        if not ready:
+            raise CliError(
+                f"新对话已建好，但{why}；首条提示词没发，免得被当成命令执行，去 Herdr 里看一眼那个对话",
+                address=addr, space_id=created["space_id"], space_name=created["space_name"],
+                tab_id=created["tab_id"], provider=provider, prompt_sent=False,
+            )
+        # 略等 0.5 秒让 TUI 输入框完全稳定
+        time.sleep(0.5)
+        r_send = run_cmd([HC_BIN, "send", addr, first_msg], timeout=15)
+        if r_send.returncode != 0:
+            print(json.dumps({
+                "ok": False,
+                "address": addr,
+                "space_id": created["space_id"],
+                "space_name": created["space_name"],
+                "tab_id": created["tab_id"],
+                "error": f"新对话已建好，但首条提示词没发出去：{human_err(r_send.stderr or r_send.stdout)}",
+                "raw": (r_send.stderr or r_send.stdout).strip()[:300],
+            }, ensure_ascii=False))
+            sys.exit(1)
+        prompt_sent = True
+        if is_agy:
+            time.sleep(0.45)
+            g2 = hc_get(addr)
+            st2 = str((g2 or {}).get("status", {}).get("state") if isinstance((g2 or {}).get("status"), dict) else (g2 or {}).get("status") or "").lower()
+            # 只在 idle（字贴进去了但回车被吞）时补敲；等拍板时按回车会替用户选了弹窗默认项
+            if st2 == "idle":
+                run_cmd([HC_BIN, "keys", addr, "enter"], timeout=5)
+        time.sleep(0.6)
+
+    final_g = hc_get(addr) or {}
+    labels = final_g.get("labels") or {}
+    out = {
+        "ok": True,
+        "address": addr,
+        "space_id": labels.get("herdr.space") or created["space_id"],
+        "space_name": created["space_name"],
+        "tab_id": labels.get("herdr.tab") or created["tab_id"],
+        "where": labels.get("where") or f"{created['space_name']} / {created['tab_name']}",
+        "bot": bot.get("id") if bot else None,
+        "bot_name": bot.get("name") if bot else None,
+        "provider": provider,
+        "parent": final_g.get("parent"),
+        "keep": final_g.get("keep"),
+        "status": final_g.get("status"),
+        "prompt_sent": prompt_sent,
+    }
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def fail(msg, **extra):
+    print(json.dumps({"ok": False, "error": msg, **extra}, ensure_ascii=False))
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except CliError as e:
+        fail(str(e), **e.extra)
+    except subprocess.TimeoutExpired as e:
+        fail(f"命令超时没回应：{' '.join(map(str, e.cmd or []))[:120]}")
+    except FileNotFoundError as e:
+        fail(f"找不到命令或文件：{e.filename}（hc、herdr-app 是 Herdr 自带的，确认 Herdr 装好、~/.local/bin 在 PATH 里）")
+    except KeyboardInterrupt:
+        fail("被中断了")
+    except Exception as e:
+        fail(f"出错了：{type(e).__name__}: {e}")

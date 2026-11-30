@@ -1,0 +1,10 @@
+{
+  "global": {
+    "cmd-1": "hualun-agents.pick_1",
+    "cmd-2": "hualun-agents.pick_2",
+    "cmd-3": "hualun-agents.pick_3",
+    "cmd-e": "hualun-agents.next_pending",
+    "cmd-shift-k": "hualun-agents.skin_next",
+    "cmd-shift-j": "hualun-agents.drawer"
+  }
+}

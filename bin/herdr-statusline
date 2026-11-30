@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Claude Code 的状态栏命令：把订阅额度和每个对话的上下文占比抄给 Herdr QQ，并在 Claude Code 底部显示一行。
+
+写到 ~/.claude/herdr-quota/：
+- quota.json：订阅额度（5 小时 / 本周用了百分之几、什么时候重置），底部额度栏 hualun-quota 读。
+  合并保留旧文件里还没过期的窗口（某次只带 seven_day 时，不把还没过期的 five_hour 抹掉）。
+- sessions/<会话号>.json：这个对话的上下文占比、累计花费、文件夹（聊天窗的上下文占比、今日花费用）。
+- ctx/pid-<进程号>.json：只记上下文占比，按对话程序的进程号存（Gemini 的 agy 没有会话号，聊天窗按进程号找）。
+
+接法：安装脚本经你同意后，把 ~/.claude/settings.json（Claude Code）和 ~/.gemini/antigravity-cli/settings.json（agy）的
+statusLine 设成本命令。
+你已经有自己的状态栏命令时，安装脚本不覆盖；想两个都要，在你的命令开头加一句（--quiet 只记录、不输出）：
+    input=$(cat); printf '%s' "$input" | ~/.local/bin/herdr-statusline --quiet
+然后照常用 "$input" 往下走。
+只用 python3 自带的库，不需要 jq。"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+SHELLS = {"sh", "bash", "zsh", "dash", "fish", "-sh", "-bash", "-zsh"}
+
+DIR = os.path.join(os.path.expanduser("~"), ".claude", "herdr-quota")
+
+
+def atomic_write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{os.path.dirname(path)}/.{os.path.basename(path)}.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def reset_ts(v):
+    """resets_at 可能是秒、毫秒或 ISO 时间，统一成秒；认不出来返回 None。"""
+    if isinstance(v, (int, float)):
+        return v / 1000 if v > 1e12 else v
+    if isinstance(v, str):
+        try:
+            from datetime import datetime
+            return datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def agent_pid():
+    """往上找第一个不是 shell 的祖先进程，就是调状态栏命令的 claude / agy 本身。"""
+    pid = os.getppid()
+    for _ in range(5):
+        try:
+            out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True, timeout=3).stdout.split(None, 1)
+        except Exception:
+            return None
+        if len(out) < 2:
+            return None
+        if os.path.basename(out[1].strip()) not in SHELLS:
+            return pid
+        pid = int(out[0])
+    return None
+
+
+def main():
+    quiet = "--quiet" in sys.argv[1:]
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return
+    if not isinstance(data, dict):
+        return
+    now = int(time.time())
+
+    rl = data.get("rate_limits")
+    if isinstance(rl, dict) and rl:
+        prev = {}
+        try:
+            with open(os.path.join(DIR, "quota.json"), encoding="utf-8") as f:
+                old = (json.load(f) or {}).get("rate_limits") or {}
+            prev = {k: v for k, v in old.items() if isinstance(v, dict) and (reset_ts(v.get("resets_at")) or 0) > now}
+        except Exception:
+            pass
+        try:
+            atomic_write(os.path.join(DIR, "quota.json"), {"updated": now, "rate_limits": {**prev, **rl}})
+        except OSError:
+            pass
+
+    sid = str(data.get("session_id") or "")
+    if re.fullmatch(r"[A-Za-z0-9-]{1,80}", sid):
+        keep = {k: data.get(k) for k in ("session_id", "cwd", "cost", "context_window", "model") if k in data}
+        keep["updated"] = now
+        try:
+            atomic_write(os.path.join(DIR, "sessions", f"{sid}.json"), keep)
+        except OSError:
+            pass
+
+    ctx = (data.get("context_window") or {}).get("used_percentage")
+    if isinstance(ctx, (int, float)):
+        pid = agent_pid()
+        if pid:
+            try:
+                atomic_write(os.path.join(DIR, "ctx", f"pid-{pid}.json"), {"pct": round(ctx), "at": now})
+                old = now - 7 * 86400
+                for f in os.listdir(os.path.join(DIR, "ctx")):
+                    fp = os.path.join(DIR, "ctx", f)
+                    if f.startswith("pid-") and os.path.getmtime(fp) < old:
+                        os.remove(fp)
+            except OSError:
+                pass
+
+    if quiet:
+        return
+    parts = []
+    if isinstance(ctx, (int, float)):
+        parts.append(f"上下文 {round(ctx)}%")
+    for key, label in (("five_hour", "5h"), ("seven_day", "周")):
+        v = ((rl or {}).get(key) or {}).get("used_percentage") if isinstance(rl, dict) else None
+        if isinstance(v, (int, float)):
+            parts.append(f"{label} {round(v)}%")
+    print(" · ".join(parts))
+
+
+if __name__ == "__main__":
+    main()

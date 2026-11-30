@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""项目总控的任务卡命令：建卡、领卡、挪卡、接手、查看、体检。规矩见总控目录 README.md。
+
+用法（总控目录默认 ~/项目总控，用 --dir 或环境变量 HERDR_DISPATCH_DIR 指定别处）：
+  herdr-card [--dir 目录] new 短名 --title 标题 --result 结果文件绝对路径 [--executor 谁] [--gate 无|品味|风险] [--timeout 时间] [--link 关联] [--owner 名字] [--state 进行中|待领]
+  herdr-card [--dir 目录] claim 卡                 从「待领」领到「进行中」，负责总控记成自己（两个人同时抢只有一个成功）
+  herdr-card [--dir 目录] move 卡 状态             挪卡；只有「负责总控」是自己的卡才挪得动。状态：待领 进行中 等拍板 完成 失败
+  herdr-card [--dir 目录] take 卡                  接手：原负责总控的对话已经不在了才行
+  herdr-card [--dir 目录] ls                       列出所有卡：状态、负责总控、超时
+  herdr-card [--dir 目录] check                    体检：缺必填项、超时、负责总控已不在的卡
+「卡」可以写文件名，也可以只写短名或文件名开头，能唯一认出就行。
+「自己」= 环境变量 HC_TERMINAL_ID（在 Herdr 对话里自动有）。
+时间默认用本机时区；总控目录里放 .herdr-card.json 写 {"tz": "Asia/Shanghai"} 可指定时区。
+"""
+import json, os, re, subprocess, sys
+from datetime import datetime
+
+STATES = ["待领", "进行中", "等拍板", "完成", "失败"]
+REQUIRED = ["标题", "执行者", "负责总控", "关卡", "结果文件", "建卡", "失败次数"]
+
+
+def die(msg, code=1):
+    print(f"herdr-card：{msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def now(base):
+    tz = None
+    try:
+        tz = json.load(open(os.path.join(base, ".herdr-card.json"), encoding="utf-8")).get("tz")
+    except (OSError, ValueError):
+        pass
+    if tz:
+        try:
+            from zoneinfo import ZoneInfo
+            return datetime.now(ZoneInfo(tz))
+        except Exception:
+            pass
+    return datetime.now().astimezone()
+
+
+def folders(base):
+    """状态名 → 文件夹。「等拍板」对应总控目录里以「等」开头的那个文件夹（如 等大哥、等你）。"""
+    root = os.path.join(base, "清单")
+    if not os.path.isdir(root):
+        die(f"找不到 {root}：总控目录还没建，先照总控 Skill 的 总控README模板.md 建好")
+    m = {}
+    for s in STATES:
+        if s == "等拍板":
+            cands = sorted(d for d in os.listdir(root) if d.startswith("等") and os.path.isdir(os.path.join(root, d)))
+            m[s] = os.path.join(root, cands[0] if cands else "等拍板")
+        else:
+            m[s] = os.path.join(root, s)
+    return m
+
+
+def me():
+    t = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if not t:
+        die("没有 HC_TERMINAL_ID，不在 Herdr 对话里，认不出你是哪个总控")
+    return t
+
+
+def parse(path):
+    text = open(path, encoding="utf-8").read()
+    meta = {}
+    m = re.match(r"---\n(.*?)\n---\n", text, re.S)
+    if m:
+        for line in m.group(1).splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                meta[k.strip()] = re.sub(r"\s+#.*$", "", v).strip()
+    return text, meta
+
+
+def set_field(path, key, value):
+    text = open(path, encoding="utf-8").read()
+    head, sep, rest = text.partition("\n---\n")
+    if re.search(rf"^{re.escape(key)}:", head, re.M):
+        head = re.sub(rf"^{re.escape(key)}:.*$", f"{key}: {value}", head, count=1, flags=re.M)
+    else:
+        head = head + f"\n{key}: {value}"
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(head + sep + rest)
+    os.replace(tmp, path)
+
+
+def all_cards(base):
+    out = []
+    for s, d in folders(base).items():
+        if os.path.isdir(d):
+            for n in sorted(os.listdir(d)):
+                if n.endswith(".md"):
+                    out.append((s, os.path.join(d, n)))
+    return out
+
+
+def find(base, key):
+    hits = [(s, p) for s, p in all_cards(base) if os.path.basename(p) == key or os.path.basename(p) == key + ".md"]
+    if not hits:
+        hits = [(s, p) for s, p in all_cards(base)
+                if os.path.basename(p).startswith(key) or re.sub(r"^\d{8}-\d{4}-", "", os.path.basename(p)).startswith(key)]
+    if not hits:
+        die(f"找不到卡「{key}」")
+    if len(hits) > 1:
+        die("「%s」对上了好几张卡，写全一点：\n  %s" % (key, "\n  ".join(os.path.basename(p) for _, p in hits)))
+    return hits[0]
+
+
+def owner_term(meta):
+    m = re.search(r"\bt[0-9a-z]+\b", meta.get("负责总控", ""))
+    return m.group(0) if m else ""
+
+
+def alive_terms():
+    try:
+        r = subprocess.run(["hc", "ls"], capture_output=True, text=True, timeout=15)
+        data = json.loads(r.stdout)
+        return {t.get("address") for t in data.get("terminals", [])}
+    except Exception:
+        return None  # 问不到 hc：当作不知道，不替任何人判「不在了」
+
+
+def overdue(meta, base):
+    v = meta.get("超时", "")
+    m = re.match(r"(\d{4}-\d{2}-\d{2})(?:\s+(\d{1,2}:\d{2}))?", v)
+    if not m:
+        return False
+    try:
+        t = datetime.strptime(m.group(1) + " " + (m.group(2) or "23:59"), "%Y-%m-%d %H:%M")
+    except ValueError:
+        return False
+    return now(base).replace(tzinfo=None) > t
+
+
+def cmd_new(base, a):
+    import argparse
+    p = argparse.ArgumentParser(prog="herdr-card new")
+    p.add_argument("name"); p.add_argument("--title", required=True); p.add_argument("--result", required=True)
+    p.add_argument("--executor", default=""); p.add_argument("--gate", default="无", choices=["无", "品味", "风险"])
+    p.add_argument("--timeout", default=""); p.add_argument("--link", default=""); p.add_argument("--owner", default="")
+    p.add_argument("--state", default="进行中", choices=["进行中", "待领"])
+    o = p.parse_args(a)
+    if not re.fullmatch(r"[^/\\\s]{1,40}", o.name):
+        die("短名不能带空格、斜杠，最长 40 个字")
+    if not os.path.isabs(os.path.expanduser(o.result)):
+        die("--result 要写绝对路径")
+    for k in ("title", "result", "executor", "timeout", "link", "owner"):
+        if re.search(r"[\r\n]", getattr(o, k) or ""):
+            die(f"--{k} 里不能换行（会混进卡片开头的字段）")
+    t = now(base)
+    owner = o.owner or (f"总控 {me()}" if o.state == "进行中" else "")
+    d = folders(base)[o.state]
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, f"{t:%Y%m%d-%H%M}-{o.name}.md")
+    if os.path.exists(path):
+        die(f"已有同名卡 {os.path.basename(path)}")
+    body = (f"---\n标题: {o.title}\n执行者: {o.executor}\n负责总控: {owner}\n关卡: {o.gate}\n超时: {o.timeout}\n"
+            f"关联: {o.link}\n结果文件: {os.path.expanduser(o.result)}\n建卡: {owner or '项目总控'} {t:%Y-%m-%d %H:%M}\n失败次数: 0\n---\n\n"
+            "## 要做什么\n\n## 怎么算做完（交什么证据；弱模型写明抽查几条）\n\n## 失败原因\n")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(body)
+    print(path)
+
+
+def cmd_claim(base, a):
+    if len(a) != 1: die("用法：herdr-card claim 卡")
+    s, p = find(base, a[0])
+    if s != "待领": die(f"这张卡在「{s}」，不在「待领」")
+    dst = os.path.join(folders(base)["进行中"], os.path.basename(p))
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    try:
+        os.rename(p, dst)  # 一步完成：两个人同时抢只有一个成功
+    except FileNotFoundError:
+        die("没抢到：刚被别人领走了，换一张")
+    set_field(dst, "负责总控", f"总控 {me()}")
+    print(dst)
+
+
+def cmd_move(base, a):
+    if len(a) != 2 or a[1] not in STATES:
+        die("用法：herdr-card move 卡 状态（状态：%s）" % " ".join(STATES))
+    s, p = find(base, a[0])
+    _, meta = parse(p)
+    ot = owner_term(meta)
+    if ot and ot != me():
+        die(f"这张卡归「{meta.get('负责总控')}」管，不是你（{me()}）。它的对话不在了可以先 herdr-card take")
+    if a[1] == "失败":
+        try: n = int(meta.get("失败次数", "0") or 0) + 1
+        except ValueError: n = 1
+        set_field(p, "失败次数", str(n))
+    d = folders(base)[a[1]]
+    os.makedirs(d, exist_ok=True)
+    dst = os.path.join(d, os.path.basename(p))
+    if dst != p:
+        os.rename(p, dst)
+    if not ot:
+        set_field(dst, "负责总控", f"总控 {me()}")
+    print(dst)
+
+
+def cmd_take(base, a):
+    if len(a) != 1: die("用法：herdr-card take 卡")
+    s, p = find(base, a[0])
+    _, meta = parse(p)
+    ot = owner_term(meta)
+    if ot and ot != me():
+        alive = alive_terms()
+        if alive is None: die("问不到 hc，判断不了原负责总控在不在，先别接手")
+        if ot in alive: die(f"原负责总控 {ot} 还开着，不能接手；有事找它或问用户")
+    set_field(p, "负责总控", f"总控 {me()}")
+    print(p)
+
+
+def cmd_ls(base, a):
+    for s, p in all_cards(base):
+        _, meta = parse(p)
+        flag = " ⏰超时" if s not in ("完成", "失败") and overdue(meta, base) else ""
+        print(f"[{s}] {os.path.basename(p)}  负责：{meta.get('负责总控') or '（无）'}{flag}")
+
+
+def cmd_check(base, a):
+    alive = alive_terms()
+    bad = 0
+    for s, p in all_cards(base):
+        if s in ("完成", "失败"):
+            continue
+        text, meta = parse(p)
+        probs = []
+        if not text.startswith("---\n"):
+            probs.append("没有卡头")
+        miss = [k for k in REQUIRED if k not in meta or (k != "执行者" and not meta.get(k))]
+        if s == "待领":
+            miss = [k for k in miss if k != "负责总控"]
+        if miss: probs.append("缺：" + "、".join(miss))
+        if overdue(meta, base): probs.append("超时")
+        ot = owner_term(meta)
+        if alive is not None and ot and ot not in alive: probs.append(f"负责总控 {ot} 已不在，可 take 接手")
+        if probs:
+            bad += 1
+            print(f"[{s}] {os.path.basename(p)}：" + "；".join(probs))
+    print("体检完：" + (f"{bad} 张卡有问题" if bad else "都没问题"))
+    sys.exit(1 if bad else 0)
+
+
+def main():
+    args = sys.argv[1:]
+    base = os.environ.get("HERDR_DISPATCH_DIR") or os.path.expanduser("~/项目总控")
+    if args[:1] == ["--dir"]:
+        if len(args) < 2: die("--dir 后面要跟目录")
+        base, args = os.path.expanduser(args[1]), args[2:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__); return
+    cmds = {"new": cmd_new, "claim": cmd_claim, "move": cmd_move, "take": cmd_take, "ls": cmd_ls, "check": cmd_check}
+    if args[0] not in cmds: die(f"不认识的子命令「{args[0]}」，看 herdr-card --help")
+    cmds[args[0]](base, args[1:])
+
+
+if __name__ == "__main__":
+    main()

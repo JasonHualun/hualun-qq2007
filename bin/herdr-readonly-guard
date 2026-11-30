@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""herdr-readonly-guard：QQ 群里「只能看」成员的命令门卫（Claude Code PreToolUse 钩子）。
+
+拉群时给只读成员带上：
+  --disallowedTools Edit Write NotebookEdit
+  --settings '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"herdr-readonly-guard"}]}]}}'
+它要跑的每条命令先过这里：只放行群里传话、看进度用的 hc 命令（send/read/wait/ls/get），
+其余一律拒绝（退出码 2，理由会回给成员自己看）。按 shell 规则逐字读引号：引号外的拼接符号（; & | < > 反引号 $( 括号 换行）、
+双引号里的 $( 和反引号一律不放，防止夹带；门卫自己出错也是拒绝。
+"""
+import json
+import re
+import sys
+
+ALLOWED = {"send", "read", "wait", "ls", "get"}
+# 引号外出现这些就是拼接或重定向，一律不放
+OUTSIDE_BAD = set(";&|<>`\n\r(){}")
+
+
+def safe_words(cmd):
+    """像 shell 一样逐字读：单引号里全是纯文字；双引号里 $( 和反引号仍会执行，拒绝；
+    引号外遇到拼接/重定向/子命令符号就拒绝。通过时返回切好的词，不通过返回 None。"""
+    words, cur, has, q, i = [], [], False, None, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if q == "'":
+            if c == "'":
+                q = None
+            else:
+                cur.append(c)
+        elif q == '"':
+            if c == "\\" and i + 1 < len(cmd):
+                cur.append(cmd[i + 1]); i += 1
+            elif c == '"':
+                q = None
+            elif c == "`" or (c == "$" and cmd[i + 1:i + 2] == "("):
+                return None
+            else:
+                cur.append(c)
+        else:
+            if c in ("'", '"'):
+                q, has = c, True
+            elif c == "\\":
+                if i + 1 >= len(cmd) or cmd[i + 1] in "\n\r":
+                    return None
+                cur.append(cmd[i + 1]); has = True; i += 1
+            elif c in " \t":
+                if cur or has:
+                    words.append("".join(cur)); cur, has = [], False
+            elif c in OUTSIDE_BAD or (c == "$" and cmd[i + 1:i + 2] == "("):
+                return None
+            else:
+                cur.append(c)
+        i += 1
+    if q is not None:  # 引号没关上，不猜
+        return None
+    if cur or has:
+        words.append("".join(cur))
+    return words
+
+
+def main():
+    try:
+        data = json.load(sys.stdin)
+        cmd = str(((data.get("tool_input") or {}).get("command")) or "")
+        w = safe_words(cmd)
+        if w and len(w) >= 2 and w[0] == "hc" and w[1] in ALLOWED:
+            sys.exit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        pass  # 门卫自己出错也按「拒绝」处理，不放行
+    print("你在这个群里是「只能看、只能讨论」：不能跑命令、不能改文件。"
+          "只能用 hc send / hc read / hc wait / hc ls / hc get 传话和看进度；要动手请告诉群主。", file=sys.stderr)
+    sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

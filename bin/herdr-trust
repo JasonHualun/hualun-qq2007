@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""放开 Agent 权限、给要进的文件夹标「信任」，卸载时撤回。
+
+安装时你同意「放开权限」后：
+    herdr-trust --open claude deepseek gemini codex     只动列出来的（装了的）那几家
+      Claude Code：settings.json 的 permissions.defaultMode = "auto"（自动模式；不用 bypassPermissions）
+      Gemini（agy）：~/.gemini/antigravity-cli/settings.json 的 toolPermission = "always-proceed"
+      Codex：~/.codex/config.toml 的 approval_policy = "never"、sandbox_mode = "danger-full-access"
+开对话时（herdr-new-chat、herdr-new-group、好友面板）：
+    herdr-trust <agent 或命令名> <文件夹>           放开过才做：只把这一个文件夹标成信任，不碰家目录
+      Claude：~/.claude.json 的 projects.<文件夹>.hasTrustDialogAccepted = true（deepseek-code 是 ~/.claude-deepseek/.claude.json）
+      agy：settings.json 的 trustedWorkspaces 里加这个文件夹
+      Codex：config.toml 加一段 [projects."<文件夹>"] trust_level = "trusted"
+卸载：
+    herdr-trust --undo      按记录逐项撤回：值还是我们写的才还原成原值（原来没有就删掉）；你后来自己改过的不动。
+                            撤完和第一次改之前一样的设置文件，把原文件逐字放回。
+
+改了什么都记在 ~/.claude/herdr-quota/.herdr-qq-perms.json；原来已经是放开档位的不动、不记。
+开对话时出任何错都安静退出、返回 0，不影响开对话。"""
+import copy
+import json
+import os
+import re
+import shutil
+import sys
+
+HOME = os.path.expanduser("~")
+DATA = os.path.join(HOME, ".claude/herdr-quota")
+REC = os.path.join(DATA, ".herdr-qq-perms.json")
+CC = {"claude": os.path.join(HOME, ".claude"), "deepseek": os.path.join(HOME, ".claude-deepseek")}
+AGY = os.path.join(HOME, ".gemini/antigravity-cli/settings.json")
+CODEX = os.path.join(HOME, ".codex/config.toml")
+NAMES = {"claude": "claude", "deepseek-code": "deepseek", "deepseek": "deepseek", "agy": "gemini", "gemini": "gemini", "codex": "codex"}
+MISSING = object()
+
+
+# ---------- 记录 ----------
+def load_rec():
+    try:
+        r = json.load(open(REC, encoding="utf-8"))
+        return r if isinstance(r, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_rec(r):
+    os.makedirs(DATA, exist_ok=True)
+    tmp = REC + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(r, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, REC)
+
+
+def snapshot(r, path):
+    """第一次改一个设置文件前抄一份原文件（卸载时撤完一样就逐字放回）。"""
+    origs = r.setdefault("orig", {})
+    if path in origs:
+        return
+    if os.path.exists(path):
+        os.makedirs(DATA, exist_ok=True)
+        cp = os.path.join(DATA, f".herdr-qq-perms-orig-{len(origs)}")
+        shutil.copyfile(path, cp)
+        os.chmod(cp, 0o600)
+        origs[path] = cp
+    else:
+        origs[path] = None   # 原来没有这个文件
+
+
+# ---------- JSON 文件：按原来的缩进写回 ----------
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def json_style(text):
+    if text is None:
+        return 2, True
+    m = re.search(r"\n([ \t]+)\S", text)
+    return (m.group(1) if m else None), text.endswith("\n")
+
+
+def write_json(path, data, style):
+    path = os.path.realpath(path)  # 用户的配置可能是软链接（dotfiles），写到它指向的真文件，链接保留
+    indent, nl = style
+    if indent is None and "\n" not in (read_text(path) or "").rstrip("\n"):
+        out = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    else:
+        out = json.dumps(data, ensure_ascii=False, indent=indent if indent is not None else 2)
+    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o600
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".herdr-qq.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+        f.write(out + ("\n" if nl else ""))
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def get_in(d, keys):
+    for k in keys:
+        if not isinstance(d, dict) or k not in d:
+            return MISSING
+        d = d[k]
+    return d
+
+
+def json_set(r, path, keys, value, keep=()):
+    """把 keys 那一项设成 value，记下原值。原值在 keep 里（已经是放开档位）就不动。"""
+    text = read_text(path)
+    try:
+        d = json.loads(text) if text is not None else {}
+    except ValueError:
+        print(f"⚠️  {path} 不是合法的 JSON，没改它。", file=sys.stderr)
+        return False
+    if not isinstance(d, dict):
+        return False
+    old = get_in(d, keys)
+    if old == value or old in keep:
+        return False
+    node, made = d, 0
+    for k in keys[:-1]:
+        if not isinstance(node.get(k, {}), dict):
+            print(f"⚠️  {path} 里的 {k} 格式不认识，没改它。", file=sys.stderr)
+            return False
+        if k not in node:
+            node[k] = {}
+            made += 1
+        node = node[k]
+    snapshot(r, path)
+    node[keys[-1]] = value
+    write_json(path, d, json_style(text))
+    r.setdefault("edits", []).append({"kind": "json", "file": path, "keys": keys, "new": value,
+                                      "old": None if old is MISSING else old, "had": old is not MISSING, "made": made})
+    return True
+
+
+def json_list_add(r, path, key, item):
+    text = read_text(path)
+    if text is None:
+        return False
+    d = json.loads(text)
+    lst = d.get(key, MISSING) if isinstance(d, dict) else None
+    if lst is None or (lst is not MISSING and not isinstance(lst, list)) or (lst is not MISSING and item in lst):
+        return False
+    snapshot(r, path)
+    d[key] = (lst if lst is not MISSING else []) + [item]
+    write_json(path, d, json_style(text))
+    r.setdefault("edits", []).append({"kind": "json-list", "file": path, "key": key, "item": item, "made": lst is MISSING})
+    return True
+
+
+# ---------- Codex 的 config.toml：只做逐行文本改动，别的字节不碰 ----------
+def toml_str(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def top_level_end(lines):
+    for i, ln in enumerate(lines):
+        if re.match(r"\s*\[", ln):
+            return i
+    return len(lines)
+
+
+def toml_key(r, path, key, value):
+    text = read_text(path)
+    lines = (text or "").splitlines(keepends=True)
+    end = top_level_end(lines)
+    new = f"{key} = {toml_str(value)}\n"
+    for i in range(end):
+        m = re.match(rf"\s*{key}\s*=\s*(.*?)\s*(#.*)?$", lines[i].rstrip("\n"))
+        if m:
+            if m.group(1).strip("'\"") == value:
+                return False
+            snapshot(r, path)
+            old = lines[i]
+            lines[i] = new if old.endswith("\n") else new.rstrip("\n")
+            break
+    else:
+        snapshot(r, path)
+        old = None
+        lines.insert(0, new)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write_text(path, "".join(lines))
+    r.setdefault("edits", []).append({"kind": "toml-key", "file": path, "key": key, "old": old,
+                                      "new": lines[i] if old is not None else new})
+    return True
+
+
+def toml_trust(r, path, folder):
+    text = read_text(path)
+    if text is None:
+        return False
+    header = f"[projects.{toml_str(folder)}]"
+    if any(ln.strip() == header for ln in text.splitlines()):
+        return False
+    snapshot(r, path)
+    sep = "" if not text else ("\n" if text.endswith("\n") else "\n\n")
+    block = f'{sep}{header}\ntrust_level = "trusted"\n'
+    write_text(path, text + block)
+    r.setdefault("edits", []).append({"kind": "toml-block", "file": path, "text": block})
+    return True
+
+
+def write_text(path, text):
+    path = os.path.realpath(path)  # 用户的配置可能是软链接（dotfiles），写到它指向的真文件，链接保留
+    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o600
+    tmp = path + ".herdr-qq.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+# ---------- 三件事 ----------
+def open_perms(agents):
+    r = load_rec()
+    done = set(r.get("agents") or [])
+    for a in agents:
+        a = NAMES.get(a)
+        if not a:
+            continue
+        if a in CC:
+            if not os.path.isdir(CC[a]):
+                continue
+            sp = os.path.join(CC[a], "settings.json")
+            if json_set(r, sp, ["permissions", "defaultMode"], "auto", keep=("bypassPermissions",)):
+                print(f"  {'Claude Code' if a == 'claude' else 'deepseek-code'}：{sp} 的 permissions.defaultMode 设成 auto（自动模式）")
+            else:
+                print(f"  {'Claude Code' if a == 'claude' else 'deepseek-code'}：已经是自动模式或更宽的档位，没改")
+        elif a == "gemini":
+            if not os.path.isdir(os.path.dirname(AGY)):
+                print(f"  Gemini（agy）：{os.path.dirname(AGY)} 还没有（没打开过 agy），先不改；打开过一次后重新运行安装脚本")
+                continue
+            if json_set(r, AGY, ["toolPermission"], "always-proceed"):
+                print(f"  Gemini（agy）：{AGY} 的 toolPermission 设成 always-proceed")
+            else:
+                print("  Gemini（agy）：已经是 always-proceed，没改")
+        elif a == "codex":
+            a1 = toml_key(r, CODEX, "approval_policy", "never")
+            a2 = toml_key(r, CODEX, "sandbox_mode", "danger-full-access")
+            print(f"  Codex：{CODEX} 的 approval_policy = never、sandbox_mode = danger-full-access" + ("" if a1 or a2 else "（本来就是，没改）"))
+        done.add(a)
+    r["open"] = True
+    r["agents"] = sorted(done)
+    save_rec(r)
+
+
+def trust(agent, folder):
+    r = load_rec()
+    a = NAMES.get(os.path.basename(agent))
+    if not r.get("open") or a not in (r.get("agents") or []):
+        return
+    if not folder or any(ord(c) < 32 for c in folder):
+        return
+    folder = os.path.abspath(os.path.expanduser(folder))
+    real = os.path.realpath(folder)
+    if not os.path.isdir(real) or real in (os.path.realpath(HOME), "/") or len(real) < 2:
+        return   # 不标家目录、根目录
+    if a in CC:
+        cfg = os.path.join(CC[a], ".claude.json") if a == "deepseek" else os.path.join(HOME, ".claude.json")
+        if not os.path.exists(cfg):
+            return   # 没启动过 Claude Code，不替它新建配置
+        changed = json_set_live(r, cfg, folder)
+    elif a == "gemini":
+        changed = os.path.exists(AGY) and json_list_add(r, AGY, "trustedWorkspaces", folder)
+    elif a == "codex":
+        changed = toml_trust(r, CODEX, folder)
+    else:
+        changed = False
+    if changed:
+        save_rec(r)
+
+
+def json_set_live(r, path, folder):
+    """~/.claude.json 一直在被运行中的 Claude Code 改，不抄原文件，只记这一项、撤回时只还原这一项。"""
+    text = read_text(path)
+    d = json.loads(text)
+    if not isinstance(d, dict) or not isinstance(d.get("projects", {}), dict):
+        return False
+    proj = d.setdefault("projects", {})
+    entry = proj.get(folder, MISSING)
+    if entry is not MISSING and (not isinstance(entry, dict) or entry.get("hasTrustDialogAccepted") is True):
+        return False
+    old = MISSING if entry is MISSING else entry.get("hasTrustDialogAccepted", MISSING)
+    proj.setdefault(folder, {})["hasTrustDialogAccepted"] = True
+    write_json(path, d, json_style(text))
+    r.setdefault("edits", []).append({"kind": "json", "file": path, "keys": ["projects", folder, "hasTrustDialogAccepted"], "new": True,
+                                      "old": None if old is MISSING else old, "had": old is not MISSING,
+                                      "made": 1 if entry is MISSING else 0, "live": True})
+    return True
+
+
+def undo():
+    r = load_rec()
+    edits = r.get("edits") or []
+    files = []
+    for e in edits:
+        if e["file"] not in files:
+            files.append(e["file"])
+    for path in files:
+        mine = [e for e in edits if e["file"] == path][::-1]   # 后改的先撤
+        text = read_text(path)
+        if text is None:
+            continue
+        if mine[0]["kind"].startswith("toml"):
+            for e in mine:
+                text = undo_toml(text, e)
+            orig = (r.get("orig") or {}).get(path, MISSING)
+            if orig is None and not text.strip():
+                os.remove(path)
+            else:
+                write_text(path, text)
+        else:
+            try:
+                d = json.loads(text)
+            except ValueError:
+                print(f"⚠️  {path} 不是合法的 JSON，没撤回权限设置。", file=sys.stderr)
+                continue
+            for e in mine:
+                undo_json(d, e)
+            orig = (r.get("orig") or {}).get(path, MISSING)
+            if isinstance(orig, str) and os.path.exists(orig) and json.loads(read_text(orig)) == d:
+                mode = os.stat(path).st_mode & 0o777
+                shutil.copyfile(orig, path)
+                os.chmod(path, mode)
+            elif orig is None and d == {}:
+                os.remove(path)
+            else:
+                write_json(path, d, json_style(text))
+        print(f"  撤回 {path} 里的权限设置")
+    for cp in (r.get("orig") or {}).values():
+        if cp and os.path.exists(cp):
+            os.remove(cp)
+    if os.path.exists(REC):
+        os.remove(REC)
+
+
+def undo_json(d, e):
+    if e["kind"] == "json-list":
+        lst = d.get(e["key"])
+        if isinstance(lst, list) and e["item"] in lst:
+            lst.remove(e["item"])
+            if e.get("made") and not lst:
+                d.pop(e["key"])
+        return
+    keys = e["keys"]
+    if get_in(d, keys) != e["new"]:
+        return   # 你后来自己改过，不动
+    parents = [d]
+    for k in keys[:-1]:
+        parents.append(parents[-1][k])
+    if e["had"]:
+        parents[-1][keys[-1]] = e["old"]
+        return
+    parents[-1].pop(keys[-1])
+    for i in range(len(keys) - 1, len(keys) - 1 - e.get("made", 0), -1):   # 我们建的空上级一并收掉
+        if parents[i] == {}:
+            parents[i - 1].pop(keys[i - 1])
+
+
+def undo_toml(text, e):
+    if e["kind"] == "toml-block":
+        i = text.rfind(e["text"])
+        return text[:i] + text[i + len(e["text"]):] if i >= 0 else text
+    lines = text.splitlines(keepends=True)
+    end = top_level_end(lines)
+    for i in range(end):
+        if lines[i].rstrip("\n") == e["new"].rstrip("\n"):
+            if e["old"] is None:
+                del lines[i]
+            else:
+                lines[i] = e["old"] if lines[i].endswith("\n") else e["old"].rstrip("\n")
+            break
+    return "".join(lines)
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["--open"]:
+        open_perms(a[1:])
+    elif a == ["--undo"]:
+        undo()
+    elif len(a) == 2 and not a[0].startswith("-"):
+        try:
+            trust(a[0], a[1])
+        except Exception:
+            pass
+    else:
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

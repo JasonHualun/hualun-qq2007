@@ -1,0 +1,2969 @@
+// Agents in grouped or priority views; parents take their most urgent sub-agent's place.
+// 花伦版：原「进度」面板并进来——每个助手下面显示它的进度条；右键可关掉这个对话；
+// 每 20 秒跑本 mod 自带的 bin/scan.py 汇总最近项目和进度条（写 hualun-desk.json，群聊顶部也读这份），窗口不在前台时助手等你/做完会发系统通知。
+
+import { View, div, image, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { checking, exec, home, readTextFile, watchFolder, agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, notify, writeTextFile, pickFolder } from "herdr";
+
+// 用户称呼：读 ~/.claude/herdr-quota/profile.json 的 callName，没填默认「你」。CALL 给界面用，PCALL 给发给 AI 的提示词用（默认「用户」，避免「跟你说话」指错人）。
+let CALL = "你";
+let PCALL = "用户";
+try {
+  readTextFile(`${home()}/.claude/herdr-quota/profile.json`).then((x) => {
+    const v = String(JSON.parse(x).callName || "").trim();
+    if (v) { CALL = v; PCALL = v; }
+  }).catch(() => {});
+} catch {}
+// 「我」的资料卡：读 ~/.claude/herdr-quota/me.json（可选，字段都可省）：
+// { "group", "modelLabel", "profile"（用 · 分隔的标签）, "sig", "skills", "qzoneUrl", "qzoneLabel" }
+// 文件不存在就只显示称呼；没填 qzoneUrl 就不显示「QQ 空间」按钮。
+let ME = {};
+try {
+  readTextFile(`${home()}/.claude/herdr-quota/me.json`).then((x) => {
+    const j = JSON.parse(x);
+    if (j && typeof j === "object" && !Array.isArray(j)) ME = j;
+  }).catch(() => {});
+} catch {}
+const meStr = (k) => (typeof ME[k] === "string" ? ME[k].trim() : "");
+
+// 换皮肤：下面代码里写的是冰蓝配色，显示时按当前皮肤换成对应颜色（皮肤表在 hualun-agents 的 SKINS）
+const SKIN_KEY = {"#ffffff": "msgBg", "#112233": "text", "#0e2d4f": "profSub", "#68b5f7": "barTop", "#2478cf": "barBot", "#3a5f86": "navText", "#d4e6f7": "borderSoft", "#c4ddf3": "borderSoft", "#68a7df": "border", "#3c82c7": "btnBorder", "#3b82c4": "btnBorder", "#4ca4f6": "barTop", "#59aef7": "barTop", "#1d6bc0": "barBot", "#1b5da3": "primaryDark", "#f8fbff": "btnTop", "#f4faff": "chatBg", "#24466b": "navText", "#2475c9": "primary", "#2f84d4": "barBot", "#17579d": "barBorder", "#175599": "primaryDark", "#15569c": "primaryDark", "#14365a": "btnText", "#5b7898": "headSub", "#6f8aa4": "headSub", "#79a7d4": "border", "#7aaed8": "border", "#8abae8": "border", "#4b8bc5": "btnBorder", "#e6f2ff": "navBg", "#e8f3ff": "navBg", "#e4f2fd": "navBg", "#9cc3e6": "borderSoft", "#b8d4ee": "borderSoft", "#a9cbea": "borderSoft", "#b5d4f0": "borderSoft", "#a6c9e8": "secBorder", "#0b2c52": "headText", "#f3f9ff": "headTop", "#f7fbff": "headTop", "#f6fbff": "toolTop", "#dbeeff": "btnBot", "#d4e8fa": "btnBot", "#f5faff": "btnTop", "#fbfdff": "btnTop", "#f3f8fd": "btnTop", "#174370": "navText", "#eff7fe": "chatBg", "#eef7ff": "codeBg", "#eef5fc": "secTop", "#e1f0fc": "secTop", "#cde2f5": "secBot", "#cce4f8": "secBot", "#e2f0fc": "toolBot", "#dceefc": "codeHead", "#d7ebfb": "headBot", "#0b5cb8": "aiColor"};
+const skc = (hex) => (shared("hualun.qqPalette") ?? {})[SKIN_KEY[hex]] ?? hex;
+// 选中/高亮用的黄色亮面：暗夜皮肤下换成暗金色，免得黄底配浅色字看不清（冰蓝等亮色皮肤保持原样）
+const hlTop = () => ((shared("hualun.qqPalette") ?? {}).dark ? "#3b3522" : "#fffce8");
+const hlBot = () => ((shared("hualun.qqPalette") ?? {}).dark ? "#4d4220" : "#ffe699");
+const hlSoft = () => ((shared("hualun.qqPalette") ?? {}).dark ? "#3b3522" : "#fff6d1");
+
+// 默认模型配置（实际运行时优先读取 ~/.claude/herdr-quota/models.json，方便开源后按用户本机环境自由增删）。
+const DEFAULT_MODELS_CFG = {
+  defaultProvider: "claude",
+  providers: [
+    { id: "claude", label: "Claude", defaultModel: "opus", defaultLevel: "medium", models: [{ id: "opus", label: "Opus 5.5" }, { id: "sonnet", label: "Sonnet" }, { id: "haiku", label: "Haiku" }], levels: ["low", "medium", "high"] },
+    { id: "gemini", label: "Gemini", defaultModel: "gemini-4-neon", defaultLevel: "medium", models: [{ id: "gemini-4-neon", label: "4 Neon" }, { id: "gemini-4-carbon", label: "4 Carbon" }, { id: "gemini-4-argon", label: "4 Argon" }, { id: "gemini-3.8-flash", label: "3.8 Flash" }], levels: ["low", "medium", "high"] },
+    { id: "codex", label: "Codex", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
+    // 本地模型名因人而异：安装脚本从 `ollama list` 取，写进 models.json；这里不写死任何模型名。
+    { id: "ollama", label: "本地模型", defaultModel: "", defaultLevel: "", models: [], levels: [] },
+  ],
+};
+const LEVEL_LABELS = { low: "低", medium: "中", high: "高" };
+
+// Bot 记忆本（参考 Orca 的 MEMORY.md）：每个 Bot 一个文件夹，开场白里告诉它自己读、自己记。
+// QQ 群「只能看」成员：整类禁掉写文件、改文件，跑命令先过门卫 herdr-readonly-guard（只放行 hc 传话命令）。
+// 界面建群的成员一律只能看；要给谁改文件的权限，用 herdr-new-group --can-edit。
+const READONLY_FLAGS = () => ["--disallowedTools", "Edit", "Write", "NotebookEdit",
+  "--settings", JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `${home()}/.local/bin/herdr-readonly-guard` }] }] } })];
+const READONLY_NOTE = "【群里的权限】你只能看、只能讨论：能读文件、上网查，能用 hc send / hc read / hc wait / hc ls / hc get 传话和看进度；不能改文件、不能跑别的命令（会被直接拒绝，别想办法绕）。需要动手就告诉群主。";
+
+function botMemoryBlock(f) {
+  const id = String(f.id || "").replace(/[^A-Za-z0-9_-]+/g, "_");
+  if (!id) return "";
+  const dir = `${home()}/.claude/herdr-quota/bots/${id}`;
+  exec("mkdir", ["-p", dir]).catch(() => {});
+  // 规矩只写在 bots/记忆规矩.md 一处，总控用 hc run 派 Bot 时也指向它。
+  return `【我的记忆】开工先读 ${home()}/.claude/herdr-quota/bots/记忆规矩.md，按它读写你的记忆本 ${dir}/MEMORY.md。`;
+}
+
+// Herdr 聊天窗统一口吻：有人设按人设聊，没人设正常说人话，不写终端汇报模板。
+const chatStyle = () => `【Herdr 对话口吻】你正在 Herdr 聊天窗里跟${PCALL}说话。如果你有固定人设就按人设聊；没有就正常说人话。直接讲重点，不要套「已修复 / 改动内容 / 验证结果」这种终端报告模板，也不要堆小标题和废话；真要分点可以简短 123，验证过了就一句带过，别把一堆文件路径和长日志刷屏，${PCALL}问细节再展开。`;
+
+// 原子写文件：先写随机名临时文件再 mv 替换（同一毫秒两次写也不撞名）。写失败抛错，绝不假装成功。
+async function atomicWrite(path, text) {
+  const tmp = `${path}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  const r = await exec("/bin/sh", ["-c", 'printf "%s" "$1" > "$2" && mv "$2" "$3" || { rm -f "$2"; exit 1; }', "sh", text, tmp, path]);
+  if (r.code !== 0) throw new Error((r.stderr || "").trim() || `写入 ${path.split("/").pop()} 失败`);
+}
+// 读一份「数组」清单：不存在 → []；读不了或内容坏了 → 先备份成 .bad-时间戳，返回 null（调用方据此禁止写回，免得空数组覆盖原文件）。
+async function readListFile(path) {
+  let x;
+  try { x = await readTextFile(path); } catch { x = undefined; }
+  if (x === null || (typeof x === "string" && !x.trim())) return [];
+  if (typeof x === "string") { try { const v = JSON.parse(x); if (Array.isArray(v)) return v; } catch {} }
+  await exec("cp", ["-p", path, `${path}.bad-${Date.now()}`]).catch(() => {});
+  return null;
+}
+
+// 按 id 找 models.json 里的提供商；没给 id 用 defaultProvider。找不到返回 null（不悄悄换成别家）。
+function resolvePv(cfg, providerId) {
+  const c = cfg ?? DEFAULT_MODELS_CFG;
+  const ps = c.providers ?? DEFAULT_MODELS_CFG.providers;
+  const id = providerId || c.defaultProvider || ps[0]?.id;
+  return ps.find((x) => x.id === id) ?? null;
+}
+// 只有 Claude 外壳（claude / deepseek）能把人设放进启动参数；其他家要等起来后再发。
+const embedsPersona = (pv) => pv?.id === "claude" || pv?.id === "deepseek";
+// 本地模型名只允许常见字符，防止被拼进命令里执行。
+const OLLAMA_NAME = /^[A-Za-z0-9._:\/-]+$/;
+
+// 根据提供商 + 子模型 + 等级（低/中/高）+ 可选系统人设，拼出实际启动命令行 argv。
+// 提供商不在 models.json、本地模型名为空或不合法时抛出 Error（message 是给用户看的人话）。
+function buildLaunchArgv(cfg, providerId, submodel, level, persona = "") {
+  const pv = resolvePv(cfg, providerId);
+  if (!pv) throw new Error(`models.json 里没有「${providerId || "默认大模型"}」，先重新运行安装脚本或改 ~/.claude/herdr-quota/models.json`);
+  const m = submodel !== undefined && submodel !== null ? submodel : (pv.defaultModel ?? "");
+  const lv = level !== undefined && level !== null ? level : (pv.defaultLevel ?? "");
+  if (pv.id === "gemini") {
+    const full = m ? (lv && !/-(low|medium|high|xhigh)$/.test(m) ? `${m}-${lv}` : m) : "gemini-4-neon-medium";
+    return ["agy", "--model", full];
+  }
+  if (pv.id === "codex") {
+    const argv = ["codex"];
+    if (m) argv.push("--model", m);
+    if (lv) argv.push("-c", `model_reasoning_effort="${lv}"`);
+    return argv;
+  }
+  if (pv.id === "ollama") {
+    const modelName = String(m || pv.defaultModel || "").trim();
+    if (!modelName) throw new Error("没指定本地模型：先 ollama pull 一个模型，再重新运行安装脚本");
+    if (!OLLAMA_NAME.test(modelName)) throw new Error(`本地模型名「${modelName.slice(0, 40)}」含不允许的字符`);
+    // 模型名用位置参数 "$1" 传给 sh，不拼进命令字符串；ollama 服务没开时先在后台拉起来。
+    return ["/bin/sh", "-lc", 'ollama list >/dev/null 2>&1 || { (ollama serve >/dev/null 2>&1 &) ; sleep 2; }; exec ollama run "$1"', "sh", modelName];
+  }
+  // 默认 claude：始终带上 Herdr 聊天口吻（有人设则与人设拼在一起）
+  // DeepSeek 用同一个 Claude Code 外壳跑（deepseek-code 启动器：单独配置、不带用户的私人记忆）
+  const argv = [pv.id === "deepseek" ? "deepseek-code" : "claude"];
+  if (m) argv.push("--model", m);
+  if (lv) argv.push("--effort", lv);
+  const fullPrompt = [persona, chatStyle()].filter(Boolean).join("\n\n");
+  // 人设写成文件再用 --append-system-prompt-file 带上：重启后「复活」会连这个参数一起接回，人设不丢
+  if (fullPrompt) {
+    const path = `${home()}/.claude/herdr-quota/personas/${hash53(fullPrompt)}.md`;
+    argv.push("--append-system-prompt-file", path);
+    argv.persona = { path, text: fullPrompt };
+  }
+  return argv;
+}
+
+function hash53(str) {
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+}
+
+// 启动前先把人设文件落盘（同内容同文件名，已存在就不用再写）
+// 安装时放开了 Agent 权限，才把要进的这个文件夹标成「信任」：herdr-trust 自己判断（没放开、家目录都不标），出错不影响开对话
+const trustDir = (cmd, folder) => (cmd && folder
+  ? exec(`${home()}/.local/bin/herdr-trust`, [String(cmd), String(folder)], { timeout: 10000 }).catch(() => {})
+  : Promise.resolve());
+
+async function writePersona(argv) {
+  const p = argv?.persona;
+  if (!p) return;
+  try { if ((await readTextFile(p.path)) === p.text) return; } catch {}
+  await exec("mkdir", ["-p", p.path.replace(/\/[^/]*$/, "")]).catch(() => {});
+  const old = await readTextFile(p.path).catch(() => null);
+  await writeTextFile(p.path, p.text, old ?? null).catch(() => {});
+}
+
+// 项目色：Spaces 原来存在 shared「space.colors」里的 ansi 色号。
+const spaceColor = (t, id) => t[(shared("space.colors") ?? {})[id]] ?? t.dim;
+
+// 右侧抽屉（hualun-drawer）：没开或开着别的页就打开到抽屉，开着抽屉就收起。
+function toggleDrawer() {
+  const panel = find(layout(), "panel");
+  const stack = find(layout(), "panel-body");
+  if (!panel) return;
+  if (!panel.hidden && stack?.active === "drawer") return run("layout.hide", { id: "panel" });
+  run("layout.select", { stack: "panel-body", child: "drawer" });
+  run("layout.show", { id: "panel" });
+}
+
+// 皮肤：4 套纯 QQ 2007 配色循环切换（始终留在 QQ 聊天视图，绝不切回终端）。
+const SKINS = [
+  {
+    name: "QQ冰蓝", label: "QQ 冰蓝", appearance: "light", dark: false,
+    barTop: "#6fb6f5", barBot: "#2f84d4", barBorder: "#17579d",
+    profTop: "#5ba8f0", profBot: "#a9d2f8", profText: "#0b2c52", profSub: "#0e2d4f",
+    primary: "#2475c9", primaryDark: "#15569c", navBg: "#e4f2fd", navText: "#174370",
+    secTop: "#e1f0fc", secBot: "#cce4f8", secBorder: "#a6c9e8", secText: "#174370",
+    btnTop: "#fbfdff", btnBot: "#d4e8fa", btnBorder: "#4b8bc5", btnText: "#14365a",
+    chatBg: "#eff7fe", msgBg: "#ffffff", border: "#79a7d4", borderSoft: "#a9cbea",
+    headTop: "#f3f9ff", headBot: "#d7ebfb", headText: "#0b2c52", headSub: "#5b7898",
+    toolTop: "#f6fbff", toolBot: "#e2f0fc", text: "#112233", meColor: "#008a2e", aiColor: "#0b5cb8",
+    codeBg: "#eef7ff", codeHead: "#dceefc", codeBorder: "#9cc3e6",
+  },
+  {
+    name: "QQ暗夜酷黑", label: "暗夜酷黑", appearance: "dark", dark: true,
+    barTop: "#263042", barBot: "#151b26", barBorder: "#0d1118",
+    profTop: "#243044", profBot: "#192130", profText: "#f1f5f9", profSub: "#94a3b8",
+    primary: "#3b82f6", primaryDark: "#1d4ed8", navBg: "#1e2636", navText: "#cbd5e1",
+    secTop: "#252f42", secBot: "#1c2433", secBorder: "#334155", secText: "#cbd5e1",
+    btnTop: "#2d3748", btnBot: "#1e2533", btnBorder: "#475569", btnText: "#e2e8f0",
+    chatBg: "#181d27", msgBg: "#12161f", border: "#334155", borderSoft: "#2d3748",
+    headTop: "#222938", headBot: "#1a202c", headText: "#f1f5f9", headSub: "#94a3b8",
+    toolTop: "#222938", toolBot: "#1b212e", text: "#e2e8f0", meColor: "#4ade80", aiColor: "#60a5fa",
+    codeBg: "#1a2230", codeHead: "#242f42", codeBorder: "#3b4c66",
+  },
+  {
+    name: "QQ杀马特紫粉", label: "杀马特紫粉", appearance: "light", dark: false,
+    barTop: "#e384d3", barBot: "#b33fa0", barBorder: "#832474",
+    profTop: "#de7ecf", profBot: "#f3c1eb", profText: "#471242", profSub: "#5e1e57",
+    primary: "#b83280", primaryDark: "#871f5c", navBg: "#fae8f8", navText: "#6b1f62",
+    secTop: "#f9e3f7", secBot: "#f0c9ec", secBorder: "#dfaddc", secText: "#6b1f62",
+    btnTop: "#fffaff", btnBot: "#f5d7f2", btnBorder: "#c46cb8", btnText: "#5a1b54",
+    chatBg: "#fdf4fc", msgBg: "#ffffff", border: "#d18dc9", borderSoft: "#e5b8e0",
+    headTop: "#fff5fe", headBot: "#f7dbf4", headText: "#471242", headSub: "#874f82",
+    toolTop: "#fff7fe", toolBot: "#f6dff4", text: "#2b1635", meColor: "#0e8a45", aiColor: "#9333ea",
+    codeBg: "#fbf0fa", codeHead: "#f3dcf1", codeBorder: "#d9a5d3",
+  },
+  {
+    name: "QQ清爽薄荷绿", label: "清爽薄荷绿", appearance: "light", dark: false,
+    barTop: "#5cd1a8", barBot: "#1d9b72", barBorder: "#106d4f",
+    profTop: "#54c9a0", profBot: "#b2ebd6", profText: "#0c3d2d", profSub: "#144d3a",
+    primary: "#159a6e", primaryDark: "#0e6b4c", navBg: "#e3f7ef", navText: "#124e3a",
+    secTop: "#e2f7ee", secBot: "#c7eedf", secBorder: "#9ad8be", secText: "#124e3a",
+    btnTop: "#fafffd", btnBot: "#d3f2e5", btnBorder: "#4cae89", btnText: "#124735",
+    chatBg: "#f2fcf8", msgBg: "#ffffff", border: "#6dc2a1", borderSoft: "#a4dec7",
+    headTop: "#f4fdf9", headBot: "#d7f4e8", headText: "#0c3d2d", headSub: "#4c7c6b",
+    toolTop: "#f6fefb", toolBot: "#dff6ec", text: "#113026", meColor: "#0d7a3f", aiColor: "#0e7490",
+    codeBg: "#edfbf5", codeHead: "#d8f3e7", codeBorder: "#96d4ba",
+  },
+];
+const skinOf = (name) => SKINS.find((k) => k.name === name) ?? SKINS[0];
+const qqPal = () => shared("hualun.qqPalette") ?? SKINS[0];
+async function nextSkin() {
+  const path = `${home()}/.config/herdr-app/settings.json`;
+  const text = await readTextFile(path);
+  let s = {};
+  try { s = text ? JSON.parse(text) : {}; } catch { return notify({ title: "settings.json 读不了，没切皮肤", level: "warning" }); }
+  const i = SKINS.findIndex((k) => k.name === s.theme);
+  const k = SKINS[(i + 1) % SKINS.length];
+  s.theme = k.name;
+  s.appearance = k.appearance;
+  await writeTextFile(path, JSON.stringify(s, null, 2), text);
+  run("app.theme", { name: k.name });
+  applySkin(k.name);
+  notify({ title: `皮肤：${k.label}` });
+}
+// 所有 QQ 皮肤都始终保留 QQ 顶栏与聊天视图，绝不跳回原版终端。
+function applySkin(name) {
+  const k = skinOf(name);
+  setShared("hualun.skin", k.name);
+  setShared("hualun.qqPalette", k);
+  run("layout.show", { id: "qqbar" });
+  run("layout.hide", { id: "brand" });
+  run("layout.hide", { id: "tabs" });
+}
+const isQQ = () => true;
+// QQ 样式的亮面：底色下半截深、上半截叠浅色（gpui 背景不支持渐变）。
+const gloss = (el, top, bottom, h) => el.relative().bg(bottom).child(div().absolute().top(0).left(0).right(0).h(h / 2).bg(top));
+// 每个对话固定一个经典 QQ 卡通头像（按地址算），a1 留给用户，a2~a131 共 130 个经典头像轮换。
+const AVATARS = Array.from({ length: 130 }, (_, i) => `a${i + 2}`);
+const hashAddr = (addr) => [...String(addr ?? "")].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+// 好友头像：内置的存编号（a7），自己换的存图片路径（avatars/custom/ 下）
+const avaSrc = (v) => (/[/.]/.test(v || "") ? v : `mods/hualun-agents/avatars/${v || "a2"}.png`);
+const avatarOf = (addr) => `mods/hualun-agents/avatars/${AVATARS[hashAddr(addr) % AVATARS.length]}.png`;
+// QQ 2007 非主流中文网名装饰：非主流前缀 + 「の」 + 2007 火星符号（按地址固定，同时保留中文任务名一眼看得懂）。
+const QQ_DECOR = [
+  (s) => `葬爱·ゞ${s}灬`,
+  (s) => `冷少·ヤ${s}丶`,
+  (s) => `伤城·★${s}★`,
+  (s) => `残梦·☆${s}ゞ`,
+  (s) => `断弦·灬${s}丶`,
+  (s) => `墨染·ミ${s}彡`,
+  (s) => `孤傲·ゞ${s}丶`,
+  (s) => `浅夏·ヤ${s}灬`,
+];
+function qqName(raw, addr) {
+  if (!raw || raw === "新对话") return "葬爱·ゞ新の对话灬";
+  let s = String(raw).trim();
+  if (/[ゞ灬ヤ丶★☆ミ彡]/.test(s)) return s;
+  if (/[的与和之]/.test(s)) s = s.replace(/[的与和之]/, "の");
+  else if (!s.includes("の")) {
+    // 仅在中文字符之间插入「の」，避免把英文单词硬拆（如 Claude -> Clのaude）。
+    const m = /^([\u4e00-\u9fff]{2})([\u4e00-\u9fff])/.exec(s);
+    if (m) s = `${m[1]}の${s.slice(2)}`;
+  }
+  return QQ_DECOR[hashAddr(addr) % QQ_DECOR.length](s);
+}
+const avatar = (src, size, dot) => div().relative().size(size + 4).flex_none().rounded(4).bg(skc("#ffffff")).border_1().border_color(skc("#3b82c4")).p(1)
+  .child(image(src).size(size).rounded(3))
+  .when(Boolean(dot), (el) => el.child(div().absolute().right(-2).bottom(-2).size(9).rounded(5).border_1().border_color("#ffffff").bg(dot)));
+
+function find(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = find(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+// 用户正在看的对话：终端视图看 focused()；聊天视图（main-stack 选中 chat）里 focused().terminal 是空的，
+// 要从聊天窗当前目标（子对话 / 群 / hualun-chat 共享出来的地址）认。
+function viewingAddrs() {
+  const out = new Set();
+  const f = focused();
+  if (f?.terminal) out.add(f.terminal);
+  if (f?.agent) out.add(f.agent);
+  if (find(layout(), "main-stack")?.active === "chat") {
+    const grp = shared("hualun.group");
+    if (grp?.parent) { out.add(grp.parent); for (const m of grp.members ?? []) if (m?.addr) out.add(m.addr); }
+    const sub = shared("hualun.chatTarget");
+    if (sub?.addr) out.add(sub.addr);
+    const cur = shared("hualun.chatViewAddr");
+    if (cur) out.add(cur);
+  }
+  return out;
+}
+
+// 从屏幕最后 50 行里找「1. xxx / 2. xxx」选项菜单（屏幕上有多段编号时只认最后一段）。
+// 多选题的勾选框：[ ] 没勾，[✔] / [x] 勾上了
+const CHECK_RE = /^\[[ xX✔✓☑]\]\s*/;
+const flipCheck = (label) => label.replace(CHECK_RE, (m) => (/\[ \]/.test(m) ? "[✔] " : "[ ] "));
+
+// 按键型确认框：没有数字选项，只说「按 Enter / Shift+Tab / Esc」。认出来就把每个键做成卡片按钮（label 直接中文，key 是要按的键）。
+// 不标「推荐」：这类都是切权限模式，10 分钟不能替用户代选。
+const KEY_MENUS = [
+  { re: /enter to stay in auto mode.*shift\+?tab to leave/i, title: "自动模式在这里做不了安全检查（DeepSeek 等网关连不上官方检查），选一个",
+    items: [["退回「自动接受修改」再继续（发句继续它就接着干）", "shift+tab"], ["留在自动模式，之后每步你亲手批", "enter"], ["取消这一步", "esc"]] },
+];
+function parseKeyMenu(lines) {
+  const tail = lines.slice(-12).join(" ");
+  const km = KEY_MENUS.find((k) => k.re.test(tail));
+  if (!km) return null;
+  return { items: km.items.map(([label, key], i) => ({ n: i + 1, label, key })), cur: 1, menuStart: -1, title: km.title };
+}
+
+function parseMenu(lines) {
+  const km = parseKeyMenu(lines);
+  if (km) return km;
+  const items = [];
+  let cur = 0;
+  let menuStart = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^\s*([❯>›▶]\s*)?(\d)[.)]\s+(.+?)\s*$/.exec(lines[i]);
+    if (!m) continue;
+    const n = Number(m[2]);
+    if (n === 1) { items.length = 0; menuStart = i; cur = 0; }
+    if (n !== items.length + 1) continue;
+    items.push({ n, label: m[3] });
+    if (m[1]) cur = n;
+  }
+  if (items.length >= 2) return { items, cur, menuStart };
+  // 没编号的菜单（如 Gemini/反重力的「信任这个文件夹吗」）：认底部「↑/↓ Navigate」提示上方那一串选项，
+  // 有光标的一行以 > ❯ › ▶ 开头，其余缩进对齐。
+  const hint = lines.findLastIndex((l) => /↑\s*\/\s*↓|up\/down|navigate/i.test(l));
+  if (hint < 0) return { items: [], cur: 0, menuStart: -1 };
+  let end = hint - 1;
+  while (end >= 0 && !lines[end].trim()) end--;
+  let start = end;
+  while (start >= 0 && lines[start].trim() && /^\s*([❯>›▶●]\s+)?\S/.test(lines[start]) && /^\s{2,}\S|^\s*[❯>›▶●]\s+\S/.test(lines[start])) start--;
+  start++;
+  const flat = [];
+  let fcur = 0;
+  for (let i = start; i <= end; i++) {
+    const m = /^\s*([❯>›▶●]\s+)?(.+?)\s*$/.exec(lines[i]);
+    flat.push({ n: flat.length + 1, label: m[2] });
+    if (m[1]) fcur = flat.length;
+  }
+  if (flat.length >= 2 && flat.length <= 9 && fcur) return { items: flat, cur: fcur, menuStart: start };
+  return { items: [], cur: 0, menuStart: -1 };
+}
+
+// hc 报错翻成人话（原文是英文 JSON，不糊给用户看）。
+function hcErr(raw) {
+  const s = String(raw ?? "");
+  if (/blocked|answer its dialog|refused/i.test(s)) return "它正等你在卡片里拍板，先点卡片";
+  if (/not_found|no terminal|exited|finished|not live|lost/i.test(s)) return "这个对话已经关了";
+  return "没发出去，去终端看看";
+}
+
+// 前台退回成裸 shell（AI 没装、一启动就退出、要登录……）：这时 hc send 会把字打进 zsh 当命令执行，绝不能发。
+const bareShellOf = (g) => ["zsh", "bash", "fish", "sh", "dash", "tcsh"].includes(String(g?.foreground?.name ?? "").toLowerCase()) && g?.status == null;
+// 等对方就绪（状态 idle/done）再发，最多等 25 秒；不再按固定几秒盲发。
+// 超时后再看一眼：对话关了、或前台还是裸 shell（AI 没起来）就报错不发；发不出去给用户一句人话。
+async function sendWhenReady(cx, addr, text, who = "") {
+  let g = null;
+  for (let i = 0; i < 50; i++) {
+    try {
+      const r0 = await exec("hc", ["get", addr, "--json"]);
+      g = r0.code === 0 ? JSON.parse(r0.stdout) : null;
+      const st = String(g?.status?.state ?? g?.status ?? "").toLowerCase();
+      if (st === "idle" || st === "done") break;
+      if (st === "blocked" && i >= 20) break;   // 卡在信任文件夹之类的弹窗上，别一直等（弹窗属于 AI，不是 shell）
+    } catch { g = null; }
+    await new Promise((res) => cx.timer.after(500, () => res()));
+  }
+  const who2 = who || "对方";
+  if (!g || (g.state && g.state !== "live")) {
+    notify({ title: `${who2}的开场设定没发出去`, body: "这个对话没开起来或已经关了", level: "warning" });
+    return false;
+  }
+  if (bareShellOf(g)) {
+    notify({ title: `${who2}的开场设定没发出去`, body: "AI 没启动起来（终端里只剩命令行），检查这个 Bot 用的大模型命令装好没有、要不要先登录", level: "warning" });
+    return false;
+  }
+  const r = await exec("hc", ["send", addr, text]).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+  if (r.code !== 0) notify({ title: `${who || "对方"}的开场设定没发出去`, body: hcErr(r.stderr || r.stdout), level: "warning" });
+  return r.code === 0;
+}
+
+// 终端所在标签页的名字（找不到返回空）。
+function tabNameOf(addr, tabNames, paneList) {
+  const p = paneList.find((x) => x.terminal === addr);
+  return p ? (tabNames.get(p.tab) ?? "") : "";
+}
+
+// The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
+const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+
+// To the rail (on macOS wide enough for the traffic lights), or back to the width it had.
+function toggleSidebar() {
+  const width = find(layout(), "sidebar")?.size?.px;
+  if (!narrow()) setShared("sidebar.width", width);
+  // Mods edited before the rail went by width still read the flag.
+  setShared("sidebar.collapsed", !narrow());
+  run("layout.resize", { id: "sidebar", px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
+}
+
+const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
+
+function leadPanes(all) {
+  const leads = new Map();
+  for (const p of all) {
+    if (!p.terminal) continue;
+    const current = leads.get(p.tab);
+    // First agent, else first focused terminal, else first terminal in the tab.
+    if (!current || (!current.program?.agent && (p.program?.agent || (!current.focused && p.focused)))) leads.set(p.tab, p);
+  }
+  return leads;
+}
+
+function title(tab, l) {
+  const prog = l?.program?.name;
+  const live = clean(l?.title);
+  // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
+  const path = /^[~/]|^[A-Za-z]:\\/.test((l?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const telling = live && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
+  return (tab.name === prog || !tab.named) && telling ? live : tab.name;
+}
+const AUTO_PICK_MS = 10 * 60 * 1000;
+const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
+// A sub-agent without a pane isn't in agents(): its raw word, error counting as
+// blocked. It's never done: it reports to its parent, and the parent's done is the news.
+const kidStatus = (k, listed) => {
+  const s = listed.get(k.address) ?? k.status;
+  return s === "error" ? "blocked" : s === "done" ? "idle" : s;
+};
+const SORTS = [
+  { id: "priority", label: "按紧急程度", icon: "clock" },
+  { id: "grouped", label: "按项目分组", icon: "layers" },
+];
+const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
+const SECTION = { 4: "等你拍板", 3: "待验收", 2: "挂机中", 1: "空闲" };
+const SECTION_STATUS = { 4: "blocked", 3: "done", 2: "working" };
+
+function duration(ms) {
+  const m = Math.floor(ms / 60000);
+  if (m < 1) return "<1m";
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
+}
+
+// The agent's icon from the app's program table: a one-color glyph or a picture.
+function icon(p, size, color) {
+  if (!p?.icon) return null;
+  return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
+}
+
+// DeepSeek 借 Claude Code 外壳跑（deepseek-code 启动器），界面认出来的程序还是 Claude。
+// 按启动命令里有没有 deepseek-code 认（hc get 一次记住，启动命令不会变），认出来就换 DeepSeek 图标。
+const DS_ICON = "mods/hualun-agents/icons/deepseek.svg";
+const DS_PROG = { name: "DeepSeek（Claude Code 外壳）", key: "deepseek" };
+const dsKnown = new Map();   // 终端地址 → 是不是 DeepSeek
+let dsBusy = false;
+function isDS(x) { return dsKnown.get(x?.address) === true; }
+function dsScan(list, cx) {
+  if (dsBusy) return;
+  const todo = list.filter((x) => x?.address && !dsKnown.has(x.address) && /claude/i.test(`${x.program?.key ?? ""} ${x.program?.name ?? ""} ${x.agent ?? ""}`));
+  if (!todo.length) return;
+  dsBusy = true;
+  cx.spawn(async () => {
+    let hit = false;
+    for (const x of todo.slice(0, 6)) {
+      try {
+        const g = JSON.parse((await exec("hc", ["get", x.address, "--json"])).stdout);
+        const ds = [...(g.argv ?? []), ...(g.foreground?.argv ?? [])].some((w) => /(^|\/)deepseek-code$/.test(String(w)));
+        dsKnown.set(x.address, ds);
+        hit = hit || ds;
+      } catch { dsKnown.set(x.address, false); }
+    }
+    dsBusy = false;
+    if (hit) cx.notify();
+  });
+}
+// 开源版接 API 网关是把地址写进用户自己的 Claude Code 设置，claude 本身就跑在网关上，
+// 所以按设置里的网关地址认是谁（只读地址，不读 Key）。中转站背后是谁看不出来，不猜，用用户起的名字或域名。
+const GW_ICON = "mods/hualun-agents/icons/gateway.svg";
+const GW_KNOWN = [
+  [/(^|\.)deepseek\.com$/, "DeepSeek", true],
+  [/(^|\.)(moonshot\.(cn|ai)|kimi\.com)$/, "Kimi"],
+  [/(^|\.)(bigmodel\.cn|z\.ai)$/, "智谱 GLM"],
+  [/(^|\.)dashscope(-intl)?\.aliyuncs\.com$/, "通义千问"],
+  [/(^|\.)minimaxi?\.(com|io|chat)$/, "MiniMax"],
+];
+let gwNow = null;   // null = 官方 Claude；否则 { name, ds }
+function gwOf(url, given) {
+  let host = "";
+  try { host = new URL(url).hostname.toLowerCase(); } catch { return null; }
+  if (!host || /(^|\.)anthropic\.com$/.test(host)) return null;
+  for (const [re, name, ds] of GW_KNOWN) if (re.test(host)) return { name: given || name, ds: Boolean(ds) };
+  return { name: given || `中转站 · ${host}`, ds: false };
+}
+async function gwRefresh(cx) {
+  const rd = (f) => readTextFile(`${home()}/.claude/${f}`).catch(() => "");
+  const [st, mark, nm] = await Promise.all([rd("settings.json"), rd("herdr-quota/.herdr-qq-gateway"), rd("herdr-quota/.herdr-qq-gateway-name")]);
+  let url = "";
+  try { url = String(JSON.parse(st)?.env?.ANTHROPIC_BASE_URL ?? "").replace(/\/+$/, ""); } catch {}
+  // 安装时起的名字只认它当时接的那个地址；用户后来自己换了网关就不再套这个名字
+  const given = url && String(mark).trim() === url ? String(nm).trim().slice(0, 24) : "";
+  const next = url ? gwOf(url, given) : null;
+  if (JSON.stringify(next) === JSON.stringify(gwNow)) return;
+  gwNow = next;
+  setShared("hualun.gateway", gwNow);
+  cx?.notify();
+}
+function gwFor(x) {
+  if (!gwNow || dsKnown.get(x?.address)) return null;
+  return /claude/i.test(`${x?.program?.key ?? ""} ${x?.program?.name ?? ""} ${x?.agent ?? ""}`) ? gwNow : null;
+}
+function progName(x) { return isDS(x) ? DS_PROG.name : gwFor(x)?.name ?? ""; }
+function progIcon(x, size, color) {
+  const g = gwFor(x);
+  if (isDS(x) || g?.ds) return svg(DS_ICON).size(size).flex_none().text_color("#4d6bfe");
+  if (g) return svg(GW_ICON).size(size).flex_none().text_color(color);
+  return icon(x?.program, size, color);
+}
+
+
+export default class Agents extends View {
+  init(_props, cx) {
+    if (props()?.sortMenu) return;
+    // 好友名片小窗也是这个程序开出来的，只负责显示。以前它也会跑休眠、清理空壳这些后台任务，
+    // 手里拿的是打开时那份旧休眠清单，会把刚休眠的对话当成空壳把标签关掉（手机控制对话丢失就是这么来的）。
+    if (props()?.friendCard) {
+      this.modelsCfg = DEFAULT_MODELS_CFG;
+      readTextFile(`${home()}/.claude/herdr-quota/models.json`).then((raw) => {
+        try { const d = raw ? JSON.parse(raw) : null; if (d?.providers?.length) this.modelsCfg = d; } catch {}
+        cx.notify();
+      }).catch(() => {});
+      return;
+    }
+    this.folded = new Set();
+    this.friendGroupOpen = new Map();
+    // Each agent's last state and when it changed (ms), kept across restarts.
+    try { this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}"); } catch { this.changed = {}; }
+    try { this.pendingPins = JSON.parse(localStorage.getItem("pins") ?? "[]"); } catch { this.pendingPins = []; }
+    if (!this.pendingPins.length) localStorage.removeItem("pins");
+    this.migratingPins = new Set();
+    try { this.seenDone = new Map(Object.entries(JSON.parse(localStorage.getItem("seenDone") ?? "{}"))); } catch { this.seenDone = new Map(); }
+    this.waking = new Map();
+    this.lastSoundAt = {};
+    this.bootAt = Date.now();
+    // 顶部项目筛选：null = 全部；showNew = 展开「新对话」项目列表。
+    this.filter = localStorage.getItem("filter") || null;
+    // Herdr 每次启动会把设置窗口重写回英文，这里再汉化一遍（bin/zh-frame.py）。
+    exec("python3", [`${home()}/.config/herdr-app/mods/hualun-agents/bin/zh-frame.py`]).catch(() => {});
+    readTextFile(`${home()}/.config/herdr-app/settings.json`).then((x) => { try { applySkin(JSON.parse(x).theme); } catch {} cx.notify(); });
+    this.showNew = false;
+    this.modelsCfg = DEFAULT_MODELS_CFG;
+    this.newWith = localStorage.getItem("newWith") || "";
+    // 若旧版本缓存了 sonnet，自动迁移到新的默认（Claude Opus 5.5 中 / Gemini 4 Neon 中）
+    if (localStorage.getItem("newModelVer") !== "2") {
+      try {
+        if (localStorage.getItem("newModel") === "sonnet") localStorage.removeItem("newModel");
+        localStorage.setItem("newModelVer", "2");
+      } catch {}
+    }
+    this.newModel = localStorage.getItem("newModel") ?? "";
+    this.newLevel = localStorage.getItem("newLevel") || "medium";
+    readTextFile(`${home()}/.claude/herdr-quota/models.json`).then((raw) => {
+      try { const d = raw ? JSON.parse(raw) : null; if (d?.providers?.length) this.modelsCfg = d; } catch {}
+      cx.notify();
+    }).catch(() => {});
+    // QQ 皮肤左侧导航页签：chat（会话）| friends（好友列表：固定身份 Agent）| groups（QQ 群，下一站做）
+    this.qqTab = localStorage.getItem("qqTab") || "chat";
+    this.friendsFile = `${home()}/.claude/herdr-quota/friends.json`;
+    this.friendsData = { groups: ["葬爱·ゞAI家族灬"], friends: [] };
+    this.friendsVer = 0;
+    this.groupEditMode = null; // null | { kind: "new" } | { kind: "rename", oldName: string }
+    this.groupNameIn = InputState.new({ placeholder: "输入分类名，按 Enter 确定" });
+    this.groupNameIn.on("submit", (_e, cx) => this.commitGroupEdit(cx));
+    this.grpNameStyleIdx = 0;
+    this.grpNameBase = "";
+    this.grpNameLast = "";
+    this.cardOverlay = null;
+    this.cardHoverId = null;
+    this.cardSeq = 0;
+    this.showMakeGroup = false;
+    this.grpSelected = []; // 有序数组：首位（grpSelected[0]）为群主
+    this.grpMode = "host"; // host（主持人模式）| free（自由探讨）
+    this.grpNameIn = InputState.new({ placeholder: "群名（如：HR这期标题讨论群）" });
+    this.grpDescIn = InputState.new({ placeholder: "这个群是干嘛的（可选）" });
+    this.pendingGroupKids = []; // 手动拉好友建群时，等群主上线后自动把其余好友拉成子对话
+    this.manualGroups = new Map(); // parentAddr -> { name, mode, hostName, nicks: { [slug]: nick } }
+    try {
+      const savedGrps = JSON.parse(localStorage.getItem("hualun.manualGroups") || "{}");
+      for (const [k, v] of Object.entries(savedGrps)) this.manualGroups.set(k, v);
+    } catch {}
+    this.loadFriends(cx);
+    cx.timer.every(3000, (cx) => this.loadFriends(cx)); // 别的对话直接改 friends.json 也能马上显示
+    gwRefresh(cx); cx.timer.every(10000, (cx) => gwRefresh(cx)); // 用户换了 API 网关，10 秒内跟上
+    // 记录已见过的终端地址：有新对话 / 子对话上线时播原版敲门声（knock.wav）
+    this.knownTerms = new Set(terminals().map((x) => x.address));
+    this.pendingPrompts = []; // [{ cwd, name, prompt, at }] 给刚拉起的 Gemini 好友注入身份设定
+    // 快捷键 ⌘E → hualun-agents.next_pending：跳到下一个等你拍板/待验收的对话。
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        if (c === "next_pending") this.nextPending();
+        if (c === "drawer") toggleDrawer();
+        if (c === "pet") openOverlay({ mod: "hualun-pet", kind: "window", frame: "none", key: "desk-pet", keep: true });
+        if (c === "sleep_now") this.sleepIdle(cx);
+        if (c.startsWith("wake_")) { const z = this.sleeping.find((x) => x.address === c.slice(5)); if (z) this.wake(z, cx); }
+        if (c === "skin_next") await nextSkin().catch(() => notify({ title: "切皮肤失败", level: "warning" }));
+        // ⌘1/2/3：只有拍板卡片属于用户正在看的那个对话时才选第 N 项，否则照旧切第 N 个标签页
+        // （以前后台任意对话在等拍板，⌘1 都会被劫持成替它点「1. Yes」）。
+        const m = /^pick_(\d)$/.exec(c);
+        if (m) {
+          const n = Number(m[1]);
+          if (this.choice?.items.some((x) => x.n === n) && viewingAddrs().has(this.choice.addr)) this.pick(n);
+          else run("tab.select", { index: n });
+        }
+        // 拍板卡片上的按钮（hualun-decide）：用户明确点了卡片，不管卡片属于哪个对话都选。
+        if (c === "card_next" && this.choice?.multi) {
+          const addr = this.choice.addr;
+          this.choice = null;
+          this.choiceAt = Date.now() + 1500;
+          exec("hc", ["keys", addr, "right"]).catch(() => notify({ title: "没翻成下一题，去终端看看", level: "warning" }));
+        }
+        const k = /^card_(\d)$/.exec(c);
+        if (k && this.choice?.items.some((x) => x.n === Number(k[1]))) this.pick(Number(k[1]));
+        cx.notify();
+      }
+    });
+    cx.timer.every(30000, (cx) => cx.notify());
+    // 响铃检查不能只靠侧栏刷新：侧栏没在画面上时也要每秒看一眼谁变成「等你 / 做完」。
+    cx.timer.every(1000, (cx) => { try { if (this.alert(this.alertList())) cx.notify(); } catch {} });
+    // 正在看的对话在等你拍板时，每 2 秒刷新一次拍板条。
+    cx.timer.every(2000, (cx) => { if (agents().some((a) => a.status === "blocked") || terminals().some((k) => k.state === "live" && k.status === "blocked")) cx.notify(); });
+    // 进度数据
+    this.dir = `${home()}/.claude/herdr-quota`;
+    this.script = `${home()}/.config/herdr-app/mods/hualun-agents/bin/scan.py`;
+    this.data = null;
+    this.prev = new Map();
+    this.scan(cx);
+    cx.timer.every(20000, (cx) => this.scan(cx));
+    // 闲置休眠：Claude 对话空闲超过 2 小时，记下会话号后退出（省内存），侧栏「休眠」里一点就接着聊。
+    this.cx0 = cx;
+    this.sleepFile = `${home()}/.claude/herdr-quota/sleep.json`;
+    this.sleeping = [];
+    // 读坏了（截断、手改坏、超过 1 MiB）：sleepReady 保持 false、sleepBroken = true，休眠和保存都停，原文件不动（另存了 .bad 备份）。
+    readListFile(this.sleepFile).then((v) => {
+      if (v === null) { this.sleepBroken = true; notify({ title: "休眠清单 sleep.json 读不了", body: "已另存一份 .bad 备份；修好或删掉这个文件再重开 Herdr，在那之前不再自动休眠、不改它", level: "warning" }); }
+      else { this.sleeping = v; this.sleepReady = true; }
+      cx.notify();
+    });
+    // 归档：休眠区点 × 收起的、侧栏 × 关掉的对话都放这里，记录不丢，点开「归档」还能接着聊
+    this.archiveFile = `${home()}/.claude/herdr-quota/sleep-archive.json`;
+    this.archived = [];
+    readListFile(this.archiveFile).then((v) => {
+      if (v === null) { this.archiveBroken = true; notify({ title: "归档清单 sleep-archive.json 读不了", body: "已另存一份 .bad 备份；在修好之前不改它", level: "warning" }); }
+      else {
+        // 读完之前已经归档的（内存里的）合并进来，不丢
+        const early = this.archived.filter((x) => !v.some((y) => y.session === x.session));
+        this.archived = [...early, ...v].slice(0, 60);
+        this.archiveReady = true;
+        if (early.length) this.saveArchive();
+      }
+      cx.notify();
+    });
+    // 不管谁关的（侧栏 ×、⌘W、别的程序）：主对话一消失就自动进归档，并在 close-log.jsonl 记一笔「几点、怎么没的」，方便查
+    this.liveRec = new Map();
+    cx.timer.every(5000, () => {
+      if (checking()) return;
+      const now = new Map();
+      const all = terminals();
+      for (const k of all) {
+        const L = k.labels ?? {};
+        if (k.state !== "live" || k.parent || L["revive.agent"] !== "claude" || !L["revive.session"]) continue;
+        let flags = []; try { flags = JSON.parse(L["revive.flags"] ?? "[]"); } catch {}
+        const tb = spaces().flatMap((x) => x.tabs.map((tb) => ({ tb, sp: x }))).find((x) => x.tb.id === L["herdr.tab"]);
+        now.set(k.address, { address: k.address, tab: L["herdr.tab"], session: L["revive.session"], cwd: L["revive.cwd"] ?? k.cwd, flags,
+          title: (tb?.tb.named ? tb.tb.name : String(k.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "关掉的对话",
+          space: tb?.sp.name, space_id: tb?.sp.id, exited: true });
+      }
+      const liveSessions = new Set([...now.values()].map((z) => z.session));
+      for (const [addr, z] of this.liveRec) {
+        if (now.has(addr) || liveSessions.has(z.session) || this.sleeping.some((x) => x.session === z.session)) continue;
+        this.archive(z);
+        exec("hc", ["get", addr, "--json"]).then((gr) => JSON.parse(gr.stdout)).catch(() => ({})).then((g) => {
+          const line = JSON.stringify({ at: new Date().toISOString(), addr, title: z.title, state: g.state ?? "gone", reason: g.reason ?? null });
+          exec("/bin/sh", ["-c", 'printf "%s\n" "$1" >> "$2"', "sh", line, `${home()}/.claude/herdr-quota/close-log.jsonl`]).catch(() => {});
+        });
+      }
+      this.liveRec = now;
+    });
+    cx.timer.every(5 * 60000, (cx) => this.sleepIdle(cx));
+    // 工作台（git worktree）兜底巡检：已合并的自动收拾；没合并、没人在用、超过 1 天的在侧栏挂一条黄条
+    const wtCheck = () => exec(`${home()}/.local/bin/herdr-worktree-check`, [], { timeout: 120000 }).then((r) => {
+      let d; try { d = JSON.parse(r.stdout); } catch { return; }
+      this.wtRemind = d.remind ?? [];
+      if (d.removed?.length) notify({ title: `收拾了 ${d.removed.length} 个已合并的工作台`, body: d.removed.map((x) => String(x.path).replace(home(), "~")).join("、") });
+      this.cx0?.notify?.();
+    }).catch(() => {});
+    cx.timer.after(120000, wtCheck);
+    cx.timer.every(3600000, wtCheck);
+    // Antigravity(Gemini) 自动起名：从 conversation_summaries.db 读真实总结标题（兜底取第一条用户消息），不再从终端屏幕盲抓（避免抓成 "Auto mode:"）。
+    this.named = new Map();
+    this.reaping = new Set();
+    const talkPy = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
+    const isBadName = (n) => !n || n.startsWith("/") || /^auto\s*mode:?$/i.test(n.trim()) || /^t[0-9a-z]{1,4}$/i.test(n.trim());
+    cx.timer.every(10000, () => {
+      const sps = spaces();
+      const tabs = new Map(sps.flatMap((s) => s.tabs).map((tb) => [tb.id, tb]));
+      for (const a of agents()) {
+        const tb = tabs.get(a.tab);
+        if (!/antigravity|agy|gemini/i.test(`${a.program?.key} ${a.program?.name}`) || !tb) continue;
+        // 已被用户手动改过正经名的不动；没命名、或误命名为 /xxx / Auto mode:、或刚由本逻辑自动命名过（等待正式总结标题升级）的继续查。
+        const prevAuto = this.named.get(a.tab);
+        if (tb.named && !isBadName(tb.name) && tb.name !== prevAuto) continue;
+        exec("hc", ["get", a.address, "--json"]).then(async (gr) => {
+          const g = JSON.parse(gr.stdout);
+          const pid = String(g.foreground?.pid ?? g.pid ?? "");
+          const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
+          const cms = String(g.created_ms ?? 0);
+          const tr = await exec("python3", [talkPy, "agy-title", pid, cwd, cms]);
+          const title = (JSON.parse(tr.stdout).title || "").trim();
+          if (!title || title === tb.name) return;
+          this.named.set(a.tab, title);
+          run("tab.rename", { id: a.tab, name: title });
+        }).catch(() => {});
+      }
+      // 自动清理已退出 AI 对话的空壳终端（原启动命令是 claude / agy，现在退回裸 zsh，且不在休眠清单中）：
+      // 关掉空壳标签；若所属项目空间已无其他标签，连空空间一起关掉。
+      if (!this.sleepReady) return;
+      const sleepAddrs = new Set(this.sleeping.map((z) => z.address));
+      const activeAgents = new Set(agents().map((a) => a.address));
+      const allPanes = panes();
+      const now = Date.now();
+      for (const k of terminals()) {
+        if (k.state !== "live" || activeAgents.has(k.address) || sleepAddrs.has(k.address) || this.reaping.has(k.address)) continue;
+        // 刚唤醒 30 秒内不清理，防止唤醒竞态误杀。
+        if (now - (this.waking.get(k.address) ?? 0) < 30000) continue;
+        const p = allPanes.find((x) => x.terminal === k.address);
+        if (!p || p.focused) continue;
+        // 同一个标签里如果有多个分屏窗格，绝不误杀整个标签。
+        if (allPanes.filter((x) => x.tab === p.tab).length > 1) continue;
+        this.reaping.add(k.address);
+        exec("hc", ["get", k.address, "--json"]).then(async (gr) => {
+          const g = JSON.parse(gr.stdout);
+          // 关之前再读一遍磁盘上的休眠清单：在清单里的是休眠对话，不是空壳，绝不关
+          try {
+            const disk = JSON.parse((await readTextFile(this.sleepFile)) || "[]");
+            if (disk.some((z) => z.address === k.address)) { this.reaping.delete(k.address); return; }
+          } catch {}
+          const fg = String(g.foreground?.name ?? "").toLowerCase();
+          const wasAi = (g.argv ?? []).some((x) => x === "claude" || x === "agy" || x === "deepseek-code");
+          const oldEnough = Date.now() - (g.created_ms ?? Date.now()) > 10000;
+          if (!wasAi || !oldEnough || !["zsh", "bash", "fish"].includes(fg) || g.status != null) {
+            this.reaping.delete(k.address);
+            return;
+          }
+          const sp = spaces().find((s) => s.tabs.some((tb) => tb.id === p.tab));
+          // 分不清是正常 /exit 还是崩了：Claude 有会话号的，关标签前先放进「休眠」区，点一下还能接着聊，不会凭空消失。
+          const sid = g.labels?.["revive.session"];
+          const wasDS = (g.argv ?? []).some((w) => /(^|\/)deepseek-code$/.test(String(w)));
+          if (sid && ((g.argv ?? []).includes("claude") || wasDS) && !this.sleeping.some((z) => z.session === sid)) {
+            const tb = sp?.tabs.find((x) => x.id === p.tab);
+            this.sleeping.push({ address: k.address, tab: p.tab, session: sid, cwd: g.labels["revive.cwd"] ?? g.cwd,
+              ds: wasDS || undefined,
+              flags: (() => { try { return JSON.parse(g.labels["revive.flags"] ?? "[]"); } catch { return []; } })(),
+              title: (tb?.named ? tb.name : String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "已退出的对话",
+              space: sp?.name, space_id: sp?.id, at: Date.now(), exited: true });
+            this.saveSleep();
+          }
+          if (sp && sp.tabs.length <= 1) run("space.close", { id: sp.id, confirmed: true });
+          else run("tab.close", { id: p.tab, confirmed: true });
+        }).catch(() => { this.reaping.delete(k.address); });
+      }
+    });
+    cx.spawn(async (cx) => {
+      await exec("mkdir", ["-p", `${this.dir}/sessions`]);
+      for (;;) {
+        try { await watchFolder(`${this.dir}/sessions`); } catch { return; }
+        this.scan(cx);
+      }
+    });
+  }
+
+  scan(cx) {
+    if (this.busy) return;
+    this.busy = true;
+    cx.spawn(async (cx) => {
+      try {
+        await exec("python3", ["-I", this.script], { timeout: 15000 });
+        const text = await readTextFile(`${this.dir}/hualun-desk.json`);
+        if (text) this.data = JSON.parse(text);
+      } catch {}
+      this.busy = false;
+      cx.notify();
+    });
+  }
+
+  playSound(wav) {
+    if (shared("hualun.sound") === false || !isQQ()) return;
+    const now = Date.now();
+    if (now - (this.lastSoundAt[wav] ?? 0) < 1200) return;
+    this.lastSoundAt[wav] = now;
+    exec("afplay", [`${home()}/.config/herdr-app/mods/hualun-qqbar/sounds/${wav}`]).catch(() => {});
+  }
+
+  // 助手变成「等你」或「做完」时：开着音效播原版 QQ「滴滴滴」提示音；窗口不在前台再发 macOS 通知。
+  // 群成员在后台跑、没有自己的窗口，agents() 里看不到；把它们也算上，成员在群里回话才会响。
+  alertList(list = agents()) {
+    const seen = new Set(list.map((a) => a.address));
+    const kids = terminals().filter((k) => k.state === "live" && k.status && k.labels?.["qq.group"] && !seen.has(k.address))
+      .map((k) => ({ address: k.address, status: k.status, space_name: k.labels["qq.group"], tab_name: k.labels["qq.nick"] || k.name, title: k.labels["qq.nick"] || "" }));
+    return kids.length ? list.concat(kids) : list;
+  }
+
+  alert(list) {
+    const away = !window()?.active;
+    let hit = false;
+    for (const a of list) {
+      const before = this.prev.get(a.address);
+      this.prev.set(a.address, a.status);
+      if (before === undefined || before === a.status) continue;
+      if (a.status !== "blocked" && a.status !== "done") continue;
+      // 只在「真干完活」时响：重启后一批对话接回来、报错秒停、启动时状态跳一下，都不算
+      if (a.status === "done" && before !== "working") continue;
+      if (Date.now() - (this.bootAt ?? 0) < 60000) continue;
+      (this.actAt ??= new Map()).set(a.address, Date.now());
+      (this.actLog ??= []).push({ addr: a.address, at: Date.now() });
+      if (this.actLog.length > 300) this.actLog.splice(0, this.actLog.length - 300);
+      hit = true;
+      this.playSound("didi.wav");
+      if (!away) continue;
+      const title = a.status === "blocked" ? "在等你" : "做完了";
+      const body = [a.space_name, a.tab_name].filter(Boolean).join(" · ") || a.title || "Claude";
+      const esc = (s) => String(s).replace(/[\r\n]+/g, " ").replace(/["\\]/g, "\\$&");
+      exec("osascript", ["-e", `display notification "${esc(body)}" with title "Herdr" subtitle "${esc(title)}"`]);
+    }
+    return hit;
+  }
+
+  // 检测新对话 / 子对话上线 → 播原版 QQ 敲门声（knock.wav），并给新拉起的 Gemini 身份好友自动注入人设。
+  watchOnline(all, cx) {
+    const now = Date.now();
+    const warming = now - (this.bootAt ?? 0) < 15000;
+    this.pendingPrompts = (this.pendingPrompts ?? []).filter((p) => now - p.at < 30000);
+    // 拉群待办 60 秒没等到群主就作废，免得以后把一个不相干的新对话当成群主
+    this.pendingGroupKids = (this.pendingGroupKids ?? []).filter((j) => now - (j.at ?? 0) < 60000);
+    const hasJobs = this.pendingGroupKids.length > 0 || this.pendingPrompts.length > 0;
+    const paneList = hasJobs ? panes() : [];
+    const tabNames = hasJobs ? new Map(spaces().flatMap((s) => s.tabs).map((tb) => [tb.id, tb.name])) : new Map();
+    const normCwd = (s) => String(s ?? "").replace(/\/+$/, "");
+    for (const t of all) {
+      if (t.state !== "live") continue;
+      const fresh = !this.knownTerms.has(t.address);
+      if (fresh) {
+        this.knownTerms.add(t.address);
+        if (!warming) this.playSound("knock.wav");
+        if (!t.parent && now - (this.followNewAt ?? 0) < 20000) { this.followNewAt = 0; const a = t.address; cx.timer.after(400, () => this.showChat(a)); }
+      }
+      // 若刚通过「拉好友建群」拉起了群主对话，自动把其余成员作为子对话挂到群主下面，并注入花名册与模式纪律！
+      // 只认「建群之后才出现、标签名就是群名」的顶层终端（以前只比目录，会认错）。
+      const gIdx = t.parent ? -1 : this.pendingGroupKids.findIndex((j) => !j.before?.has(t.address) && tabNameOf(t.address, tabNames, paneList) === j.groupName);
+      if (gIdx >= 0) {
+        const gJob = this.pendingGroupKids.splice(gIdx, 1)[0];
+        const saveManualGroups = () => {
+          try { localStorage.setItem("hualun.manualGroups", JSON.stringify(Object.fromEntries(this.manualGroups))); } catch {}
+        };
+        const nicks = {};
+        this.manualGroups.set(t.address, { name: gJob.groupName, desc: gJob.desc || "", mode: gJob.mode, hostName: gJob.hostName, nicks });
+        saveManualGroups();
+        setShared("hualun.group", { parent: t.address, parentName: gJob.hostName, name: gJob.groupName, mode: gJob.mode, members: [{ addr: t.address, name: gJob.hostName, isParent: true }] });
+        run("layout.select", { stack: "main-stack", child: "chat" });
+        cx.timer.after(1200, (cx) => cx.spawn(async (cx) => {
+          const spawned = [];
+          const failed = [];
+          const stamp = String(Date.now()).slice(-4);
+          // 同一个 Bot 拉进来好几个：名字带「群名·N号·」，和分身的「N号·」分开
+          const dupN = {}; for (const k of gJob.kids) dupN[k.id] = (dupN[k.id] ?? 0) + 1;
+          const seenN = {};
+          for (let i = 0; i < gJob.kids.length; i++) {
+            const kid0 = gJob.kids[i];
+            const kid = dupN[kid0.id] > 1 ? { ...kid0, name: `${String(gJob.groupName).trim().slice(0, 8)}·${(seenN[kid0.id] = (seenN[kid0.id] ?? 0) + 1)}号·${kid0.name}` } : kid0;
+            const base = String(kid.id || `m${i + 1}`).toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || `m${i + 1}`;
+            const slug = `${base.slice(0, 22)}_${stamp}_${i + 1}`.slice(0, 32);
+            nicks[slug] = kid.name;
+            const isClaudeKid = embedsPersona(resolvePv(this.modelsCfg, kid.model));
+            const kidPersona = [
+              `你现在的固定身份是「${kid0.name}」。` + (kid !== kid0 ? `群里有好几个你，你在群里的名字是「${kid.name}」。` : ""),
+              kid.role ? `【身份与职责】\n${kid.role}` : "",
+              kid.output ? `【输出规范】\n${kid.output}` : "",
+              botMemoryBlock(kid0),
+              READONLY_NOTE,
+              `【QQ 群成员纪律】你是 QQ 群「${gJob.groupName}」的成员，群主是「${gJob.hostName}」（终端号 ${t.address}）。` +
+              `收到群主或${PCALL}的任务/讨论邀请时认真回应；需要汇报给群主时务必执行 hc send ${t.address} "<你的核心观点或结果文件路径>"（只在自己屏幕上说不算交付），发言简洁犀利。`,
+            ].filter(Boolean).join("\n\n");
+            let cmd;
+            try { cmd = buildLaunchArgv(this.modelsCfg, kid.model, kid.submodel, kid.level, isClaudeKid ? kidPersona : ""); }
+            catch (e) { failed.push(kid.name); notify({ title: `「${kid.name}」没拉进群`, body: String(e?.message ?? e), level: "warning" }); continue; }
+            if (isClaudeKid) cmd = Object.assign([cmd[0], ...READONLY_FLAGS(), ...cmd.slice(1)], { persona: cmd.persona });  // persona 挂在数组上，重拼要带过去
+            await writePersona(cmd);
+            await trustDir(cmd[0], t.cwd);
+            try {
+              const rr = await exec("hc", [
+                "run", "--bg", "--json", "--keep",
+                "--parent", t.address,
+                "--name", slug,
+                "--cwd", t.cwd,
+                "--label", `qq.nick=${kid.name}`,
+                "--label", `qq.group=${gJob.groupName}`,
+                "--label", `qq.mode=${gJob.mode}`,
+                "--label", "qq.perm=read",
+                ...(gJob.desc ? ["--label", `qq.desc=${gJob.desc}`] : []),
+                "--", ...cmd,
+              ]);
+              if (rr.code !== 0) { failed.push(kid.name); continue; }
+              const out = JSON.parse(rr.stdout || "{}");
+              if (out.address) {
+                spawned.push({ addr: out.address, slug, name: kid.name, role: kid.role || "", isClaude: isClaudeKid, persona: kidPersona, perm: isClaudeKid ? "只能看" : "只能看（这个模型管不住，实际能改）" });
+              } else {
+                failed.push(kid.name);
+              }
+            } catch {
+              failed.push(kid.name);
+            }
+          }
+          this.manualGroups.set(t.address, { name: gJob.groupName, desc: gJob.desc || "", mode: gJob.mode, hostName: gJob.hostName, nicks });
+          saveManualGroups();
+          if (failed.length) notify({ title: `有 ${failed.length} 位成员未拉起`, body: failed.join("、"), level: "warning" });
+          const rosterLines = [
+            `- 👑 群主：${gJob.hostName}（${t.address}）`,
+            ...spawned.map((m) => `- 成员：${m.name}（${m.addr}）· ${m.perm}${m.role ? ` — ${m.role.replace(/\s+/g, " ").slice(0, 56)}` : ""}`),
+          ].join("\n");
+          // 给非 Claude 成员注入人设；自由探讨模式下同步把花名册发给全体成员以便互相 hc send
+          for (const m of spawned) {
+            if (!m.isClaude) {
+              const initMsg = gJob.mode === "free"
+                ? `${m.persona}\n\n${chatStyle()}\n\n【全群花名册（自由探讨模式）】\n${rosterLines}\n\n规则：等群主或${PCALL}抛题后开始；每次只发一条，用 hc send <对方终端号> 互相讨论，每人最多 3 条；说完最后一条用 hc send ${t.address} "我的结论：……" 交给群主。先不用发言，静候开题。`
+                : `${m.persona}\n\n${chatStyle()}\n\n已入群，先不用发言，等群主（${t.address}）或${PCALL}点名再回复。`;
+              cx.spawn(async (cx) => { await sendWhenReady(cx, m.addr, initMsg, m.name); });
+            } else if (gJob.mode === "free") {
+              const freeNote = `【全群花名册（自由探讨模式）】\n${rosterLines}\n\n规则：等群主（${t.address}）或${PCALL}抛题后再发言；用 hc send <对方终端号> 与其他成员直接讨论，一次只发一条、每人最多 3 条；说完最后一条用 hc send ${t.address} "我的结论：……" 交给群主。现在先静候开题，不要回复本条。`;
+              cx.spawn(async (cx) => { await sendWhenReady(cx, m.addr, freeNote, m.name); });
+            }
+          }
+          // 把完整花名册与对应模式调度纪律发给群主
+          const hostBrief = gJob.mode === "host"
+            ? [
+                `【QQ 群成员已就位 · 主持人模式】`,
+                rosterLines,
+                `【群主调度纪律】`,
+                `1. 你是主持人：${PCALL}在群里抛题后，用 hc send <成员终端号> "<题目与角色要求>" 派给各成员，再用 hc wait --children all 收齐观点。`,
+                `2. 第 2 轮可把彼此观点转给成员反驳/补充（默认 2 轮、最多 3 轮），最后汇总「共识、分歧、你的建议」交${PCALL}拍板。`,
+                `3. 如果是${PCALL}布置的多步骤执行任务，有 plan-progress 进度条工具就先用它建计划（点亮群顶部「📌 群任务清单」），没有就在群里列个简短清单，每做完一步更新状态；遇到方向/品味/对外发布等关卡停下来等${PCALL}拍板。`,
+                `【班子记忆】先读 ${home()}/.claude/herdr-quota/teams/班子记忆规矩.md，按它判断这件活要不要建班子记忆、读哪本。`,
+                `4. 现在先用一句话欢迎成员并告诉${PCALL}群已建好、请抛题（先不要给成员发消息，省 Token）。`,
+              ].join("\n")
+            : [
+                `【QQ 群成员已就位 · 自由探讨模式】`,
+                rosterLines,
+                `【群主控场纪律】`,
+                `1. 本群为自由圆桌探讨：${PCALL}抛题后，你把题目和花名册用 hc send 发给各位成员，宣布开始自由探讨（成员之间直接 hc send 互发，每人最多 3 条，说完交结论给你）。`,
+                `2. 你用 hc wait --children all 盯控进度；若超过条数或在原地打转就叫停，最后汇总「共识、分歧、你的建议」交${PCALL}拍板。`,
+                `3. 如果是${PCALL}布置的多步骤执行任务，有 plan-progress 进度条工具就先用它建计划（点亮群顶部「📌 群任务清单」），没有就在群里列个简短清单；遇到方向/品味/风险关卡等${PCALL}拍板。`,
+                `【班子记忆】先读 ${home()}/.claude/herdr-quota/teams/班子记忆规矩.md，按它判断这件活要不要建班子记忆、读哪本。`,
+                `4. 现在先用一句话欢迎成员并告诉${PCALL}自由探讨群已建好、请抛题（先不要给成员发消息，省 Token）。`,
+              ].join("\n");
+          cx.spawn(async (cx) => { await sendWhenReady(cx, t.address, hostBrief, `群主「${gJob.hostName}」`); });
+          setShared("hualun.group", {
+            parent: t.address,
+            parentName: gJob.hostName,
+            name: gJob.groupName,
+            mode: gJob.mode,
+            members: [
+              { addr: t.address, name: gJob.hostName, isParent: true },
+              ...spawned.map((m) => ({ addr: m.addr, name: m.name, isParent: false })),
+            ],
+          });
+          cx.notify();
+        }));
+      }
+      // 仅对真正运行 agy/Antigravity / Codex 的新终端注入身份人设，绝不误发给普通终端。
+      // 配对认「拉起之后才出现」+ 标签名（拉起时给了名字的）；没给标签名的（新建项目那条路）才退回比目录。
+      if (!this.pendingPrompts.length) continue;
+      const isAgy = /antigravity|agy|codex/i.test(`${t.program?.key ?? ""} ${t.program?.name ?? ""} ${t.agent ?? ""}`);
+      if (!isAgy) continue;
+      const tn = tabNameOf(t.address, tabNames, paneList);
+      const idx = this.pendingPrompts.findIndex((p) => !p.before?.has(t.address) && !this.promptedTerms?.has(t.address)
+        && (p.tab ? tn === p.tab : normCwd(p.cwd) === normCwd(t.cwd)));
+      if (idx >= 0) {
+        const job = this.pendingPrompts.splice(idx, 1)[0];
+        (this.promptedTerms ??= new Set()).add(t.address);
+        cx.spawn(async (cx) => { await sendWhenReady(cx, t.address, job.prompt, job.name); });
+      }
+    }
+  }
+
+  loadFriends(cx) {
+    readTextFile(this.friendsFile).then((raw) => {
+      if (raw && raw === this.friendsRaw) return;
+      try {
+        const d = raw ? JSON.parse(raw) : {};
+        this.friendsData = {
+          groups: Array.isArray(d.groups) && d.groups.length ? d.groups : ["葬爱·ゞAI家族灬"],
+          friends: Array.isArray(d.friends) ? d.friends : [],
+        };
+        this.friendsRaw = raw;
+        this.markNewFriends();
+      } catch {}
+      cx.notify();
+    }).catch(() => {});
+  }
+  // 新加的好友：好友页签亮数字，卡片标「新」、分类自动展开，点过一次才算看过；加的那一刻响咳嗽声并弹提示说在哪。
+  markNewFriends() {
+    const list = this.friendsData?.friends ?? [];
+    const ids = list.map((f) => f.id);
+    if (!this.freshFriends) { let got = []; try { got = JSON.parse(localStorage.getItem("freshFriends") ?? "[]"); } catch {} this.freshFriends = new Set(got); }
+    let seen = null; try { seen = JSON.parse(localStorage.getItem("seenFriends") ?? "null"); } catch {}
+    const added = seen ? list.filter((f) => !seen.includes(f.id)) : [];
+    for (const f of added) this.freshFriends.add(f.id);
+    for (const x of [...this.freshFriends]) if (!ids.includes(x)) this.freshFriends.delete(x);
+    try { localStorage.setItem("seenFriends", JSON.stringify(ids)); localStorage.setItem("freshFriends", JSON.stringify([...this.freshFriends])); } catch {}
+    if (added.length) {
+      this.playSound("cough.wav");
+      notify({ title: `新好友：${added.map((f) => qqName(f.name, f.id)).join("、")}`, body: added.map((f) => `在「👤 好友」页签 › ${f.group || "默认分类"}`).join("\n") });
+    }
+  }
+
+  seeFriend(id) {
+    if (!this.freshFriends?.delete(id)) return;
+    try { localStorage.setItem("freshFriends", JSON.stringify([...this.freshFriends])); } catch {}
+  }
+
+
+  openFriendDialog(friend = null) {
+    const old = shared("hualun.friendOverlay");
+    if (old) closeOverlay(old);
+    const id = openOverlay({
+      mod: "hualun-friend",
+      kind: "dialog",
+      key: "hualun-friend",
+      width: 480,
+      height: 0.9,
+      props: { friend, groups: this.friendsData?.groups ?? ["葬爱·ゞAI家族灬"] },
+    });
+    if (id) setShared("hualun.friendOverlay", id);
+  }
+
+  // 点击好友卡片：先从磁盘读最新名片再开（内存里那份最多晚 3 秒，刚改完模型马上点会开成旧模型）。
+  launchFriend(f, cx) {
+    cx.spawn(async (cx) => {
+      let cur = f;
+      try { cur = (JSON.parse(await readTextFile(this.friendsFile))?.friends ?? []).find((x) => x.id === f.id) ?? f; } catch {}
+      this.launchFriendNow(cur, cx);
+    });
+  }
+
+  // 按其身份设定 + 输出规范拉起新对话（默认跟随当前项目目录）。
+  launchFriendNow(f, cx) {
+    const sp = (this.filter && spaces().find((x) => x.id === this.filter))
+      || spaces().find((x) => x.tabs.some((tb) => tb.id === focused()?.tab))
+      || spaces()[0];
+    const folder = f.cwd || focused()?.cwd || (this.data?.projects?.[0]?.cwd) || undefined;
+    const parts = [
+      `你现在的固定身份是「${f.name}」。`,
+      f.profile ? `【基础资料】${f.profile}（自然融在语气里即可，不要动不动自我介绍报户口；方言或火星文只偶尔点缀，不影响正事阅读）` : "",
+      f.sig ? `【个性签名】${f.sig}` : "",
+      f.role ? `【身份与职责】\n${f.role}` : "",
+      f.output ? `【输出规范】\n${f.output}` : "",
+      botMemoryBlock(f),
+    ].filter(Boolean);
+    const persona = parts.join("\n\n");
+    // 按实际解析出的提供商判断（Bot 存的 model 可能是空或已卸载的）。
+    const fpv = resolvePv(this.modelsCfg, f.model);
+    const isGem = fpv?.id === "gemini";
+    const isCodex = fpv?.id === "codex";
+    let argv;
+    try { argv = buildLaunchArgv(this.modelsCfg, f.model, f.submodel, f.level, embedsPersona(fpv) ? persona : ""); }
+    catch (e) { notify({ title: `「${f.name}」没打开`, body: String(e?.message ?? e), level: "warning" }); return; }
+    let job = null;
+    if ((isGem || isCodex) && persona) {
+      // before：现在已有的终端，配对时排除；tab：新标签页名字（新建项目那条路没有名字，退回比目录）
+      job = {
+        cwd: folder || "",
+        name: f.name,
+        tab: f.name,
+        before: new Set(terminals().map((x) => x.address)),
+        prompt: `${persona}\n\n${chatStyle()}\n\n请先简短用你的身份跟我打个招呼，确认已就位。`,
+        at: Date.now(),
+      };
+      this.pendingPrompts.push(job);
+    }
+    writePersona(argv).finally(() => trustDir(argv[0], folder)).finally(() => this.openBotTab(sp, f, folder, argv, job));
+    this.qqTab = "chat";
+    try { localStorage.setItem("qqTab", "chat"); } catch {}
+    cx.notify();
+  }
+
+  // 同一个 Bot 已经开着时，新开的叫「2号·本名」「3号·本名」…（跟 herdr-new-chat 的叫法一致）；没开着就用本名
+  botTabName(f) {
+    const esc = f.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`^\\s*(?:(\\d+)\\s*号\\s*·\\s*)?${esc}\\s*$`);
+    const nums = spaces().flatMap((x) => x.tabs).map((tb) => re.exec(tb.name || "")).filter(Boolean).map((m) => Number(m[1] || 1));
+    return nums.length ? `${Math.max(...nums) + 1}号·${f.name}` : f.name;
+  }
+
+  openBotTab(sp, f, folder, argv, job) {
+    if (!job?.group) this.expectNew();
+    f = { ...f, name: this.botTabName(f) };
+    if (job?.tab) job.tab = f.name;
+    if (sp && !f.cwd) {
+      run("tab.new", { space: sp.id, folder, argv, name: f.name });
+    } else if (folder) {
+      // 先往上层找已有空间（AI剪辑/1-真人口播 → 开在「AI剪辑」下，工作文件夹不变），找不到才按最后一层名字新建
+      const segs = folder.replace(/\/$/, "").split("/");
+      const name = segs.at(-1);
+      let exist = null;
+      for (let i = segs.length - 2; i > 0 && !exist; i--) exist = spaces().find((x) => x.name === segs[i]);
+      exist = exist || spaces().find((x) => x.name === name);
+      if (exist) run("tab.new", { space: exist.id, folder, argv, name: f.name });
+      else { if (job) job.tab = null; run("space.new", { name, folder, argv, ...(/^\d+号·/.test(f.name) ? { tab: f.name } : {}) }); }
+    } else {
+      run("tab.new", { argv, name: f.name });
+    }
+  }
+
+  // 扫描 QQ 群：手动拉的好友群（>=1 个子对话即保留）+ 任意主对话下挂有 >=2 个活跃子对话自动成群！
+  // 顶部「会话 / 好友 / 群聊」页签上的数字：会话=等你拍板(红)或待验收(橙)的单聊数；群聊=有新消息没看的群数；好友=新加还没看过的好友数。
+  // 点进那个页签就清掉；群在聊天窗里开着看也算看过。
+  // 某个群的未读：只有在聊天窗里真打开这个群才算看过（以前停在「群聊」页签就全算已读，卡片永远不提示）。
+  grpUnread(g) {
+    const now = Date.now();
+    this.grpSeen ??= new Map();
+    const open = find(layout(), "main-stack")?.active === "chat" && shared("hualun.group")?.parent === g.parent;
+    if (open || !this.grpSeen.has(g.name)) this.grpSeen.set(g.name, now);
+    const seen = this.grpSeen.get(g.name);
+    const addrs = new Set(g.members.map((m) => m.addr));
+    const ev = (this.actLog ?? []).filter((e) => addrs.has(e.addr) && e.at > seen);
+    const last = ev[ev.length - 1];
+    return { n: ev.length, last, who: last ? g.members.find((m) => m.addr === last.addr) : null, hot: g.members.some((m) => m.status === "blocked") };
+  }
+
+  navBadges(everyone, grps) {
+    const now = Date.now();
+    const inGrp = new Set(grps.flatMap((g) => g.members.map((m) => m.addr)));
+    const solo = everyone.filter((a) => !inGrp.has(a.address));
+    const hotChat = solo.filter((a) => a.status === "blocked").length;
+    const chat = { n: hotChat || solo.filter((a) => a.status === "done").length, hot: hotChat > 0 };
+    const hotGrp = grps.filter((g) => g.members.some((m) => m.status === "blocked")).length;
+    const newGrp = grps.filter((g) => this.grpUnread(g).n > 0).length;
+    const groups = { n: hotGrp || newGrp, hot: hotGrp > 0 };
+    const friends = { n: this.freshFriends?.size ?? 0 };
+    return { chat, groups, friends };
+  }
+
+  autoGroups(allAgents, allTerms) {
+    const out = [];
+    const tabs = new Map(spaces().flatMap((s) => s.tabs).map((tb) => [tb.id, tb]));
+    // 只删「群主终端确实已经不在了」的手动群；刚启动 15 秒内 agents() 可能还没列全，先不删。
+    // （以前按 allAgents 判断，群主是别人的子对话被过滤掉、或启动那一帧没列出来，群名昵称就被清光）
+    const liveTerms = new Set(allTerms.filter((k) => k.state === "live").map((k) => k.address));
+    let pruned = false;
+    if (Date.now() - (this.bootAt ?? 0) > 15000) {
+      for (const k of [...(this.manualGroups?.keys() ?? [])]) {
+        if (!liveTerms.has(k)) { this.manualGroups.delete(k); pruned = true; }
+      }
+    }
+    if (pruned) {
+      try { localStorage.setItem("hualun.manualGroups", JSON.stringify(Object.fromEntries(this.manualGroups))); } catch {}
+    }
+    for (const a of allAgents) {
+      const mg = this.manualGroups?.get(a.address);
+      const kids = allTerms.filter((k) => k.parent === a.address && k.state === "live");
+      const labeledGrp = kids.find((k) => k.labels?.["qq.group"])?.labels?.["qq.group"] || "";
+      const labeledMode = kids.find((k) => k.labels?.["qq.mode"])?.labels?.["qq.mode"] || "";
+      const labeledDesc = kids.find((k) => k.labels?.["qq.desc"])?.labels?.["qq.desc"] || "";
+      if ((mg || labeledGrp) ? kids.length < 1 : kids.length < 2) continue;
+      const tb = tabs.get(a.tab);
+      const rawTitle = mg?.hostName || (tb?.named ? tb.name : clean(a.title)) || a.space_name || a.address;
+      out.push({
+        parent: a.address,
+        parentPane: a.pane,
+        parentName: rawTitle,
+        spaceName: a.space_name || "",
+        mode: mg?.mode || labeledMode || "",
+        name: mg?.name || labeledGrp || `${rawTitle} 讨论群`,
+        desc: mg?.desc || labeledDesc || "",
+        members: [
+          { addr: a.address, name: rawTitle, isParent: true, status: a.status },
+          ...kids.map((k) => ({ addr: k.address, name: mg?.nicks?.[k.name] || k.labels?.["qq.nick"] || k.name || (isDS(k) ? "DeepSeek" : k.program?.name) || k.address, isParent: false, status: k.status })),
+        ],
+      });
+    }
+    return out;
+  }
+
+  // 手动从好友列表拉 2~5 位身份 Agent 建 QQ 群（按勾选顺序：首位为群主）
+  createFriendGroup(cx) {
+    const byId = new Map((this.friendsData?.friends ?? []).map((f) => [f.id, f]));
+    const friends = (this.grpSelected ?? []).map((id) => byId.get(id)).filter(Boolean);
+    if (friends.length < 2) return notify({ title: "至少勾 2 位好友才能建群哦", level: "warning" });
+    if (friends.length > 5) return notify({ title: "单群最多选 5 位好友哦", level: "warning" });
+    const host = friends[0];
+    const kids = friends.slice(1);
+    const mode = this.grpMode || "host";
+    const customName = this.grpNameIn.value().trim();
+    const desc = this.grpDescIn.value().trim();
+    const groupName = customName || `${host.name.slice(0, 6)}等${friends.length}人群`;
+    const folder = host.cwd || focused()?.cwd || (this.data?.projects?.[0]?.cwd) || home();
+    const modeDesc = mode === "host"
+      ? `你是本群群主兼主持人，负责统筹各位成员发言、汇总观点给${PCALL}拍板。`
+      : "本群为自由圆桌探讨模式，成员可直接用 hc send 碰撞，你负责控场和最后收口。";
+    const hostPrompt = [
+      `你现在的固定身份是「${host.name}」。`,
+      host.role ? `【身份与职责】\n${host.role}` : "",
+      host.output ? `【输出规范】\n${host.output}` : "",
+      botMemoryBlock(host),
+      `【QQ 群设定】群名「${groupName}」${desc ? `，用途：${desc}` : ""}，成员：${friends.map((x) => x.name).join("、")}。${modeDesc} 成员上线后系统会把各成员终端号发给你。`,
+    ].filter(Boolean).join("\n\n");
+    const hpv = resolvePv(this.modelsCfg, host.model);
+    const isClaudeHost = embedsPersona(hpv);
+    let argv;
+    try { argv = buildLaunchArgv(this.modelsCfg, host.model, host.submodel, host.level, isClaudeHost ? hostPrompt : ""); }
+    catch (e) { notify({ title: "群没建起来", body: `群主「${host.name}」：${String(e?.message ?? e)}`, level: "warning" }); return; }
+    const before = new Set(terminals().map((x) => x.address));
+    this.pendingGroupKids.push({ cwd: folder, groupName, desc, mode, hostName: host.name, kids, before, at: Date.now() });
+    if (hpv?.id === "gemini" || hpv?.id === "codex") {
+      this.pendingPrompts.push({ cwd: folder, name: host.name, tab: groupName, before, prompt: `${hostPrompt}\n\n${chatStyle()}\n\n请稍候，成员终端号马上发给你。`, at: Date.now() });
+    }
+    const sp = (this.filter && spaces().find((x) => x.id === this.filter))
+      || spaces().find((x) => x.tabs.some((tb) => tb.id === focused()?.tab))
+      || spaces()[0];
+    writePersona(argv).finally(() => trustDir(argv[0], folder)).finally(() => {
+      if (sp) run("tab.new", { space: sp.id, folder, argv, name: groupName });
+      else run("tab.new", { folder, argv, name: groupName });
+    });
+    this.showMakeGroup = false;
+    this.grpSelected = [];
+    this.grpNameIn.set_value("");
+    this.grpDescIn.set_value("");
+    notify({ title: `正在拉群「${groupName}」（群主：${host.name}）…` });
+    cx.notify();
+  }
+
+  // QQ 皮肤：左侧「👥 群聊」视图（自动成群列表 + 手动拉好友建群）
+  groupsView(t, allAgents, allTerms, cx) {
+    // 有新消息的群浮到最上面，越新越靠前；没新消息的保持原顺序。
+    const grps = this.autoGroups(allAgents, allTerms).map((g, i) => ({ g, i, u: this.grpUnread(g) }))
+      .sort((x, y) => (y.u.last?.at ?? 0) - (x.u.last?.at ?? 0) || x.i - y.i)
+      .map(({ g, u }) => ({ ...g, unread: u }));
+    const activeGrp = shared("hualun.group");
+    const friends = this.friendsData?.friends ?? [];
+    const selList = this.grpSelected ?? [];
+    return v_flex().flex_1().min_h(0)
+      .child(h_flex().px(12).pb(6).gap(6).items_center().justify_between().flex_none()
+        .child(div().text_size(11.5).font_medium().text_color(skc("#174370")).child(`活跃 QQ 群 · ${grps.length} 个`))
+        .child(gloss(div().id("qq-make-grp").h(22).px(8).flex().items_center().rounded(3).border_1().border_color(skc("#15569c")).cursor_pointer(), skc("#68b5f7"), skc("#2478cf"), 22)
+          .on_click((_e, cx) => { this.showMakeGroup = !this.showMakeGroup; cx.notify(); })
+          .child(div().relative().text_size(11.5).text_color("#ffffff").child(this.showMakeGroup ? "－ 收起" : "+ 拉好友建群"))))
+      .when(this.showMakeGroup, (el) => el.child(v_flex().mx(8).mb(8).p(8).gap(6).rounded(4).bg(skc("#ffffff")).border_1().border_color(skc("#7aaed8"))
+        .child(div().h(26).px(7).flex().items_center().rounded(3).bg(skc("#f7fbff")).border_1().border_color(skc("#9cc3e6"))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(Input.new(this.grpNameIn).w_full().text_size(11.5).text_color(skc("#14365a"))))
+        .child(div().h(26).px(7).flex().items_center().rounded(3).bg(skc("#f7fbff")).border_1().border_color(skc("#9cc3e6"))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(Input.new(this.grpDescIn).w_full().text_size(11.5).text_color(skc("#14365a"))))
+        .child(h_flex().gap(6).items_center()
+          .child(div().text_size(11).text_color(skc("#5b7898")).child("模式"))
+          .children([["host", "主持人模式"], ["free", "自由探讨"]].map(([k, lb]) => div().id(`gm-md-${k}`).px(7).h(20).flex().items_center().rounded(3).cursor_pointer()
+            .border_1().border_color(this.grpMode === k ? skc("#175599") : skc("#9cc3e6"))
+            .bg(this.grpMode === k ? skc("#2475c9") : skc("#f5faff")).text_size(11).text_color(this.grpMode === k ? "#ffffff" : skc("#14365a"))
+            .on_click((_e, cx) => { this.grpMode = k; cx.notify(); }).child(lb))))
+        .child(div().text_size(10.5).text_color(skc("#6f8aa4")).child(
+          this.grpMode === "host"
+            ? `群主统筹派题、按轮汇总给${PCALL}拍板`
+            : "成员互发消息直接碰撞，群主盯控收口"
+        ))
+        .when(friends.length < 2, (b) => b.child(div().text_size(11).text_color(skc("#6f8aa4")).child("先去「👤 好友」里添加至少 2 位 Bot 就能一键拉群啦~")))
+        .when(friends.length >= 2, (b) => b
+          .child(div().text_size(11).text_color(skc("#5b7898")).child(`勾选 2~5 位好友（首位为 👑 群主，已选 ${selList.length} 位）：`))
+          .child(v_flex().max_h(140).overflow_y_scrollbar().gap(3)
+            .children(friends.map((f) => {
+              const idx = selList.indexOf(f.id);
+              const on = idx >= 0;
+              const isHost = idx === 0;
+              return h_flex().id(`gf-${f.id}`).px(6).h(24).gap(5).items_center().rounded(3).cursor_pointer()
+                .bg(isHost ? hlSoft() : (on ? skc("#e6f2ff") : skc("#ffffff")))
+                .border_1().border_color(isHost ? "#d69d2c" : (on ? skc("#2475c9") : skc("#d4e6f7")))
+                .on_click((_e, cx) => {
+                  if (on) {
+                    this.grpSelected = selList.filter((x) => x !== f.id);
+                  } else {
+                    if (selList.length >= 5) return notify({ title: "单群最多选 5 位好友哦", level: "warning" });
+                    this.grpSelected = [...selList, f.id];
+                  }
+                  cx.notify();
+                })
+                .child(div().text_size(11).text_color(isHost ? "#b4690e" : (on ? skc("#2475c9") : skc("#9cc3e6"))).child(on ? "☑" : "☐"))
+                .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(skc("#14365a")).child(f.name))
+                .when(isHost, (el) => el.child(div().px(4).h(16).flex().items_center().rounded(2).flex_none()
+                  .bg("#ffe699").border_1().border_color("#d69d2c").text_size(9.5).font_semibold().text_color("#7a3d00").child("👑 群主")))
+                .when(on && !isHost, (el) => el.child(div().id(`gf-host-${f.id}`).px(4).h(16).flex().items_center().rounded(2).flex_none()
+                  .bg(skc("#ffffff")).border_1().border_color(skc("#9cc3e6")).text_size(9.5).text_color(skc("#5b7898"))
+                  .hover((s) => s.bg("#fff3b8").border_color("#d69d2c").text_color("#7a3d00"))
+                  .tooltip("点击设为群主")
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.grpSelected = [f.id, ...selList.filter((x) => x !== f.id)];
+                    cx.notify();
+                  })
+                  .child("设群主")));
+            })))
+          .child(h_flex().justify_end().child(div().id("gf-go").h(24).px(12).flex().items_center().rounded(3).cursor_pointer()
+            .bg(skc("#2475c9")).text_size(11.5).text_color("#ffffff").hover((s) => s.opacity(0.88))
+            .on_click((_e, cx) => this.createFriendGroup(cx)).child("立即拉群"))))))
+      .when(grps.length === 0, (el) => el.child(v_flex().px(14).py(12).gap(6)
+        .child(div().text_size(12).text_color(skc("#5b7898")).child("当前还没有活跃 QQ 群。"))
+        .child(div().text_size(11).text_color("#7d93a8").child("任意主对话下开出 ≥2 个子对话（总共 ≥3 个 Agent）会自动成群出现在这里！"))))
+      .child(v_flex().id("grp-list").flex_1().min_h(0).px(8).gap(4).overflow_y_scrollbar()
+        .children(grps.map((g, i) => {
+          const on = activeGrp?.parent === g.parent;
+          const busy = g.members.some((m) => m.status === "working");
+          const tipLines = [
+            g.name,
+            g.desc ? `用途：${g.desc}` : "",
+            `群成员（${g.members.length}人）：`,
+            ...g.members.map((m) => (m.isParent ? `· 👑 ${m.name}` : `· ${m.name}`)),
+          ].filter(Boolean).join("\n");
+          return (on ? gloss(h_flex().id(`grp-${i}`).px(9).py(7).gap(6).rounded(3).items_center().cursor_pointer().border_1().border_color("#d69d2c"), hlTop(), hlBot(), 50)
+            : h_flex().id(`grp-${i}`).px(9).py(7).gap(6).rounded(3).items_center().cursor_pointer().bg(skc("#ffffff")).border_1().border_color(skc("#b5d4f0")).hover((s) => s.bg(skc("#dbeeff"))))
+            .tooltip(tipLines)
+            .on_click((_e, cx) => { this.openGroup(g); cx.notify(); })
+            .child(v_flex().relative().flex_1().min_w(0).gap(2)
+              .child(h_flex().gap(5).items_center()
+                .child(div().min_w(0).flex_1().truncate().text_size(12.5).font_semibold().text_color(skc("#0b2c52")).child(qqName(g.name, g.parent)))
+                .when(Boolean(g.mode), (el) => el.child(div().px(4).h(15).flex().items_center().rounded(2).flex_none()
+                  .bg(g.mode === "free" ? "#f3e8ff" : skc("#e6f2ff")).text_size(9.5).text_color(g.mode === "free" ? "#6b21a8" : skc("#175599"))
+                  .child(g.mode === "free" ? "自由" : "主持")))
+                .child(div().px(4).h(15).flex().items_center().rounded(2).flex_none()
+                  .bg(busy ? "#fff3b8" : "#e8f5e9").text_size(9.5).text_color(busy ? "#9a6700" : "#1b5e20")
+                  .child(`${g.members.length}人`)))
+              .child(g.unread?.n
+                ? div().min_w(0).truncate().text_size(11).font_semibold().text_color("#b4690e")
+                  .child(`${qqName(g.unread.who?.name ?? "群成员")}：有新消息 · ${new Date(g.unread.last.at + 8 * 3600000).toISOString().slice(11, 16)}`)
+                : div().min_w(0).truncate().text_size(11).text_color(skc("#5b7898"))
+                  .child(g.desc || g.members.map((m) => m.name).join(" · "))))
+            .when(g.unread?.n > 0, (el) => el.child(div().flex_none().px(5).h(16).rounded(8).flex().items_center()
+              .bg(g.unread.hot ? "#e5534b" : "#e68a00").text_size(10).font_bold().text_color("#ffffff").child(String(g.unread.n))));
+        })));
+  }
+
+  // 改 friends.json：先读磁盘上最新的，在它上面改（mutate），再原子写回；不拿内存里的旧数据整份覆盖，
+  // 免得把 Skill / 好友弹窗刚加的 Bot 冲掉。磁盘文件坏了就不写，保护原数据。
+  // mutate 返回 false = 不用写；返回字符串 = 写成功后的提示。
+  saveFriendsData(mutate, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        // 不存在 → null（当成空）；读出错直接走「保存失败」，不当成空去覆盖。
+        const raw = await readTextFile(this.friendsFile);
+        const d = raw && raw.trim() ? JSON.parse(raw) : {};
+        const data = {
+          ...d,
+          groups: Array.isArray(d.groups) && d.groups.length ? [...d.groups] : ["葬爱·ゞAI家族灬"],
+          friends: Array.isArray(d.friends) ? [...d.friends] : [],
+        };
+        const okMsg = mutate(data);
+        if (okMsg === false) return;
+        const mk = await exec("mkdir", ["-p", `${home()}/.claude/herdr-quota`]);
+        if (mk.code !== 0) throw new Error(mk.stderr || "建目录失败");
+        await atomicWrite(this.friendsFile, JSON.stringify(data, null, 2));
+        this.friendsData = { groups: data.groups, friends: data.friends };
+        setShared("hualun.friendsVer", Date.now());
+        if (typeof okMsg === "string" && okMsg) notify({ title: okMsg });
+      } catch {
+        notify({ title: "保存失败（原数据没动）", level: "warning" });
+      }
+      cx.notify();
+    });
+  }
+
+  startAddGroup(cx) {
+    if (this.groupEditMode?.kind === "new") {
+      this.groupEditMode = null;
+      this.groupNameIn.set_value("");
+      cx.notify();
+      return;
+    }
+    this.groupEditMode = { kind: "new" };
+    this.groupNameIn.set_value("");
+    this.grpNameStyleIdx = 0;
+    this.grpNameBase = "";
+    this.grpNameLast = "";
+    cx.notify();
+    cx.timer.after(60, () => this.groupNameIn.focus());
+  }
+
+  startRenameGroup(oldName, cx) {
+    this.groupEditMode = { kind: "rename", oldName };
+    this.groupNameIn.set_value(oldName);
+    this.grpNameStyleIdx = 0;
+    this.grpNameBase = "";
+    this.grpNameLast = "";
+    cx.notify();
+    cx.timer.after(60, () => this.groupNameIn.focus());
+  }
+
+  stylizeGroupName(cx) {
+    const cur = this.groupNameIn.value().trim();
+    if (!cur) return notify({ title: "先输个分类名再一键非主流化~", level: "warning" });
+    const STYLES = [
+      (s) => `葬爱·ゞ${s}灬`,
+      (s) => `冷少·ヤ${s}丶`,
+      (s) => `傷城·★${s}★`,
+      (s) => `殘夢·☆${s}ゞ`,
+      (s) => `斷弦·灬${s}丶`,
+      (s) => `墨染·ミ${s}彡`,
+      (s) => `孤傲·ゞ${s}丶`,
+      (s) => `淺夏·ヤ${s}灬`,
+    ];
+    const stripped = cur
+      .replace(/^(葬爱|冷少|伤城|傷城|残梦|殘夢|断弦|斷弦|墨染|孤傲|浅夏|淺夏)·/, "")
+      .replace(/^[ゞヤ★☆灬ミ]+/, "")
+      .replace(/[灬丶★ゞ彡]+$/, "")
+      .trim();
+    if (stripped && (!this.grpNameBase || stripped !== this.grpNameLast)) this.grpNameBase = stripped;
+    let core = this.grpNameBase || stripped || cur;
+    if (/[的与和之]/.test(core)) core = core.replace(/[的与和之]/, "の");
+    else if (!core.includes("の")) {
+      const m = /^([\u4e00-\u9fff]{2})([\u4e00-\u9fff])/.exec(core);
+      if (m) core = `${m[1]}の${core.slice(2)}`;
+    }
+    this.grpNameLast = core;
+    this.groupNameIn.set_value(STYLES[this.grpNameStyleIdx % STYLES.length](core));
+    this.grpNameStyleIdx++;
+    cx.notify();
+  }
+
+  friendCardMeta(f) {
+    if (f.isMe) return { sig: f.sig || "", skills: f.skills || "", tags: f.profile ? f.profile.split(/\s*·\s*/).filter(Boolean) : [] };
+    const role = String(f.role || "");
+    const doMatch = /【干什么】([^\n]+)/.exec(role);
+    const fallbackSkills = doMatch ? doMatch[1].trim() : role.replace(/【人物】[^\n]*\n?/, "").replace(/【红线】[\s\S]*/, "").trim();
+    const skills = (f.skills || fallbackSkills || "按固定身份协助处理专属任务").slice(0, 90);
+    const sig = f.sig || (skills.length > 26 ? skills.slice(0, 26) + "…" : skills);
+    const tags = f.profile ? f.profile.split(/\s*·\s*/).filter(Boolean) : [];
+    return { sig, skills, tags };
+  }
+
+  // 用户本人的 QQ 迷你资料卡数据：只从 ~/.claude/herdr-quota/me.json 读，没有就只显示称呼。
+  myProfileData() {
+    return {
+      id: "__me__",
+      isMe: true,
+      name: CALL,
+      group: meStr("group"),
+      avatar: "a1",
+      modelLabel: meStr("modelLabel") || "我",
+      profile: meStr("profile"),
+      sig: meStr("sig"),
+      skills: meStr("skills"),
+      qzoneUrl: /^https?:\/\//.test(meStr("qzoneUrl")) ? meStr("qzoneUrl") : "",
+      qzoneLabel: meStr("qzoneLabel") || "★ 我的 QQ 空间",
+    };
+  }
+
+  closeFriendCard() {
+    this.cardSeq++;
+    this.cardHoverId = null;
+    setShared("hualun.cardInside", false);
+    if (this.cardOverlay) {
+      closeOverlay(this.cardOverlay);
+      this.cardOverlay = null;
+    }
+  }
+
+  hoverFriendCard(f, rowIdx, on, cx) {
+    if (on) {
+      this.cardHoverId = f.id;
+      const seq = ++this.cardSeq;
+      const y = f.isMe ? 54 : Math.min(Math.max(108, 126 + rowIdx * 48), 440);
+      cx.timer.after(180, () => {
+        if (this.cardSeq !== seq || this.cardHoverId !== f.id) return;
+        if (this.cardOverlay) closeOverlay(this.cardOverlay);
+        this.cardOverlay = openOverlay({
+          mod: "hualun-agents",
+          kind: "window",
+          frame: "none",
+          width: 292,
+          at: { x: 268, y },
+          props: { friendCard: f },
+        });
+      });
+    } else if (this.cardHoverId === f.id) {
+      this.cardHoverId = null;
+      const seq = ++this.cardSeq;
+      cx.timer.after(240, () => {
+        if (this.cardSeq !== seq || this.cardHoverId || shared("hualun.cardInside")) return;
+        if (this.cardOverlay) {
+          closeOverlay(this.cardOverlay);
+          this.cardOverlay = null;
+        }
+      });
+    }
+  }
+
+  // 2007 QQ 经典好友/本人迷你资料卡浮窗（悬停时在侧栏右侧弹出；鼠标移到卡片上不消失，可直接点进 QQ 空间）
+  friendCardView(f, overlayId) {
+    const meta = this.friendCardMeta(f);
+    const pv = resolvePv(this.modelsCfg, f.model) ?? (this.modelsCfg?.providers ?? DEFAULT_MODELS_CFG.providers)[0];
+    const badgeLabel = f.modelLabel || pv.label;
+    const tagPalettes = [
+      { bg: skc("#e8f3ff"), bd: skc("#9cc3e6"), fg: skc("#175599") },
+      { bg: "#fff3e0", bd: "#f2c17d", fg: "#9a4a00" },
+      { bg: "#f3e8ff", bd: "#d2b4f8", fg: "#6b21a8" },
+      { bg: "#e8f8f0", bd: "#96d9b8", fg: "#166534" },
+      { bg: "#fdeef4", bd: "#f0b4cc", fg: "#9d174d" },
+      { bg: "#eef2ff", bd: "#b4c2f8", fg: "#3730a3" },
+    ];
+    return v_flex().id("qq-mini-card").w_full().rounded(8).overflow_hidden().bg(skc("#f4faff")).border_1().border_color(skc("#3c82c7"))
+      .on_hover((on, cx) => {
+        setShared("hualun.cardInside", on);
+        if (!on) {
+          cx.timer.after(200, () => {
+            if (!shared("hualun.cardInside") && overlayId) closeOverlay(overlayId);
+          });
+        }
+      })
+      .child(gloss(h_flex().px(12).py(10).gap(10).items_center().border_b(1).border_color(skc("#68a7df")), f.isMe ? skc("#4ca4f6") : skc("#59aef7"), f.isMe ? skc("#1d6bc0") : skc("#2475c9"), 68)
+        .child(div().relative().p(2).rounded(6).bg(skc("#ffffff")).border_1().border_color(skc("#1b5da3"))
+          .child(avatar(avaSrc(f.avatar), 46, "#22c55e")))
+        .child(v_flex().relative().flex_1().min_w(0).gap(3)
+          .child(div().min_w(0).truncate().text_size(13).font_bold().text_color("#ffffff").child(f.name || "QQ 好友"))
+          .child(h_flex().gap(6).items_center()
+            .child(div().text_size(11).text_color("#ffe885").child("☀☀☾★"))
+            .child(div().px(5).h(16).flex().items_center().rounded(3).bg("#ffffff33").border_1().border_color("#ffffff55")
+              .text_size(9.5).text_color("#ffffff").child(badgeLabel)))
+          .when(Boolean(f.group), (el) => el.child(div().min_w(0).truncate().text_size(10.5).text_color("#dceeff").child(f.group)))))
+      .child(v_flex().p(10).gap(8)
+        .when(Boolean(meta.sig), (el) => el.child(v_flex().px(8).py(6).gap(2).rounded(5).bg(skc("#ffffff")).border_1().border_color(skc("#c4ddf3"))
+          .child(div().text_size(10).font_semibold().text_color(skc("#5b7898")).child("✦ 个性签名"))
+          .child(div().text_size(12).text_color(skc("#14365a")).child(meta.sig))))
+        .when(meta.tags.length > 0, (el) => el.child(h_flex().flex_wrap().gap(4)
+          .children(meta.tags.map((tg, i) => {
+            const c = tagPalettes[i % tagPalettes.length];
+            return div().px(6).h(19).flex().items_center().rounded(10).border_1().border_color(c.bd).bg(c.bg)
+              .text_size(10.5).font_medium().text_color(c.fg).child(tg);
+          }))))
+        .when(Boolean(meta.skills), (el) => el.child(v_flex().gap(2)
+          .child(div().text_size(10).font_semibold().text_color(skc("#5b7898")).child("✦ 擅长领域"))
+          .child(div().text_size(11.5).text_color(skc("#24466b")).child(meta.skills))))
+        .when(Boolean(f.qzoneUrl), (el) => el.child(gloss(div().id("qq-qzone-go").h(28).px(10).flex().items_center().justify_between().rounded(5).cursor_pointer()
+          .border_1().border_color("#d69d2c"), "#fff8cc", "#ffe27a", 28)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click(() => {
+            exec("open", [f.qzoneUrl]).catch(() => {});
+            setShared("hualun.cardInside", false);
+            if (overlayId) closeOverlay(overlayId);
+          })
+          .child(div().relative().text_size(11.5).font_bold().text_color("#7a3d00").child(f.qzoneLabel || "★ 我的 QQ 空间"))
+          .child(div().relative().text_size(11).text_color("#9a5a00").child("进入 ↗")))));
+  }
+
+  commitGroupEdit(cx) {
+    const mode = this.groupEditMode;
+    if (!mode) return;
+    const next = this.groupNameIn.value().trim();
+    if (!next) { this.groupEditMode = null; cx.notify(); return; }
+    this.groupEditMode = null;
+    this.groupNameIn.set_value("");
+    this.saveFriendsData((data) => {
+      if (mode.kind === "new") {
+        if (!data.groups.includes(next)) data.groups.push(next);
+        return `已新建分类「${next}」`;
+      }
+      const old = mode.oldName;
+      if (next === old) return false;
+      data.groups = [...new Set(data.groups.map((g) => (g === old ? next : g)))];
+      data.friends = data.friends.map((f) => (f.group === old ? { ...f, group: next } : f));
+      return `已重命名分类「${old}」→「${next}」`;
+    }, cx);
+  }
+
+  deleteGroup(name, cx) {
+    if ((this.friendsData?.groups ?? []).length <= 1) return notify({ title: "至少保留 1 个好友分类哦", level: "warning" });
+    this.saveFriendsData((data) => {
+      if (data.groups.length <= 1) { notify({ title: "至少保留 1 个好友分类哦", level: "warning" }); return false; }
+      data.groups = data.groups.filter((g) => g !== name);
+      const fallback = data.groups[0];
+      let moved = 0;
+      data.friends = data.friends.map((f) => {
+        if ((f.group || fallback) === name) { moved++; return { ...f, group: fallback }; }
+        return f;
+      });
+      return moved ? `已删分类「${name}」，${moved} 位好友移至「${fallback}」` : `已删除分类「${name}」`;
+    }, cx);
+  }
+
+
+  // QQ 皮肤：左侧「好友列表」视图（按分类分组展示固定身份 Agent，支持新建/改名/删除分类与编辑好友）
+  friendsView(t, cx) {
+    const data = this.friendsData ?? { groups: ["★我的AI小伙伴灬"], friends: [] };
+    const groups = [...data.groups];
+    for (const f of data.friends) if (f.group && !groups.includes(f.group)) groups.push(f.group);
+    const items = [];
+    for (const g of groups) {
+      const gid = `fgrp-${g}`;
+      const members = data.friends.filter((f) => (f.group || "★我的AI小伙伴灬") === g);
+      // 默认有好友的分类展开、空分类合起；用户在当前页签手动点开/合上时按手动状态走。
+      const hasNew = members.some((f) => this.freshFriends?.has(f.id));
+      const open = hasNew || (this.friendGroupOpen.has(gid) ? this.friendGroupOpen.get(gid) : members.length > 0);
+      items.push(gloss(h_flex().id(gid).mt(8).mb(2).px(6).h(24).flex_none().gap(4).items_center().rounded(2)
+        .border_1().border_color(skc("#a6c9e8")), skc("#e1f0fc"), skc("#cce4f8"), 24)
+        .text_size(11.5).font_bold().text_color(skc("#174370")).cursor_pointer()
+        .on_click((_e, cx) => { this.friendGroupOpen.set(gid, !open); cx.notify(); })
+        .child(div().relative().min_w(0).truncate().child(`${open ? "▼" : "▶"} ${g}`))
+        .child(div().relative().font_normal().text_size(10.5).text_color(skc("#3a5f86")).child(`[${members.length}]`))
+        .child(div().flex_1())
+        .child(div().id(`fgrp-ren-${g}`).relative().px(4).h(17).flex().items_center().rounded(2).cursor_pointer()
+          .text_size(10.5).font_normal().text_color(skc("#3a5f86")).hover((s) => s.bg(skc("#ffffff")).text_color(skc("#14365a")))
+          .tooltip("重命名此分类")
+          .on_click((_e, cx) => { cx.stop_propagation(); this.startRenameGroup(g, cx); }).child("✎"))
+        .when(groups.length > 1, (el) => el.child(div().id(`fgrp-del-${g}`).relative().px(4).h(17).flex().items_center().rounded(2).cursor_pointer()
+          .text_size(11).font_normal().text_color(skc("#5b7898")).hover((s) => s.bg("#fee2e2").text_color("#dc2626"))
+          .tooltip("删除此分类（里面的好友会自动保留并移到首个分类）")
+          .on_click((_e, cx) => { cx.stop_propagation(); this.deleteGroup(g, cx); }).child("×"))));
+      if (!open) continue;
+      if (!members.length) {
+        items.push(div().px(10).py(4).text_size(11).text_color(skc("#6f8aa4")).child("（这个分类里还没有好友）"));
+        continue;
+      }
+      for (const f of members) {
+        const meta = this.friendCardMeta(f);
+        const rowIdx = items.length;
+        const isNew = this.freshFriends?.has(f.id);
+        items.push(h_flex().id(`fr-${f.id}`).px(7).py(5).gap(8).rounded(3).items_center().cursor_pointer()
+          .when(isNew, (el) => el.bg("#fff3c4").border_1().border_color("#e0a53a"))
+          .hover((s) => s.bg(skc("#dbeeff")))
+          .on_hover((on, cx) => this.hoverFriendCard(f, rowIdx, on, cx))
+          .on_click((_e, cx) => { this.seeFriend(f.id); this.closeFriendCard(); this.launchFriend(f, cx); })
+          .child(avatar(avaSrc(f.avatar), 30, "#22c55e"))
+          .child(v_flex().flex_1().min_w(0).gap(2)
+            .child(h_flex().gap(5).items_center()
+              .child(div().min_w(0).truncate().text_size(12.5).font_semibold().text_color(skc("#0b2c52")).child(qqName(f.name, f.id)))
+              .when(isNew, (el) => el.child(div().px(4).h(15).flex().items_center().rounded(2).flex_none().bg("#e8452c").text_size(9.5).font_bold().text_color("#ffffff").child("新")))
+              .child((() => {
+                const pv = resolvePv(this.modelsCfg, f.model) ?? (this.modelsCfg?.providers ?? DEFAULT_MODELS_CFG.providers)[0];
+                const style = pv.id === "gemini"
+                  ? { bg: skc("#e8f3ff"), bd: skc("#8abae8"), fg: "#1d5fa3", dot: "#2563eb" }
+                  : pv.id === "codex"
+                    ? { bg: "#ecfdf5", bd: "#86efac", fg: "#166534", dot: "#16a34a" }
+                    : pv.id === "ollama"
+                      ? { bg: "#f3e8ff", bd: "#c4b5fd", fg: "#6b21a8", dot: "#9333ea" }
+                      : { bg: "#fff1e6", bd: "#e5b892", fg: "#9c4a0d", dot: "#ea580c" };
+                return div().px(4).h(15).flex().items_center().gap(3).rounded(2).flex_none()
+                  .bg(style.bg).border_1().border_color(style.bd).text_size(9.5).text_color(style.fg)
+                  .child(div().size(6).rounded(3).bg(style.dot))
+                  .child(pv.label);
+              })()))
+            .child(div().min_w(0).truncate().text_size(11).text_color(skc("#5b7898")).child(meta.sig)))
+          .child(div().id(`fr-ed-${f.id}`).px(5).h(20).flex().items_center().rounded(3).cursor_pointer()
+            .border_1().border_color(skc("#9cc3e6")).bg(skc("#ffffff")).text_size(10.5).text_color(skc("#14365a"))
+            .hover((s) => s.bg("#ffe899").border_color("#c98d1e"))
+            .tooltip("修改昵称、分类、头像与人设")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.seeFriend(f.id); this.closeFriendCard(); this.openFriendDialog(f); })
+            .child("编辑")));
+      }
+    }
+    return v_flex().flex_1().min_h(0)
+      .child(h_flex().px(10).pb(6).gap(5).items_center().justify_between().flex_none()
+        .child(div().text_size(11).font_medium().text_color(skc("#174370")).child(`好友 · ${data.friends.length} 位`))
+        .child(h_flex().gap(4)
+          .child(div().id("qq-add-grp").h(22).px(7).flex().items_center().rounded(3).border_1().border_color(skc("#7aaed8")).bg(skc("#ffffff")).cursor_pointer()
+            .text_size(11).text_color(skc("#14365a")).hover((s) => s.bg(skc("#dbeeff")))
+            .on_click((_e, cx) => this.startAddGroup(cx)).child(this.groupEditMode?.kind === "new" ? "－ 收起" : "+ 分类"))
+          .child(gloss(div().id("qq-add-friend").h(22).px(8).flex().items_center().rounded(3).border_1().border_color(skc("#15569c")).cursor_pointer(), skc("#68b5f7"), skc("#2478cf"), 22)
+            .on_click(() => this.openFriendDialog(null))
+            .child(div().relative().text_size(11).text_color("#ffffff").child("+ 好友")))))
+      .when(Boolean(this.groupEditMode), (el) => el.child(v_flex().mx(8).mb(6).p(6).gap(5).rounded(4).bg(skc("#ffffff")).border_1().border_color(skc("#4b8bc5"))
+        .child(div().text_size(11).font_semibold().text_color(skc("#14365a"))
+          .child(this.groupEditMode.kind === "new" ? "新建好友分类" : `重命名「${this.groupEditMode.oldName}」`))
+        .child(h_flex().gap(4).items_center()
+          .child(div().flex_1().min_w(0).px(5).py(2).rounded(3).border_1().border_color(skc("#9cc3e6")).bg(skc("#f8fbff"))
+            .child(Input.new(this.groupNameIn).w_full().text_size(11.5).text_color(skc("#112233"))))
+          .child(div().id("ge-style").flex_none().px(6).h(22).flex().items_center().rounded(3).cursor_pointer()
+            .border_1().border_color("#c98a12").bg("#fff3b8").text_size(10.5).font_semibold().text_color("#7a3d00")
+            .hover((s) => s.bg("#ffe680"))
+            .tooltip("一键变 2007 非主流分类名，连点切换 8 套风格")
+            .on_click((_e, cx) => this.stylizeGroupName(cx)).child("✨ 非主流")))
+        .child(h_flex().gap(5).justify_end()
+          .child(div().id("ge-no").px(8).h(22).flex().items_center().rounded(3).cursor_pointer().border_1().border_color(skc("#9cc3e6")).bg(skc("#ffffff")).text_size(11).text_color(skc("#5b7898"))
+            .on_click((_e, cx) => { this.groupEditMode = null; cx.notify(); }).child("取消"))
+          .child(div().id("ge-ok").px(10).h(22).flex().items_center().rounded(3).cursor_pointer().bg(skc("#2475c9")).text_size(11).text_color("#ffffff")
+            .on_click((_e, cx) => this.commitGroupEdit(cx)).child("确定")))))
+      .child(v_flex().id("fr-list").flex_1().min_h(0).px(8).overflow_y_scrollbar().children(items));
+  }
+
+  // 闲了一天以上、没置顶、没在看的对话：点「清理」才关，不会自动关。
+  stale(list, now) {
+    return list.filter((a) => (a.status === "idle" || a.status === "done") && !a.pinned && !a.focused && now - this.since(a) > 86400000);
+  }
+
+  // 一个标签里全是要关的就关标签，否则只关那个窗格；Space 里只剩要关的标签和没用过的空命令行时，整个 Space 一起关。
+  closeStale(list) {
+    const tabs = new Map();
+    for (const a of agents()) (tabs.get(a.tab) ?? tabs.set(a.tab, []).get(a.tab)).push(a.address);
+    const gone = new Set(list.map((a) => a.address));
+    const tabsBySpace = new Map(spaces().map((sp) => [sp.id, sp.tabs.map((x) => x.id)]));
+    const doneTabs = new Set();
+    // 从没输入过命令的空命令行标签（比如建 Space 时自带的那个）：不挡着整个 Space 关掉。
+    const turns = new Map(terminals().map((x) => [x.address, x.turn]));
+    const blank = new Set();
+    const tabPanes = new Map();
+    for (const p of panes()) (tabPanes.get(p.tab) ?? tabPanes.set(p.tab, []).get(p.tab)).push(p);
+    for (const [id, ps] of tabPanes) if (ps.every((p) => p.terminal && p.status == null && turns.get(p.terminal) === 0)) blank.add(id);
+    for (const a of list) {
+      if (doneTabs.has(a.tab)) continue;
+      if ((tabs.get(a.tab) ?? []).every((x) => gone.has(x))) {
+        doneTabs.add(a.tab);
+        const siblings = tabsBySpace.get(a.space) ?? [];
+        if (siblings.length && siblings.every((id) => doneTabs.has(id) || blank.has(id))) run("space.close", { id: a.space, confirmed: true });
+        else run("tab.close", { id: a.tab, confirmed: true });
+      } else run("pane.close", { pane: a.pane });
+    }
+  }
+
+  // 这个助手最新的一条进度条（没有就不显示）。
+  progress(t, a) {
+    const s = (this.data?.sessions ?? []).find((x) => x.terminal === a.address);
+    const plans = s?.plans ?? [];
+    const open = plans.filter((p) => p.state !== "done");
+    const p = open[open.length - 1] ?? plans[plans.length - 1];
+    if (!p) return null;
+    const pct = p.total ? p.done / p.total : 0;
+    const color = p.state === "done" ? t.done : (t[a.status] ?? t.dim);
+    const line = p.note || (p.state !== "done" && p.active);
+    return v_flex().id(`prog-${a.address}`).pl(33).pr(8).pb(6).gap(3).text_size(11.5)
+      .cursor_pointer()
+      .on_click(() => run("pane.focus", { pane: a.pane }))
+      .child(h_flex().gap(6).items_center()
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(p.title))
+        .child(div().flex_none().text_color(t.dim).child(`${p.done}/${p.total}`)))
+      .child(div().h(3).rounded(2).bg(t.border)
+        .child(div().h_full().rounded(2).w(`${Math.round(pct * 100)}%`).bg(color)))
+      .when(Boolean(line), (el) => el.child(div().truncate().text_size(11).text_color(p.note ? t.blocked : t.dim).child(line)));
+  }
+
+  // Stamps agents whose state changed. Done and idle count as one: looking at a
+  // finished agent turns done into idle, and looking isn't the agent doing anything.
+  track(list, now) {
+    let dirty = false;
+    for (const a of list) {
+      const s = a.status === "done" ? "idle" : a.status;
+      if (this.changed[a.address]?.s === s) continue;
+      this.changed[a.address] = { s, at: now };
+      dirty = true;
+    }
+    if (!dirty) return;
+    // Gone and old: the list alone is empty right after a start.
+    const listed = new Set(list.map((a) => a.address));
+    for (const [k, c] of Object.entries(this.changed)) if (!listed.has(k) && now - c.at > 30 * 86400000) delete this.changed[k];
+    localStorage.setItem("changed", JSON.stringify(this.changed));
+  }
+
+  // Keep offline pins until their terminal returns, and keep each pending until
+  // core echoes the label so a failed write doesn't erase the old pin.
+  migratePins(all) {
+    const listed = new Map(all.filter((t) => t.state === "live").map((t) => [t.address, t]));
+    const pending = this.pendingPins.filter((address) => {
+      const terminal = listed.get(address);
+      if (!terminal) return true;
+      if (terminal.labels?.["herdr.pinned"]) return false;
+      if (!this.migratingPins.has(address)) {
+        this.migratingPins.add(address);
+        run("terminal.pin", { terminal: address, pinned: true });
+      }
+      return true;
+    });
+    if (pending.length === this.pendingPins.length) return;
+    this.pendingPins = pending;
+    if (pending.length) localStorage.setItem("pins", JSON.stringify(pending));
+    else localStorage.removeItem("pins");
+  }
+
+  since(a) {
+    return this.changed[a.address]?.at ?? 0;
+  }
+
+  markSeenDone(addr, stamp) {
+    if (!addr || this.seenDone.get(addr) === stamp) return;
+    this.seenDone.set(addr, stamp);
+    // 同步清理已超过 30 天不在 changed 里的旧地址，避免 localStorage 无限膨胀。
+    for (const k of this.seenDone.keys()) if (!(k in this.changed)) this.seenDone.delete(k);
+    try { localStorage.setItem("seenDone", JSON.stringify(Object.fromEntries(this.seenDone))); } catch {}
+  }
+
+  // 先轮等你拍板的，再轮待验收的；从当前看的那个往后找，到底再从头。
+  nextPending() {
+    const list = agents();
+    const pend = [...list.filter((a) => a.status === "blocked"), ...list.filter((a) => a.status === "done")];
+    if (!pend.length) return notify({ title: "没有等你处理的对话" });
+    const cur = pend.findIndex((a) => a.focused);
+    const a = pend[(cur + 1) % pend.length];
+    run("pane.focus", { pane: a.pane });
+  }
+
+  // 快速拍板：读等你拍板那个对话的屏幕，找「1. xxx / 2. xxx」这样的选项菜单。
+  readChoice(a, cx) {
+    const now = Date.now();
+    // 已经读到菜单就 8 秒复查一次，还没读到就 2.5 秒一次。
+    const gap = this.choice?.addr === a.address ? 8000 : 2500;
+    if (this.choiceBusy || (this.choiceLast === a.address && now - this.choiceAt < gap)) return;
+    this.choiceLast = a.address;
+    this.choiceBusy = true;
+    this.choiceAt = now;
+    cx.spawn(async (cx) => {
+      let next = null;
+      try {
+        const r = await exec("hc", ["read", a.address], { timeout: 5000 });
+        const lines = (r.stdout ?? "").split("\n").slice(-50);
+        const { items, cur, menuStart, title } = parseMenu(lines);  // 有编号、没编号的菜单都认（同 pick 用的同一套）
+        if (items.length >= 2) {
+          // 从菜单上方提取「到底在让你拍板什么」（命令/文件/警告/问题），展示在拍板条中间。
+          const above = menuStart > 0 ? lines.slice(0, menuStart) : [];
+          let sepIdx = -1;
+          for (let i = above.length - 1; i >= 0; i--) {
+            if (/^\s*[─━═]{10,}\s*$/.test(above[i])) { sepIdx = i; break; }
+          }
+          const block = (sepIdx >= 0 ? above.slice(sepIdx + 1) : above.slice(-14))
+            .map((l) => l.replace(/^\s*[│┃]\s?/, "").trim())
+            .filter((l) => l && !/^[─━═╌┄┈\-_=]{6,}$/.test(l) && !/will automatically block this request/i.test(l) && !/^Tip:/i.test(l) && !/^Esc to cancel/i.test(l));
+          const meaningful = block.filter((l) => !/^Do you want to proceed\??$/i.test(l));
+          const picked = meaningful.length ? meaningful : block;
+          // 优先抓：前 2 行标题/说明 + 若有危险提示（Dangerous/Warning/⚠）一并拼出
+          // 第一行常是英文类型名（Bash command 等），翻成大白话；具体命令/路径是代码，放进悬停详情不占地方。
+          const kind = [[/^bash command/i, "要运行一条命令"], [/^(edit|update) file/i, "要修改文件"], [/^(create|write) file/i, "要新建文件"],
+            [/^read file/i, "要读取文件"], [/^(fetch|web ?fetch)/i, "要打开网页"], [/^web ?search/i, "要上网搜索"], [/^(mcp|tool use)/i, "要使用工具"]];
+          const zhKind = (l) => { const k = kind.find(([re]) => re.test(l)); return k ? k[1] : null; };
+          const isCode = (l) => /^[$>]|[|&;<>]|^(cd|ls|rm|mv|cp|echo|git|npm|node|python3?|curl|cat|mkdir|touch|hc|herdr-app)\b|^[~\/.]?[\w.-]*\//.test(l);
+          const first = zhKind(picked[0] ?? "");
+          const rest = (first ? picked.slice(1) : picked).filter((l) => !isCode(l));
+          const head = [...(first ? [first] : []), ...rest.slice(0, first ? 1 : 2)];
+          const warn = picked.slice(2).find((l) => /⚠|dangerous|warning|风险|危险|删除|rm\s/i.test(l));
+          const sumParts = [...head, ...(warn ? [warn] : [])];
+          const summary = title || sumParts.join(" · ").slice(0, 140) || "请查看终端详情后拍板";
+          const detail = picked.join("\n").slice(0, 600);
+          const its = items.slice(0, 9);
+          // 10 分钟代选：只认标了「推荐」的选项；同一道题重读时保留最早出现的时间。
+          const rec = its.find((x) => /推荐|recommended/i.test(x.label))?.n ?? 0;
+          const same = this.choice?.addr === a.address && JSON.stringify(this.choice.items) === JSON.stringify(its);
+          const since = same ? this.choice.since : Date.now();
+          // 多选题（选项带 [ ] / [✔]）：点一项只是打勾，卡片不收；另给「下一题」按钮
+          const multi = its.some((x) => CHECK_RE.test(x.label));
+          next = { addr: a.address, items: its, cur: cur || 1, summary, detail, rec: multi ? 0 : rec, since, deadline: since + AUTO_PICK_MS, multi };
+        }
+      } catch {}
+      this.choiceBusy = false;
+      // 记下「这个对话屏幕上没菜单」，下一轮先跳过它；没读到菜单时只清属于它自己的卡
+      this.noMenuAt ??= new Map();
+      if (next) this.noMenuAt.delete(a.address);
+      else this.noMenuAt.set(a.address, Date.now());
+      if (!next && this.choice && this.choice.addr !== a.address) { cx.notify(); return; }
+      if (JSON.stringify(next) !== JSON.stringify(this.choice)) { this.choice = next; cx.notify(); }
+    });
+  }
+
+  // 用方向键移到第 n 项再回车，不依赖程序是否支持直接按数字。
+  // 按键前先确认它还在等拍板、选项没变，并现读一次光标位置（旧屏幕最多是 8 秒前的，光标可能被挪过）。
+  pick(n) {
+    const c = this.choice;
+    if (!c) return;
+    const want = c.items.find((x) => x.n === n)?.label;
+    const toggle = c.multi && CHECK_RE.test(want ?? "");
+    if (toggle) {
+      // 打勾不收卡片：先在卡片上把勾翻过来，1 秒后按屏幕重读一次
+      this.choice = { ...c, cur: n, items: c.items.map((x) => (x.n === n ? { ...x, label: flipCheck(x.label) } : x)) };
+      this.choiceAt = Date.now() - 7000;
+    } else {
+      this.choice = null;
+      this.choiceAt = Date.now() + 3000;   // 刚选完别马上又读到旧菜单
+    }
+    (async () => {
+      try {
+        const g = JSON.parse((await exec("hc", ["get", c.addr, "--json"])).stdout);
+        const st = String(g.status?.state ?? g.status ?? "").toLowerCase();
+        if (st !== "blocked") return notify({ title: "它已经不在等你拍板了，这次没按键" });
+        const r = await exec("hc", ["read", c.addr], { timeout: 5000 });
+        const now = parseMenu((r.stdout ?? "").split("\n").slice(-50));
+        const hit = now.items.find((x) => x.n === n);
+        if (!hit || hit.label !== want) return notify({ title: "卡片上的选项变了，这次没按键，再看一眼卡片", level: "warning" });
+        if (hit.key) { await exec("hc", ["keys", c.addr, hit.key]); return; }
+        const d = n - (now.cur || 1);
+        const keys = [...Array(Math.abs(d)).fill(d > 0 ? "down" : "up"), "enter"];
+        await exec("hc", ["keys", c.addr, ...keys]);
+      } catch {
+        notify({ title: "没按成，去终端看看", level: "warning" });
+      }
+    })();
+  }
+
+  choiceBar(t, a) {
+    const c = this.choice;
+    return v_flex().mx(8).mb(8).p(8).gap(6).rounded(10).flex_none()
+      .bg(t.blocked + "14").border_1().border_color(t.blocked + "55")
+      .child(h_flex().gap(6).items_center().text_size(11.5)
+        .child(div().font_semibold().text_color(t.blocked).child("等你拍板"))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(a.space_name || a.name || a.address)))
+      .children(c.items.map((x) => h_flex().id(`pick-${x.n}`).min_h(26).px(8).gap(8).rounded(7).items_center()
+        .cursor_pointer().bg(x.n === c.cur ? t.raised : t.background).hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.pick(x.n); cx.notify(); })
+        .child(div().flex_none().text_size(10.5).text_color(t.dim).child(x.n <= 3 ? `⌘${x.n}` : `${x.n}`))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(x.label))));
+  }
+
+  // 右边聊天窗跟着左边走：离开群、切到某个对话。
+  leaveGroup() {
+    setShared("hualun.group", null);
+    setShared("hualun.chatTarget", null);
+  }
+  showChat(addr) {
+    if (!addr) return;
+    if (shared("hualun.group")?.parent) this.lastGroup = shared("hualun.group").parent;
+    this.leaveGroup();
+    run("pane.focus", { terminal: addr });
+    if (isQQ()) run("layout.select", { stack: "main-stack", child: "chat" });
+  }
+  openGroup(g) {
+    if (!g) return;
+    const cur = shared("hualun.chatViewAddr");
+    if (!shared("hualun.group")?.parent && cur) this.lastSolo = cur;
+    this.lastGroup = g.parent;
+    run("pane.focus", { pane: g.parentPane });
+    setShared("hualun.chatTarget", null);
+    setShared("hualun.group", { parent: g.parent, parentName: g.parentName, name: g.name, desc: g.desc || "", mode: g.mode || "", members: g.members });
+    run("layout.select", { stack: "main-stack", child: "chat" });
+  }
+  // 自己点「新对话」后 20 秒内冒出来的新顶层对话，右边自动切过去。
+  expectNew() { this.leaveGroup(); this.followNewAt = Date.now(); }
+
+  setFilter(id) {
+    this.filter = id;
+    try { id ? localStorage.setItem("filter", id) : localStorage.removeItem("filter"); } catch {}
+    if (id) run("space.select", { id });
+    // 点项目：右边切到这个项目里最近动过的对话（点「全部」不动）
+    if (id) {
+      const inSp = agents().filter((a) => a.space === id).sort((x, y) => y.seq - x.seq);
+      const pick = inSp.find((a) => a.status === "blocked") ?? inSp[0];
+      if (pick) this.showChat(pick.address);
+      else this.leaveGroup();
+    }
+  }
+
+  // 新对话：最近用过的项目（hualun-desk.json），按所选大模型 + 版本 + 等级开对话。
+  currentProvider() {
+    const ps = this.modelsCfg?.providers ?? DEFAULT_MODELS_CFG.providers;
+    return ps.find((x) => x.id === this.newWith) ?? resolvePv(this.modelsCfg, "") ?? ps[0];
+  }
+
+  selectProvider(pid) {
+    this.newWith = pid;
+    const pv = this.currentProvider();
+    this.newModel = pv.defaultModel ?? "";
+    this.newLevel = pv.defaultLevel ?? "";
+    try {
+      localStorage.setItem("newWith", this.newWith);
+      localStorage.setItem("newModel", this.newModel);
+      localStorage.setItem("newLevel", this.newLevel);
+    } catch {}
+  }
+
+  openProject(p) {
+    const pv = this.currentProvider();
+    const sub = this.newModel || pv.defaultModel || "";
+    const lv = pv.levels?.length ? (this.newLevel || pv.defaultLevel || "medium") : "";
+    let argv;
+    try { argv = buildLaunchArgv(this.modelsCfg, pv.id, sub, lv); }
+    catch (e) { notify({ title: "新对话没开起来", body: String(e?.message ?? e), level: "warning" }); return; }
+    const sp = spaces().find((x) => x.name === p.name);
+    this.expectNew();
+    writePersona(argv).finally(() => trustDir(argv[0], p.cwd)).finally(() => {
+      if (sp) run("tab.new", { space: sp.id, folder: p.cwd, argv });
+      else run("space.new", { name: p.name, folder: p.cwd, argv });
+    });
+    this.showNew = false;
+  }
+
+  // 新项目：弹出系统的选文件夹窗口，选好就以文件夹名建一个新项目并开对话。
+  newFolder(cx) {
+    cx.spawn(async (cx) => {
+      const folder = await pickFolder({ prompt: "在这里开对话" });
+      if (!folder) return;
+      this.openProject({ name: folder.replace(/\/$/, "").split("/").pop(), cwd: folder });
+      cx.notify();
+    });
+  }
+
+  // 顶部项目筛选标签：全部 + 每个 Space（带项目色和等你数）+ 新对话。
+  // 原子写入（先写临时文件再 mv），免得空壳清理那边读到写了一半的空文件
+  // 保存排队：同一个文件一次只写一份，写的时候取「当时最新」的内容，旧快照不会后到覆盖新的；
+  // 已经有一次在排队就不再重复排。没读成功（broken / 还没读完）绝不写。写失败提示一次（10 分钟内不重复）。
+  queueSave(key, path, rows) {
+    this.saveQ ??= {};
+    const q = (this.saveQ[key] ??= { chain: Promise.resolve(), queued: false, warnedAt: 0 });
+    if (q.queued) return;
+    q.queued = true;
+    q.chain = q.chain.then(async () => {
+      q.queued = false;
+      try { await atomicWrite(path, JSON.stringify(rows().map(({ ask, reply, peeked, ...z }) => z))); }
+      catch (e) {
+        if (Date.now() - q.warnedAt > 600e3) { q.warnedAt = Date.now(); notify({ title: `${path.split("/").pop()} 没存上`, body: String(e?.message ?? e).slice(0, 120), level: "warning" }); }
+      }
+    });
+  }
+
+  saveSleep() { if (this.sleepReady && !this.sleepBroken) this.queueSave("sleep", this.sleepFile, () => this.sleeping); }
+
+  saveArchive() { if (this.archiveReady && !this.archiveBroken) this.queueSave("archive", this.archiveFile, () => this.archived); }
+
+  archive(z) {
+    if (!z?.session) return;
+    this.archived = [{ ...z, at: Date.now() }, ...this.archived.filter((x) => x.session !== z.session)].slice(0, 60);
+    this.saveArchive();
+  }
+
+  sleepIdle(cx) {
+    if (!this.sleepReady) return;   // 清单还没读完，不动（防止覆盖）
+    const IDLE = 2 * 3600e3;
+    const kids = new Set(terminals().filter((k) => k.state === "live" && k.parent).map((k) => k.parent));
+    if (this.sleepBusy) return;   // 上一轮还没跑完（⌘ 手动休眠和定时器撞上），不重复跑
+    this.sleepBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+      for (const a of agents()) {
+        if (!/claude/i.test(a.program?.key ?? "") || !["idle", "done"].includes(a.status)) continue;
+        // 「正在看」包括聊天视图里开着的那个（聊天视图里 focused().terminal 是空的）
+        if (viewingAddrs().has(a.address) || a.pinned || kids.has(a.address) || a.address.includes("/")) continue;
+        if (this.sleeping.some((z) => z.address === a.address)) continue;
+        let g;
+        try { g = JSON.parse((await exec("hc", ["get", a.address, "--json"])).stdout); } catch { continue; }
+        const sid = g.turn ? g.labels?.["revive.session"] : null;
+        if ((!sid && g.turn) || !g.status_ms || Date.now() - g.status_ms < IDLE || !["idle", "done"].includes(g.status?.state ?? g.status)) continue;
+        const tb = spaces().flatMap((x) => x.tabs).find((x) => x.id === a.tab);
+        this.sleeping.push({ address: a.address, tab: a.tab, session: sid, cwd: g.labels["revive.cwd"] ?? g.cwd,
+          ds: (g.argv ?? []).some((w) => /(^|\/)deepseek-code$/.test(String(w))) || undefined,
+          flags: JSON.parse(g.labels["revive.flags"] ?? "[]"), title: (tb?.named ? tb.name : String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "新对话", space: a.space_name, space_id: a.space, at: Date.now() });
+        this.saveSleep();
+        // 发 /exit 前再确认一次：这几秒里它要是刚开始干活（比如收到子对话回报）就不发，免得 /exit 排队把刚干完的活关掉。
+        // hc 的 --if 只认 idle/working，「done」也算空闲，所以这里自己现查。
+        let ok = false;
+        try {
+          const g2 = JSON.parse((await exec("hc", ["get", a.address, "--json"])).stdout);
+          const st2 = String(g2.status?.state ?? g2.status ?? "").toLowerCase();
+          if (["idle", "done"].includes(st2) && !viewingAddrs().has(a.address)) {
+            const r = await exec("hc", ["send", a.address, "/exit"]);
+            ok = r.code === 0;
+          }
+        } catch {}
+        if (!ok) {
+          this.sleeping = this.sleeping.filter((z) => z.address !== a.address);
+          this.saveSleep();
+        }
+      }
+      } finally {
+        this.sleepBusy = false;
+      }
+      cx.notify();
+    });
+  }
+
+  wake(z, cx) {
+    this.expectNew();
+    this.waking.set(z.address, Date.now());
+    // DeepSeek 对话要用 deepseek-code 接回，不然会悄悄换成正牌 Claude（会话也在另一套配置目录里，接不上）
+    const argv = [z.ds ? "deepseek-code" : "claude", ...(z.flags ?? []), ...(z.session ? ["--resume", z.session] : [])];
+    const live = terminals().find((k) => k.address === z.address && k.state === "live");
+    if (live) { exec("hc", ["send", z.address, argv.map((w) => (/^[\w./=-]+$/.test(w) ? w : `'${w.replace(/'/g, "'\\''")}'`)).join(" ")]); run("pane.focus", { terminal: z.address }); }
+    else run("tab.new", { space: spaces().some((x) => x.id === z.space_id) ? z.space_id : undefined, folder: z.cwd, argv, name: z.title });
+    this.sleeping = this.sleeping.filter((x) => x !== z);
+    this.saveSleep();
+    if (this.archived.some((x) => x.session && x.session === z.session)) { this.archived = this.archived.filter((x) => x.session !== z.session); this.saveArchive(); }
+    cx.notify();
+  }
+
+  // 休眠对话的最后一来一回：从 Claude 的对话记录里读，不用唤醒就知道聊到哪。
+  peekSleep(z, cx) {
+    if (z.peeked || !z.session) { z.peeked = true; return; }
+    z.peeked = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("/bin/sh", ["-c", 'tail -n 300 "$(ls "$HOME"/$2/projects/*/"$1".jsonl 2>/dev/null | head -1)"', "sh", z.session, z.ds ? ".claude-deepseek" : ".claude"]);
+        const text = r.stdout;
+        const say = (m) => typeof m === "string" ? m : (m ?? []).filter((c) => c.type === "text").map((c) => c.text).join(" ");
+        for (const line of (text ?? "").trim().split("\n").reverse()) {
+          let e; try { e = JSON.parse(line); } catch { continue; }
+          const t = say(e.message?.content).replace(/<[^>]+>[^<]*<\/[^>]+>/g, "").replace(/\s+/g, " ").trim();
+          if (!t) continue;
+          if (e.type === "assistant" && !z.reply) z.reply = t;
+          if (e.type === "user" && !e.isMeta && !z.ask && !t.startsWith("/")) z.ask = t;
+          if (z.ask && z.reply) break;
+        }
+      } catch {}
+      cx.notify();
+    });
+  }
+
+  visibleSleeping() {
+    // 已经醒着的（地址上又跑着 Claude）自动移出休眠区。
+    const awake = new Set(agents().filter((a) => /claude/i.test(a.program?.key ?? "")).map((a) => a.address));
+    // 刚放进休眠的 3 分钟内不算「醒着」：/exit 要一两秒才生效，这期间它还显示在跑 Claude，以前会被当成醒了踢出休眠区，接着整条对话就丢了。
+    const isAwake = (z) => awake.has(z.address) && Date.now() - (z.at ?? 0) > 180000;
+    if (this.sleepReady && this.sleeping.some(isAwake)) { this.sleeping = this.sleeping.filter((z) => !isAwake(z)); this.saveSleep(); }
+    if (!this.filter) return this.sleeping;
+    const sp = spaces().find((s) => s.id === this.filter);
+    return this.sleeping.filter((z) => z.space_id === this.filter || (sp && z.space === sp.name));
+  }
+
+  // 点黄条：用默认大模型开一个新对话去收拾没收尾的工作台。做没做完它判断不了，只负责查清楚、讲给用户、按用户选的办。
+  tidyWorktrees(wt) {
+    const list = wt.map((x, i) => `${i + 1}. 工作台 ${x.path}（主项目 ${x.repo}，分支 ${x.branch}，${x.state}，${Math.floor(x.idle_days)} 天没动）`).join("\n");
+    const task = [
+      "【收拾没收尾的工作台】下面这些 git 工作台（worktree）没合并、也没有对话在用：",
+      list,
+      "",
+      `每个按这几步来，做没做完你自己判断不了，一律让${PCALL}定：`,
+      "1. 找当初在这里干活的对话：你的工具如果存聊天记录（比如 Claude Code 在 ~/.claude/projects/ 下，文件夹名是工作台路径把 / 和非字母数字换成 -），读最后几轮，弄清它当时在做什么、做到哪、有没有说做完。找不到就说找不到。",
+      "2. 看改动：git -C <工作台> log --oneline <主项目当前分支>..HEAD、git -C <工作台> status，用大白话说改了什么。",
+      `3. 每个工作台问${PCALL}一道选择题（有选择题弹窗就用弹窗），选项：合并进主项目 / 接着做（在原工作台里把原对话叫回来，找不到原对话就开新对话接着做）/ 丢掉（工作台放废纸篓、删分支）/ 先留着。只有确定做完了的，才在「合并」后面写（推荐）；做了一半或说不清的，不写推荐。`,
+      `4. 按${PCALL}选的办；合并撞车先问${PCALL}。办完跑一遍 ~/.local/bin/herdr-worktree-check，确认清干净了，一句话说结果，提醒可以关掉这个对话。`,
+      "说人话，别贴长日志。",
+    ].join("\n");
+    const pv = this.currentProvider();
+    let argv;
+    try { argv = buildLaunchArgv(this.modelsCfg, pv.id, pv.defaultModel ?? "", null); }
+    catch (e) { notify({ title: "收拾工作台的对话没开起来", body: String(e?.message ?? e), level: "warning" }); return; }
+    const repo = wt[0]?.repo;
+    const sp = spaces().find((x) => repo && (repo === x.folder || repo.endsWith("/" + x.name)));
+    this.expectNew();
+    writePersona(argv).finally(() => run("tab.new", { space: sp?.id, folder: repo, argv, task, name: "收拾工作台" }));
+  }
+
+  sleepRows(t, items = this.visibleSleeping()) {
+    // 没收尾的工作台：常驻一条，收拾干净（下次巡检不再报）就自己消失
+    const wt = this.wtRemind ?? [];
+    const wtBar = wt.length ? [h_flex().id("wt-remind").mx(8).mt(8).px(8).py(5).gap(6).rounded(6).items_center()
+      .bg("#fff3c4").border_1().border_color("#d69d2c").text_size(11.5).text_color("#7a3d00")
+      .cursor_pointer().hover((s) => s.opacity(0.85))
+      .tooltip(wt.map((x) => `${String(x.path).replace(home(), "~")}\n分支 ${x.branch} · ${x.state} · ${Math.floor(x.idle_days)} 天没动`).join("\n\n") + "\n\n点一下：开个对话查清楚每个做到哪了，再让你选合并 / 接着做 / 丢掉")
+      .on_click((_e, cx) => { this.tidyWorktrees(wt); cx.notify(); })
+      .child(`🧹 ${wt.length} 个工作台没收尾 · 点我收拾`)] : [];
+    const arch = this.archived ?? [];
+    if (!items.length && !arch.length) return wtBar;
+    const ago = (ms) => { const m = Math.round((Date.now() - ms) / 60000); return m < 60 ? `${m}分钟前` : m < 1440 ? `${Math.round(m / 60)}小时前` : `${Math.round(m / 1440)}天前`; };
+    const head = h_flex().px(8).pt(10).pb(4).gap(8).items_center().text_size(11.5).text_color(t.dim)
+      .child(div().flex_1().child(`休眠 ${items.length}`))
+      .when(arch.length > 0, (el) => el.child(div().id("zz-arch").cursor_pointer().hover((s) => s.text_color(t.foreground))
+        .tooltip("收起来的对话都在这，点开还能接着聊")
+        .on_click((_e, cx) => { this.showArchive = !this.showArchive; cx.notify(); })
+        .child(`归档 ${arch.length} ${this.showArchive ? "▾" : "▸"}`)));
+    const archRows = this.showArchive ? arch.map((z, i) => {
+      this.peekSleep(z, this.cx0);
+      const tip = [z.ask && `你最后说：${z.ask.slice(0, 160)}`, z.reply && `它最后答：${z.reply.slice(0, 240)}`].filter(Boolean).join("\n\n") || "还没聊过";
+      return h_flex().id(`za-${i}`).py(4).px(8).gap(8).rounded(8).items_start().cursor_pointer()
+        .hover((s) => s.bg(t.hover)).tooltip(`${tip}\n\n（点一下接着聊）`)
+        .on_click((_e, cx) => this.wake(z, cx))
+        .child(div().pt(1).text_size(11).text_color(t.dim).child("🗄"))
+        .child(v_flex().flex_1().min_w(0).gap(1)
+          .child(div().truncate().text_size(12).text_color(t.muted).child(z.title || "已归档的对话"))
+          .when(Boolean(z.reply || z.ask), (el) => el.child(div().truncate().text_size(11).text_color(t.dim).child(z.reply || z.ask)))
+          .child(div().truncate().text_size(10.5).text_color(t.dim).child(`${z.space ?? "未知项目"} · ${ago(z.at)}收起的`)));
+    }) : [];
+    return [...wtBar, head, ...archRows,
+      ...items.map((z, i) => {
+        this.peekSleep(z, this.cx0);
+        const tip = [z.ask && `你最后说：${z.ask.slice(0, 160)}`, z.reply && `它最后答：${z.reply.slice(0, 240)}`].filter(Boolean).join("\n\n") || "还没聊过";
+        return h_flex().id(`zz-${z.address || i}`).py(5).px(8).gap(8).rounded(8).items_start().cursor_pointer()
+          .hover((s) => s.bg(t.hover)).tooltip(`${tip}\n\n（点一下唤醒）`)
+          .on_click((_e, cx) => this.wake(z, cx))
+          .child(div().pt(1).text_size(12).text_color(t.dim).child("☾"))
+          .child(v_flex().flex_1().min_w(0).gap(1)
+            .child(div().truncate().text_size(12.5).text_color(t.muted).child(z.title))
+            .when(Boolean(z.reply || z.ask), (el) => el.child(div().truncate().text_size(11).text_color(t.dim).child(z.reply || z.ask)))
+            .child(div().truncate().text_size(10.5).text_color(t.dim).child(`${z.space ?? ""} · ${ago(z.at)}睡的`)))
+          .child(div().id(`zx-${z.address || i}`).flex_none().size(18).flex().items_center().justify_center().rounded(4)
+            .text_size(12.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg("#fee2e2").text_color("#dc2626"))
+            .tooltip("不用了，归档（记录还在，点「归档」能找回）")
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.archive(z);
+              this.sleeping = this.sleeping.filter((x) => x !== z);
+              this.saveSleep();
+              cx.notify();
+            })
+            .child("×"));
+      })];
+  }
+
+  // 会话列表头像：若命中 friends.json 里的好友 Bot，永远锁定用它的专属头像；普通对话按终端号分配。
+  avatarForAgent(a, baseTask, tabName) {
+    const friends = this.friendsData?.friends ?? [];
+    if (friends.length) {
+      const cands = [a.labels?.["qq.nick"], tabName, baseTask, a.title, a.name].map((x) => String(x || "").trim()).filter(Boolean);
+      const hit = friends.find((f) => f?.name && cands.some((c) => c === f.name || c.includes(f.name)));
+      if (hit?.avatar) {
+        return /[/.]/.test(hit.avatar) ? hit.avatar : `mods/hualun-agents/avatars/${hit.avatar}.png`;
+      }
+    }
+    return avatarOf(a.address);
+  }
+
+  // QQ 皮肤：左上角个人资料卡（悬停弹出用户专属迷你资料卡 + QQ 空间直达工作台）。
+  profile(all) {
+    const pal = qqPal();
+    const busy = all.filter((a) => a.status === "working").length;
+    const wait = all.filter((a) => a.status === "blocked").length;
+    const mood = wait ? `${wait} 个在等我拍板` : busy ? "勿扰" : "在线";
+    const me = this.myProfileData();
+    return gloss(h_flex().id("qq-me-card").mx(0).mb(8).px(10).py(9).gap(9).items_center().flex_none().border_b(1).border_color(pal.border).cursor_pointer(), pal.profTop, pal.profBot, 64)
+      .on_hover((on, cx) => this.hoverFriendCard(me, 0, on, cx))
+      .child(div().relative().child(avatar("mods/hualun-agents/avatars/a1.png", 40, "#22c55e")))
+      .child(v_flex().relative().flex_1().gap(2).min_w(0)
+        .child(h_flex().gap(6).items_center()
+          .child(div().text_size(13.5).font_bold().text_color(skc("#0b2c52")).child(CALL))
+          .child(div().text_size(11).child("☀️☀️🌙⭐"))
+          .when(Boolean(me.qzoneUrl), (el) => el.child(div().id("qq-me-qzone").px(4).h(17).flex().items_center().rounded(3).cursor_pointer()
+            .bg("#fff6cc").border_1().border_color("#d69d2c").text_size(10).font_bold().text_color("#7a3d00")
+            .hover((s) => s.bg("#ffe680"))
+            .tooltip("打开我的 QQ 空间")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.closeFriendCard(); exec("open", [me.qzoneUrl]).catch(() => {}); })
+            .child("★空间"))))
+        .child(div().truncate().text_size(11.5).text_color(skc("#0e2d4f")).child(`带 ${all.length} 个 AI 打工中 · ${mood}`)));
+  }
+
+  // 选中项目胶囊时，「新对话」直接开在这个项目里。
+  openHere(sp) {
+    const pv = this.currentProvider();
+    const sub = this.newModel || pv.defaultModel || "";
+    const lv = pv.levels?.length ? (this.newLevel || pv.defaultLevel || "medium") : "";
+    let argv;
+    try { argv = buildLaunchArgv(this.modelsCfg, pv.id, sub, lv); }
+    catch (e) { notify({ title: "新对话没开起来", body: String(e?.message ?? e), level: "warning" }); return; }
+    this.expectNew();
+    writePersona(argv).finally(() => run("tab.new", { space: sp.id, argv }));
+    this.showNew = false;
+  }
+
+  chips(t, all) {
+    const qq = isQQ();
+    const chip = (id, label, on, color, blocked, unread, click) => {
+      const hasHot = blocked > 0;
+      const hasNew = !hasHot && unread > 0;
+      const bg = qq
+        ? (on ? skc("#2475c9") : hasHot ? "#fff0ef" : hasNew ? "#fff3c4" : skc("#ffffff"))
+        : (on ? (color ?? t.foreground) + "22" : hasHot ? t.blocked + "18" : hasNew ? t.accent + "18" : t.raised);
+      const border = qq
+        ? (on ? skc("#175599") : hasHot ? "#e5534b" : hasNew ? "#d69d2c" : skc("#9cc3e6"))
+        : (on ? (color ?? t.foreground) : hasHot ? t.blocked : hasNew ? t.accent : t.border);
+      const fg = qq
+        ? (on ? "#ffffff" : hasHot ? "#b91c1c" : hasNew ? "#7a3d00" : skc("#14365a"))
+        : (on ? t.foreground : hasHot ? t.blocked : hasNew ? t.foreground : t.muted);
+      const badgeCount = hasHot ? blocked : unread;
+      return h_flex().id(id).h(qq ? 22 : 24).px(qq ? 7 : 9).gap(5).rounded(qq ? 3 : 12).items_center().flex_none()
+        .text_size(qq ? 11.5 : 12).cursor_pointer()
+        .when(hasHot || hasNew, (el) => el.font_bold())
+        .bg(bg).border_1().border_color(border).text_color(fg)
+        .hover((s) => s.opacity(0.88))
+        .on_click((_e, cx) => { click(cx); cx.notify(); })
+        .when(Boolean(color), (el) => el.child(div().size(7).rounded(4).flex_none().bg(color)))
+        .child(label)
+        .when(badgeCount > 0, (el) => el.child(div().px(4).h(15).rounded(4)
+          .bg(hasHot ? (on ? "#ffffff33" : "#e5534b") : (on ? "#ffffff33" : "#e68a00"))
+          .text_size(10).font_bold().text_color("#ffffff")
+          .flex().items_center().child(String(badgeCount))));
+    };
+    const blockedIn = (id) => all.filter((a) => a.status === "blocked" && (!id || a.space === id)).length;
+    const doneIn = (id) => all.filter((a) => a.status === "done" && (!id || a.space === id)).length;
+    const sps = spaces();
+    if (this.filter && !sps.some((s) => s.id === this.filter)) this.filter = null;
+    const projects = (this.data?.projects ?? []).slice(0, 6);
+    return v_flex().px(12).pb(6).gap(6).flex_none()
+      .child(h_flex().flex_wrap().gap(6)
+        .child(chip("f-all", "全部", !this.filter, null, blockedIn(null), doneIn(null), () => this.setFilter(null)))
+        .children(sps.map((s) => chip(`f-${s.id}`, s.name, this.filter === s.id, spaceColor(t, s.id), blockedIn(s.id), doneIn(s.id), () => this.setFilter(s.id))))
+        .child(chip("f-proj", "＋ 项目", false, null, 0, 0, (cx) => this.newFolder(cx)))
+        .when(!qq, (el) => el.child(chip("f-new", this.showNew ? "－ 新对话" : "＋ 新对话", this.showNew, null, 0, 0, () => { this.showNew = !this.showNew; }))))
+      .when(this.showNew, (el) => {
+        const ps = this.modelsCfg?.providers ?? DEFAULT_MODELS_CFG.providers;
+        const pv = this.currentProvider();
+        const curModel = this.newModel || pv.defaultModel || "";
+        const curLevel = this.newLevel || pv.defaultLevel || "";
+        return el.child(v_flex().gap(4).p(6).rounded(8).bg(t.raised).border_1().border_color(t.border)
+          .child(h_flex().gap(4).flex_wrap().items_center()
+            .child(div().text_size(11).text_color(t.dim).child("模型"))
+            .children(ps.map((x) => div().id(`nw-${x.id}`).px(7).h(22).flex().items_center().justify_center().rounded(4)
+              .text_size(11.5).cursor_pointer().border_1()
+              .border_color(pv.id === x.id ? t.accent : t.border)
+              .bg(pv.id === x.id ? t.accent + "22" : t.background)
+              .text_color(pv.id === x.id ? t.foreground : t.dim)
+              .on_click((_e, cx) => { this.selectProvider(x.id); cx.notify(); }).child(x.label))))
+          .when((pv.models?.length ?? 0) > 1, (b) => b.child(h_flex().gap(4).flex_wrap().items_center()
+            .child(div().text_size(11).text_color(t.dim).child("版本"))
+            .children(pv.models.map((m) => div().id(`nwm-${m.id}`).px(6).h(20).flex().items_center().rounded(4)
+              .text_size(11).cursor_pointer().border_1()
+              .border_color(curModel === m.id ? t.accent : t.border)
+              .bg(curModel === m.id ? t.accent + "1a" : t.background)
+              .text_color(curModel === m.id ? t.foreground : t.dim)
+              .on_click((_e, cx) => { this.newModel = m.id; try { localStorage.setItem("newModel", m.id); } catch {} cx.notify(); }).child(m.label)))))
+          .when((pv.levels?.length ?? 0) > 0, (b) => b.child(h_flex().gap(4).items_center()
+            .child(div().text_size(11).text_color(t.dim).child("等级"))
+            .children(pv.levels.map((lv) => div().id(`nwl-${lv}`).px(8).h(20).flex().items_center().rounded(4)
+              .text_size(11).cursor_pointer().border_1()
+              .border_color(curLevel === lv ? t.accent : t.border)
+              .bg(curLevel === lv ? t.accent + "1a" : t.background)
+              .text_color(curLevel === lv ? t.foreground : t.dim)
+              .on_click((_e, cx) => { this.newLevel = lv; try { localStorage.setItem("newLevel", lv); } catch {} cx.notify(); }).child(LEVEL_LABELS[lv] || lv)))))
+          .when(Boolean(this.filter), (el) => {
+            const sp = sps.find((x) => x.id === this.filter);
+            return el.child(h_flex().id("np-here").h(28).px(8).gap(8).rounded(6).items_center().cursor_pointer()
+              .bg(t.background).hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => { this.openHere(sp); cx.notify(); })
+              .child(div().size(7).rounded(4).flex_none().bg(spaceColor(t, sp.id)))
+              .child(div().flex_1().text_size(12.5).text_color(t.foreground).child(`在「${sp.name}」里开`)));
+          })
+          .when(!this.filter && projects.length === 0, (el) => el.child(div().px(8).py(4).text_size(12).text_color(t.dim).child("还没有最近项目")))
+          .children((this.filter ? [] : projects).map((p) => h_flex().id(`np-${p.cwd}`).h(26).px(8).gap(8).rounded(6).items_center().cursor_pointer()
+            .hover((s) => s.bg(t.hover)).tooltip(p.cwd)
+            .on_click((_e, cx) => { this.openProject(p); cx.notify(); })
+            .child(div().text_color(t.dim).child("+"))
+            .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(p.name))))
+          .child(h_flex().id("np-folder").h(26).px(8).gap(8).rounded(6).items_center().cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.newFolder(cx))
+            .child(div().text_color(t.dim).child("＋"))
+            .child(div().flex_1().text_size(12.5).text_color(t.muted).child("打开新文件夹…"))));
+      });
+  }
+
+  rank(a) {
+    return RANK[a.status] ?? 0;
+  }
+
+  sortMenu(t) {
+    const on = sortOf().id;
+    return v_flex()
+      .w_full()
+      .p(5)
+      .bg(t.popover)
+      .text_size(12.8)
+      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child("对话排序"))
+      .children(SORTS.map((s) => h_flex()
+        .id(`sort-${s.id}`)
+        .h(31)
+        .px(8)
+        .gap(9)
+        .rounded(7)
+        .items_center()
+        .text_color(t.foreground)
+        .hover((el) => el.bg(t.hover))
+        .on_click(() => {
+          setShared("agents.sort", s.id);
+          closeOverlay(props().overlay);
+        })
+        .child(svg(`mods/workspace-chrome/${s.icon}.svg`).size(14).flex_none().text_color(t.muted))
+        .child(div().flex_1().child(s.label))
+        .when(s.id === on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground)))));
+  }
+
+  peek(addr) {
+    run("terminal.peek", { terminal: addr });
+  }
+
+  // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
+  tree(all, addr, lead = []) {
+    const kids = all.filter((k) => k.parent === addr && k.state === "live");
+    return kids.flatMap((k, i) => {
+      const last = i === kids.length - 1;
+      return [
+        { t: k, lines: [...lead, last ? "└" : "├"] },
+        ...this.tree(all, k.address, [...lead, last ? "" : "│"]),
+      ];
+    });
+  }
+
+  subRow(t, s, shown, compact) {
+    const k = s.t;
+    const st = kidStatus(k, this.listed);
+    const pic = progIcon(k, 14, t.foreground);
+    const qq = isQQ();
+    const activeSub = shared("hualun.chatTarget")?.addr;
+    const on = k.address === shown || (qq && k.address === activeSub);
+    const mg = k.parent ? this.manualGroups?.get(k.parent) : null;
+    const displayName = mg?.nicks?.[k.name] || k.labels?.["qq.nick"] || k.name || k.template || (isDS(k) ? "DeepSeek" : k.program?.name) || k.address;
+    return h_flex()
+      .id(`sub-${k.address}`)
+      .pl(39)
+      .pr(8)
+      .rounded(8)
+      .h(26)
+      .flex_none()
+      .gap(0)
+      .items_center()
+      .text_size(12.5)
+      .cursor_pointer()
+      .when(on && !qq, (el) => el.bg(t.raised))
+      .when(on && qq, (el) => el.bg(hlSoft()).border_1().border_color("#d69d2c"))
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => {
+        if (this.listed.has(k.address)) {
+          setShared("hualun.group", null);
+          setShared("hualun.chatTarget", null);
+          run("pane.focus", { terminal: k.address });
+        } else if (qq) {
+          setShared("hualun.group", null);
+          setShared("hualun.chatTarget", { addr: k.address, name: displayName, parent: k.parent || "" });
+          run("layout.select", { stack: "main-stack", child: "chat" });
+          cx.notify();
+        } else {
+          this.peek(k.address);
+        }
+      })
+      .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
+        .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
+        .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))
+      .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
+      .child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted).child(displayName))
+      .child(this.status(t, { status: st }, compact));
+  }
+
+  // compact: a ! for blocked where a header already says "Needs you".
+  status(t, a, compact = false) {
+    const color = t[a.status] ?? t.dim;
+    if (a.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
+    if (a.status === "blocked" && compact) return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
+    if (a.status === "blocked") return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child("等你");
+    // Idle: a ring; done: a dot.
+    if (a.status === "idle") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
+    return div().size(7).mx(3).flex_none().rounded(4).bg(a.status === "done" ? color : t.dim + "00");
+  }
+
+  render(cx) {
+    const t = theme();
+    if (props()?.sortMenu) return this.sortMenu(t);
+    if (props()?.friendCard) return this.friendCardView(props().friendCard, props()?.overlay);
+    const collapsed = narrow();
+    const sort = sortOf();
+    let list = agents();
+    this.alert(this.alertList(list));
+    const now = Date.now();
+    this.track(list, now);
+    // 在 QQ「对话」视图点开看过的「待验收」对话，自动记为已读（持久化到 localStorage，热重载/重启后不再假未读），下次新干完活再回「待验收」。
+    list = list.map((a) => {
+      if (a.status !== "done") return a;
+      const stamp = this.since(a);
+      if (a.focused) this.markSeenDone(a.address, stamp);
+      return this.seenDone.get(a.address) === stamp ? { ...a, status: "idle" } : a;
+    });
+    this.listed = new Map(list.map((a) => [a.address, a.status]));
+    const all = terminals();
+    this.watchOnline(all, cx);
+    dsScan([...agents(), ...all], cx);
+    const fver = shared("hualun.friendsVer") ?? 0;
+    if (fver && fver !== this.friendsVer) { this.friendsVer = fver; this.loadFriends(cx); }
+    this.migratePins(all);
+    const shown = focused()?.agent;
+    const stale = this.stale(list, now);
+    // A kept sub-agent (one with a pane) is in agents() too: where a tree shows
+    // it, it gets no row of its own, unless it's pinned.
+    const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
+    list = list.filter((a) => a.pinned || !nested.has(a.address));
+    const everyone = list;
+    // 快速拍板条只跟着正在看的那个对话。
+    // 先看正在看的对话；没有就取任何一个在等你拍板的（子对话没有窗格，也算）。
+    // 把全部在等你拍板的都列成候选（含没有窗格的子对话），谁屏幕上有菜单显示谁。
+    // 界面给子对话的状态会落后（比如额度用完的菜单，界面还显示「空闲」，hc 已认出在等你），
+    // 所以每 4 秒问一次 hc 拿准信，界面没认出来的也算进候选。
+    if (!this.hcBusy && now - (this.hcAt ?? 0) > 4000) {
+      this.hcBusy = true; this.hcAt = now;
+      cx.spawn(async () => {
+        try {
+          const j = JSON.parse((await exec("hc", ["ls"], { timeout: 5000 })).stdout);
+          this.hcStatus = new Map((j.terminals ?? []).map((k) => [k.address, k.status]));
+        } catch {}
+        this.hcBusy = false;
+      });
+    }
+    const hcWaits = (addr) => ["blocked", "error"].includes(this.hcStatus?.get(addr));
+    const blockedCands = (() => {
+      const seen = new Set(), out = [];
+      const push = (a) => { if (a && a.address && !seen.has(a.address)) { seen.add(a.address); out.push(a); } };
+      // error（额度用完、掉登录这类）也当「在等你」：它就是卡在那儿等人处理
+      for (const a of agents()) if (a.status === "blocked" || a.status === "error") push(a);
+      for (const k of all) {
+        if (k.state !== "live" || (kidStatus(k, this.listed) !== "blocked" && !hcWaits(k.address))) continue;
+        push({ address: k.address, status: "blocked", focused: false,
+               name: k.labels?.["qq.nick"] || k.name || k.address,
+               space_name: k.labels?.["qq.group"] || "",
+               pane: k.pane, tab: k.tab, space: k.space });
+      }
+      return out;
+    })();
+    const focusedBlocked = blockedCands.find((a) => a.focused);
+    // 屏幕上没菜单的对话（只剩一行报错这类）每个单独记，20 秒内先跳过，别让它把别人的卡挤掉
+    this.noMenuAt ??= new Map();
+    const skip = (a) => Date.now() - (this.noMenuAt.get(a.address) ?? 0) < 20000;
+    // 已经挂着的卡只要那个对话还在等你，就继续挂着，别被排前面的对话抢走
+    const holding = this.choice && blockedCands.find((a) => a.address === this.choice.addr);
+    const waiting = collapsed ? null
+      : (focusedBlocked && !skip(focusedBlocked) ? focusedBlocked : null)
+        ?? holding
+        ?? blockedCands.find((a) => !skip(a))
+        ?? focusedBlocked
+        ?? null;
+    if (waiting) this.readChoice(waiting, cx);
+    else if (this.choice) this.choice = null;
+    // 挂了 10 分钟没人点，就替用户选标了「推荐」的那项；权限确认之类没有推荐项的一直等。
+    if (this.choice?.rec && waiting?.address === this.choice.addr && Date.now() - this.choice.since >= AUTO_PICK_MS) {
+      const c = this.choice;
+      const label = c.items.find((x) => x.n === c.rec)?.label ?? "";
+      this.pick(c.rec);
+      notify({ title: "10 分钟没拍板，已自动选推荐项", body: `${waiting.space_name || waiting.name || "子对话"}：${label}` });
+    }
+    // 卡片属于谁就显示谁：正在复查别的对话时，手上这张卡照样挂着，不闪
+    const owner = this.choice && (waiting?.address === this.choice.addr ? waiting : blockedCands.find((a) => a.address === this.choice.addr));
+    const showBar = Boolean(waiting && owner);
+    // 拍板条画在对话窗口下方（hualun-decide），这里只把选项交过去并开关那一条。
+    const pub = showBar ? { ...this.choice, name: owner.space_name || owner.name || "子对话", gw: (isDS(owner) ? "DeepSeek" : gwFor(owner)?.name) || undefined } : null;
+    const key = JSON.stringify(pub);
+    if (key !== this.pubKey) {
+      this.pubKey = key;
+      setShared("hualun.choice", pub);
+      run(pub ? "layout.show" : "layout.hide", { id: "decide" });
+    }
+    if (this.filter && !collapsed) list = list.filter((a) => a.space === this.filter);
+    const tabCounts = new Map();
+    for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
+    const byPriority = sort.id === "priority";
+    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => RANK[kidStatus(s.t, this.listed)] ?? 0))]));
+    const rankOf = (a) => urgency.get(a.address);
+    if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
+    const pinned = list.filter((a) => a.pinned);
+    const rest = list.filter((a) => !a.pinned);
+    list = [...pinned, ...rest];
+    setAgentOrder(list.map((a) => a.address));
+
+    const withKids = (a, i) => {
+      const subs = collapsed ? [] : this.tree(all, a.address);
+      const r = row(a, i, subs);
+      const bar = collapsed ? null : this.progress(t, a);
+      const head = bar ? [r, bar] : [r];
+      if (this.folded.has(a.address)) return head;
+      return [...head, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
+    };
+
+    // The fold chevron; folded, the count too, colored by the most urgent one.
+    const fold = (a, subs) => {
+      const sts = subs.map((s) => kidStatus(s.t, this.listed));
+      const top = sts.reduce((m, s) => ((RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m), null);
+      const open = !this.folded.has(a.address);
+      return div()
+        .id(`fold-${a.address}`)
+        .h(18)
+        .px(3)
+        .gap(3)
+        .flex()
+        .items_center()
+        .rounded(4)
+        .text_size(11)
+        .text_color(open ? t.dim : (t[top] ?? t.dim))
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          open ? this.folded.add(a.address) : this.folded.delete(a.address);
+          cx.notify();
+        })
+        .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none())
+        .when(!open, (el) => el.child(String(subs.length)));
+    };
+
+    // A row reads "space \u00b7 detail": the detail is a tab someone named or the
+    // agent's own title, never an automatic tab number unless two rows would
+    // otherwise read the same.
+    // Read the pane snapshot once: every host read copies the whole list into JS.
+    const leads = leadPanes(panes());
+    const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
+    const labels = new Map(list.map(a => {
+      const tab = tabs.get(a.tab);
+      const many = tabCounts.get(a.tab) > 1;
+      return [a.address, tab ? title(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab)) : (a.title || a.program?.name || "")];
+    }));
+    const label = (a) => labels.get(a.address);
+    const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));
+    const seen = {};
+    for (const a of list) { const k = `${a.space_name}\u0000${detail.get(a.address) ?? ""}`; seen[k] = (seen[k] ?? 0) + 1; }
+    for (const a of list) {
+      if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
+    }
+
+    const row = (a, i, subs = []) => {
+      const pic = progIcon(a, 16, t.foreground);
+      const more = detail.get(a.address);
+      // An agent on another machine (`vps/t7`) says which.
+      const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
+      if (collapsed) {
+        return h_flex()
+          .id(`ag-${a.address}`)
+          .h(26)
+          .px(8)
+          .flex_none()
+          .items_center()
+          .gap(4)
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+          this.markSeenDone(a.address, this.since(a));
+          setShared("hualun.group", null);
+          setShared("hualun.chatTarget", null);
+          run("pane.focus", { pane: a.pane });
+          cx.notify();
+        })
+          .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(t.muted).child(String(i + 1)))
+          .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
+      }
+      const when = this.since(a);
+      const idle = a.status === "idle" && !a.focused;
+      const isPinned = a.pinned;
+      const closeBtn = div()
+        .id(`cls-${a.address}`)
+        .flex_none()
+        .size(18)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(4)
+        .text_size(12.5)
+        .text_color(t.dim)
+        .cursor_pointer()
+        .hover((s) => s.bg("#fee2e2").text_color("#dc2626"))
+        .tooltip("关闭这个对话")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          // 正在干活 / 等你拍板的对话：3 秒内再点一次才关，免得手滑把干到一半的活关掉
+          if (["working", "blocked"].includes(a.status) && !(this.closeArm?.addr === a.address && Date.now() - this.closeArm.at < 3000)) {
+            this.closeArm = { addr: a.address, at: Date.now() };
+            notify({ title: a.status === "working" ? "它还在干活，3 秒内再点一次 × 才关" : "它正等你拍板，3 秒内再点一次 × 才关", level: "warning" });
+            return;
+          }
+          this.closeArm = null;
+          this.hovered = null;
+          // 关掉前把它记进归档：以后后悔了还能从休眠区的「归档」里接着聊
+          {
+            const tbx = spaces().flatMap((x) => x.tabs).find((x) => x.id === a.tab);
+            const sp0 = spaces().find((s) => s.id === a.space);
+            exec("hc", ["get", a.address, "--json"]).then((gr) => {
+              const g = JSON.parse(gr.stdout); const L = g.labels ?? {};
+              if (!L["revive.session"] || L["revive.agent"] !== "claude") return;
+              let flags = []; try { flags = JSON.parse(L["revive.flags"] ?? "[]"); } catch {}
+              this.archive({ address: a.address, tab: a.tab, session: L["revive.session"], cwd: L["revive.cwd"] ?? g.cwd, flags,
+                title: (tbx?.named ? tbx.name : String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "关掉的对话",
+                space: sp0?.name, space_id: a.space, at: Date.now(), exited: true });
+            }).catch(() => {});
+          }
+          // 同一标签里还有别的分屏窗格：只关这一个窗格，不连带关掉旁边的对话
+          if (panes().filter((x) => x.tab === a.tab).length > 1) { run("pane.close", { pane: a.pane }); cx.notify(); return; }
+          const sp = spaces().find((s) => s.id === a.space);
+          if (sp && sp.tabs.length <= 1) run("space.close", { id: sp.id, confirmed: true });
+          else run("tab.close", { id: a.tab, confirmed: true });
+          cx.notify();
+        })
+        .child("×");
+      const pin = div()
+        .id(`pin-${a.address}`)
+        .flex_none()
+        .p(2)
+        .rounded(4)
+        .text_color(t.dim)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(isPinned ? "取消置顶" : "置顶")
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          run("terminal.pin", { terminal: a.address, pinned: !isPinned });
+          // The row moves away from under the pointer, and no hover-out comes.
+          this.hovered = null;
+          cx.notify();
+        })
+        .child(svg(`mods/workspace-chrome/${isPinned ? "pin-off" : "pin"}.svg`).size(13));
+      // Under a space header the space goes without saying; an automatic tab number says nothing.
+      // Without a space header above (priority, pinned) the row names its space.
+      // 两行卡片：第一行任务名，第二行项目色标 + 项目名（+ 机器名）。
+      const raw = more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      // 还没有话题的对话（标题只是地址或程序名）统一叫「新对话」。
+      const baseTask = !raw || raw === a.address || /^t[0-9a-z]{1,4}$/.test(raw) || raw === a.program?.name ? "新对话" : raw;
+      const qq = isQQ();
+      const task = qq ? qqName(baseTask, a.address) : baseTask;
+      const dot = { blocked: "#dc2626", working: "#f59e0b", done: "#22c55e" }[a.status] ?? "#22c55e";
+      return h_flex()
+        .id(`ag-${a.address}`)
+        .px(qq ? 7 : 8)
+        .h(qq ? 50 : 44)
+        .flex_none()
+        .rounded(qq ? 3 : 8)
+        .items_center()
+        .gap(9)
+        .when(a.focused && !qq, (el) => el.bg(t.selected))
+        .when(a.focused && qq, (el) => gloss(el.border_1().border_color("#d69d2c"), hlTop(), hlBot(), 50))
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_hover((on, cx) => {
+          if (on) this.hovered = a.address;
+          else if (this.hovered === a.address) this.hovered = null;
+          cx.notify();
+        })
+        .on_click((_e, cx) => {
+          this.markSeenDone(a.address, this.since(a));
+          setShared("hualun.group", null);
+          setShared("hualun.chatTarget", null);
+          run("pane.focus", { pane: a.pane });
+          cx.notify();
+        })
+        .on_mouse_down("right", () => openOverlay({ mod: "menu", kind: "popup", width: 200, height: 160, props: { tab: "tab", target: { id: a.tab, space: a.space } } }))
+        .when(qq, el => el.child(div().id(`agent-ava-${a.address}`).child(avatar(this.avatarForAgent(a, baseTask, tabs.get(a.tab)?.name), 30, dot))))
+        .when(Boolean(pic) && !qq, el => el.child(div().id(`agent-fold-${a.address}`)
+          .when(subs.length > 0, el => el.on_click((_e, cx) => {
+            cx.stop_propagation();
+            this.folded.has(a.address) ? this.folded.delete(a.address) : this.folded.add(a.address);
+            cx.notify();
+          })).child(pic)))
+        .child(v_flex().flex_1().min_w(0).gap(1)
+          .child(div().min_w(0).truncate().text_color(idle ? t.muted : t.foreground).child(task))
+          .child(h_flex().min_w(0).gap(5).items_center().text_size(11).text_color(t.dim)
+            .when(!qq, el => el.child(div().size(6).rounded(3).flex_none().bg(spaceColor(t, a.space)))
+              .child(div().min_w(0).truncate().child(a.space_name || "")))
+            .when(qq, el => {
+              const miniPic = progIcon(a, 13, t.foreground);
+              const isGem = /antigravity|agy|gemini/i.test(`${a.program?.key ?? ""} ${a.program?.name ?? ""}`);
+              const isCl = /claude/i.test(`${a.program?.key ?? ""} ${a.program?.name ?? ""}`);
+              return el
+                .child(div().px(5).h(16).flex().items_center().rounded(2).min_w(0).truncate()
+                  .bg(spaceColor(t, a.space) + "1f").border_1().border_color(spaceColor(t, a.space) + "66")
+                  .text_size(10.5).text_color(spaceColor(t, a.space)).child(a.space_name || ""))
+                .when(Boolean(miniPic), (b) => b.child(div().id(`ag-ico-${a.address}`).flex_none()
+                  .tooltip((progName(a) || a.program?.name) || (isGem ? "Gemini (Antigravity)" : isCl ? "Claude Code" : "Agent"))
+                  .child(miniPic)))
+                .when(!miniPic && (isGem || isCl), (b) => b.child(div().px(4).h(15).flex().items_center().rounded(2).flex_none()
+                  .bg(isGem ? skc("#e8f3ff") : "#fff1e6").border_1().border_color(isGem ? skc("#8abae8") : "#e5b892")
+                  .text_size(9.5).text_color(isGem ? "#1d5fa3" : "#9c4a0d").child(isGem ? "G" : "C")));
+            })
+            .when(Boolean(machine), el => el.child(div().flex_none().child(`\u00b7 ${machine}`)))))
+        .when(subs.length > 0, el => el.child(fold(a, subs)))
+        .when(this.hovered === a.address, el => el.child(h_flex().gap(2).items_center().child(pin).child(closeBtn)))
+        .when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
+        .child(this.status(t, a, byPriority && !isPinned));
+    };
+
+    // Groups in list order: spaces (grouped) or priority sections. Agents of a
+    // space are next to each other in agents(), so neighbours make a group.
+    const groups = pinned.length ? [{ id: "pinned", label: "置顶", status: null, members: pinned }] : [];
+    for (const a of rest) {
+      const r = rankOf(a) || RANK.idle;
+      const id = byPriority ? `sec-${r}` : `sp-${a.space}`;
+      if (groups.at(-1)?.id === id) groups.at(-1).members.push(a);
+      else groups.push({ id, label: byPriority ? SECTION[r] : a.space_name || "", status: byPriority ? SECTION_STATUS[r] : null, members: [a] });
+    }
+
+    // A group's header; it folds the group. Folded, it says how many and the most urgent state.
+    const header = (g) => {
+      const open = !this.folded.has(g.id);
+      const top = g.members.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
+      if (isQQ()) {
+        const pal = qqPal();
+        const n = g.members.length;
+        return gloss(h_flex().id(g.id).mt(8).mb(2).px(6).h(22).flex_none().gap(4).items_center().rounded(2)
+          .border_1().border_color(pal.secBorder), pal.secTop, pal.secBot, 22)
+          .text_size(11.5).font_bold().text_color(pal.secText).cursor_pointer()
+          .on_click((_e, cx) => { open ? this.folded.add(g.id) : this.folded.delete(g.id); cx.notify(); })
+          .child(div().relative().child(`${open ? "▼" : "▶"} ${g.label}`))
+          .child(div().flex_1())
+          .child(div().relative().font_normal().text_color(pal.headSub).child(`[${n}/${n}]`));
+      }
+      return h_flex()
+        .id(g.id)
+        .px(8)
+        .pt(8)
+        .h(30)
+        .flex_none()
+        .gap(6)
+        .items_center()
+        .text_size(11)
+        .font_medium()
+        .cursor_pointer()
+        .hover((s) => s.text_color(t.foreground))
+        .on_click((_e, cx) => {
+          open ? this.folded.add(g.id) : this.folded.delete(g.id);
+          cx.notify();
+        })
+        .child(div().truncate().text_color(t[g.status] ?? t.dim).child(g.label))
+        .when(byPriority || !open, (el) => el.child(div().text_color(t.dim).child(String(g.members.length))))
+        .child(div().flex_1())
+        .when(!open, (el) => el
+          .when(!byPriority && top && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
+          .child(svg("mods/workspace-chrome/chevron-right.svg").size(11).flex_none().text_color(t.dim)));
+    };
+    const rows = collapsed
+      ? list.flatMap(withKids)
+      : groups.flatMap((g) => [header(g), ...(this.folded.has(g.id) ? [] : g.members.flatMap(withKids))]);
+
+    const pal = qqPal();
+    const grpList = isQQ() ? this.autoGroups(everyone, all) : [];
+    const grpCount = grpList.length;
+    const navBadge = isQQ() && !collapsed ? this.navBadges(everyone, grpList) : {};
+    const qqNav = isQQ() && !collapsed
+      ? h_flex().mx(10).mb(6).h(26).rounded(4).border_1().border_color(pal.border).bg(pal.navBg).overflow_hidden().flex_none()
+          .children([["chat", "💬 会话"], ["friends", "👤 好友"], ["groups", grpCount ? `👥 群聊 ${grpCount}` : "👥 群聊"]].map(([k, label]) => div().id(`qnav-${k}`).flex_1().h_full().flex().items_center().justify_center().cursor_pointer()
+            .text_size(11.5).when(this.qqTab === k, (el) => el.font_semibold())
+            .bg(this.qqTab === k ? pal.primary : pal.navBg).text_color(this.qqTab === k ? "#ffffff" : pal.navText)
+            .on_click((_e, cx) => {
+              // 切页签时右边也跟着切：会话页 → 上次看的单聊；群聊页 → 上次看的群
+              const inGrp = Boolean(shared("hualun.group")?.parent);
+              if (k === "chat" && inGrp) {
+                const back = agents().find((a) => a.address === this.lastSolo) ?? [...everyone].filter((a) => !grpList.some((g) => g.parent === a.address)).sort((x, y) => y.seq - x.seq)[0];
+                back ? this.showChat(back.address) : this.leaveGroup();
+              } else if (k === "groups" && !inGrp && grpList.length) {
+                this.openGroup(grpList.find((g) => g.parent === this.lastGroup) ?? grpList[0]);
+              }
+              this.qqTab = k; try { localStorage.setItem("qqTab", k); } catch {} if (k === "friends") this.friendGroupOpen.clear(); if (k === "friends" || k === "groups") this.loadFriends(cx); cx.notify(); })
+            .child(label)
+            .when(this.qqTab !== k && navBadge[k]?.n > 0, (el) => el.child(div().ml(4).px(4).h(14).rounded(7).flex().items_center()
+              .bg(navBadge[k].hot ? "#e5534b" : "#e68a00").text_size(9.5).font_bold().text_color("#ffffff").child(String(navBadge[k].n))))))
+      : null;
+    const inChatTab = !isQQ() || this.qqTab === "chat";
+    const sleeps = collapsed ? [] : this.visibleSleeping();
+
+    return v_flex()
+      .size_full()
+      .min_h(0)
+      .bg(t.chrome)
+      .border_t(1)
+      .border_color(t.border)
+      .text_size(13)
+      .when(!collapsed && isQQ(), (el) => el.child(this.profile(everyone)))
+      .when(Boolean(qqNav), (el) => el.child(qqNav))
+      .when(!collapsed && isQQ() && this.qqTab === "friends", (el) => el.child(this.friendsView(t, cx)))
+      .when(!collapsed && isQQ() && this.qqTab === "groups", (el) => el.child(this.groupsView(t, everyone, all, cx)))
+      .when(!collapsed && inChatTab, (el) =>
+        el.child(
+          h_flex()
+            .px(isQQ() ? 12 : 16)
+            .h(isQQ() ? 30 : 41)
+            .pt(isQQ() ? 0 : 14)
+            .pb(5)
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .child(div().text_size(11.5).font_medium().text_color(isQQ() ? pal.navText : t.dim).child(isQQ() ? "项目分组" : "对话"))
+            .when(isQQ(), (el) => el.child(gloss(div().id("qq-new").h(22).px(8).flex().items_center().rounded(3).border_1().border_color(pal.primaryDark).cursor_pointer(), pal.barTop, pal.primary, 22)
+              .on_click((_e, cx) => { this.showNew = !this.showNew; cx.notify(); })
+              .child(div().relative().text_size(11.5).text_color("#ffffff").child(this.showNew ? "－ 收起" : "+ 拉新对话"))))
+            .child(h_flex().gap(6).items_center().when(isQQ(), (el) => el.hidden())
+            .child(div().id("ag-drawer").text_size(11).text_color(t.dim).cursor_pointer()
+              .hover((s) => s.text_color(t.foreground))
+              .tooltip("协作与交付 / 网页预览（⌘⇧J）")
+              .on_click(() => toggleDrawer())
+              .child("抽屉"))
+            .child(div().id("ag-skin").text_size(11).text_color(t.dim).cursor_pointer()
+              .hover((s) => s.text_color(t.foreground))
+              .tooltip("换皮肤（⌘⇧K）")
+              .on_click(() => { nextSkin().catch(() => {}); })
+              .child("皮肤"))
+            .child(div().id("ag-pet").text_size(11).text_color(t.dim).cursor_pointer()
+              .hover((s) => s.text_color(t.foreground))
+              .tooltip("桌宠：拖到哪都行，有对话等你时会喊你")
+              .on_click(() => openOverlay({ mod: "hualun-pet", kind: "window", frame: "none", key: "desk-pet", keep: true }))
+              .child("桌宠"))
+            .when(stale.length > 0, (el) => el.child(
+              div()
+                .id("ag-clean")
+                .px(6)
+                .h(18)
+                .rounded(5)
+                .flex()
+                .items_center()
+                .text_size(11)
+                .text_color(t.dim)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("关掉闲置超过 1 天的对话（置顶的不动）")
+                .on_click(() => this.closeStale(stale))
+                .child(`清理 ${stale.length}`)))
+            .child(
+              div()
+                .id("ag-spawn")
+                .text_color(t.dim)
+                .cursor_pointer()
+                .hover((s) => s.text_color(t.foreground))
+                .tooltip("给选中的对话开子代理")
+                .on_click(() => {
+                  const f = focused();
+                  const parent = agents().find((a) => a.address === f?.terminal || a.address === f?.agent)?.address ?? null;
+                  openOverlay({ mod: "hualun-spawn", kind: "dialog", width: 460, props: { parent, cwd: f?.cwd ?? null } });
+                })
+                .child(svg("mods/workspace-chrome/plus.svg").size(14)),
+            )
+            .child(
+              div()
+                .id("ag-sort")
+                .text_size(11)
+                .text_color(t.dim)
+                .hover((s) => s.text_color(t.foreground))
+                .on_click(() => openOverlay({ mod: "hualun-agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
+                .tooltip(`对话排序：${sort.label}`)
+                .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(14)),
+            )),
+        ),
+      )
+      .when(!collapsed && inChatTab, (el) => el.child(this.chips(t, everyone)))
+      .when(list.length === 0 && sleeps.length === 0 && !collapsed && inChatTab, (el) =>
+        el.child(h_flex().px(12).gap(8).items_center()
+          .child(div().text_size(12).text_color(t.dim).child(this.filter ? "这个项目里暂时没有对话。" : "还没有对话。"))
+          .when(Boolean(this.filter), (el) => el.child(div().id("close-empty-space").px(6).h(20).flex().items_center().rounded(4).cursor_pointer()
+            .border_1().border_color(t.border).text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click(() => { const id = this.filter; this.setFilter(null); run("space.close", { id, confirmed: true }); })
+            .child("关闭空项目")))),
+      )
+      .when(inChatTab || collapsed, (el) => el.child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).overflow_y_scrollbar().mode("always").children(rows).when(!collapsed, (el) => el.children(this.sleepRows(t, sleeps)))))
+      .when(collapsed, (el) =>
+        el.child(
+          h_flex()
+            .h(28)
+            .items_center()
+            .justify_center()
+            .child(
+              div()
+                .id("collapse")
+                .text_size(13)
+                .text_color(t.dim)
+                .hover((s) => s.text_color(t.foreground))
+                .on_click(toggleSidebar)
+                .child("»"),
+            ),
+        ),
+      );
+  }
+}
+
+
+
+

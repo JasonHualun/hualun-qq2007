@@ -1,0 +1,8 @@
+{
+  "name": "plan-progress",
+  "version": "0.7.6",
+  "description": "输入框上方的实时任务进度条（中文本地版，源自 zycck/claude-mods plan-progress，MIT）",
+  "author": { "name": "Kirill Serditov", "url": "https://github.com/zycck" },
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}

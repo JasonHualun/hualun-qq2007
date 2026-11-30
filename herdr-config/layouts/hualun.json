@@ -1,0 +1,253 @@
+{
+  "id": "root",
+  "type": "column",
+  "toast": "toast-edited",
+  "children": [
+    {
+      "id": "qqbar",
+      "type": "block",
+      "content": {
+        "mod": "hualun-qqbar"
+      },
+      "size": {
+        "px": 34
+      },
+      "hidden": true,
+      "window_drag": true
+    },
+    {
+      "id": "body",
+      "type": "row",
+      "children": [
+        {
+          "id": "sidebar",
+          "type": "column",
+          "children": [
+            {
+              "id": "brand",
+              "type": "block",
+              "content": {
+                "mod": "zh-workspace-chrome"
+              },
+              "size": {
+                "px": 46
+              },
+              "window_drag": true
+            },
+            {
+              "id": "sidebar-lists",
+              "type": "column",
+              "children": [
+                {
+                  "id": "agents",
+                  "type": "block",
+                  "content": {
+                    "mod": "hualun-agents"
+                  },
+                  "size": {
+                    "weight": 1
+                  },
+                  "min": 90
+                }
+              ]
+            },
+            {
+              "id": "sidebar-footer",
+              "type": "block",
+              "content": {
+                "mod": "zh-workspace-chrome",
+                "props": {
+                  "footer": true
+                }
+              },
+              "size": {
+                "px": 69
+              }
+            }
+          ],
+          "size": {
+            "px": 268
+          },
+          "min": 44,
+          "max": 480,
+          "background": "chrome",
+          "resizable": false
+        },
+        {
+          "id": "work",
+          "type": "column",
+          "children": [
+            {
+              "id": "tabs",
+              "type": "block",
+              "content": {
+                "mod": "zh-tabs"
+              },
+              "size": {
+                "px": 42
+              },
+              "window_drag": true
+            },
+            {
+              "id": "work-body",
+              "type": "row",
+              "children": [
+                {
+                  "id": "main-col",
+                  "type": "column",
+                  "children": [
+                    {
+                      "id": "main-stack",
+                      "type": "stack",
+                      "children": [
+                        {
+                          "id": "main",
+                          "type": "block",
+                          "content": {
+                            "tab": "active",
+                            "pane": {
+                              "header": {
+                                "content": {
+                                  "mod": "zh-pane"
+                                },
+                                "reveal": "always",
+                                "height": 30,
+                                "position": "top"
+                              },
+                              "background": "background",
+                              "border": {
+                                "width": 1,
+                                "color": "border"
+                              },
+                              "focus": {
+                                "width": 1,
+                                "color": "accent"
+                              },
+                              "radius": 10,
+                              "gap": 8,
+                              "lone": true
+                            }
+                          }
+                        },
+                        {
+                          "id": "chat",
+                          "type": "block",
+                          "content": {
+                            "mod": "hualun-chat"
+                          }
+                        }
+                      ],
+                      "active": "main"
+                    },
+                    {
+                      "id": "decide",
+                      "type": "block",
+                      "content": {
+                        "mod": "hualun-decide"
+                      },
+                      "size": {
+                        "px": 82
+                      },
+                      "hidden": true
+                    }
+                  ],
+                  "gap": 6
+                },
+                {
+                  "id": "panel",
+                  "type": "column",
+                  "children": [
+                    {
+                      "id": "panel-body",
+                      "type": "stack",
+                      "children": [
+                        {
+                          "id": "drawer",
+                          "type": "block",
+                          "content": {
+                            "mod": "hualun-drawer"
+                          }
+                        },
+                        {
+                          "id": "files",
+                          "type": "block",
+                          "content": {
+                            "mod": "zh-files"
+                          }
+                        },
+                        {
+                          "id": "changes",
+                          "type": "block",
+                          "content": {
+                            "mod": "zh-changes"
+                          }
+                        }
+                      ],
+                      "active": "files"
+                    }
+                  ],
+                  "size": {
+                    "px": 368
+                  },
+                  "min": 280,
+                  "max": 900,
+                  "hidden": true
+                }
+              ],
+              "padding": 8,
+              "gap": 8
+            },
+            {
+              "id": "status-row",
+              "type": "row",
+              "children": [
+                {
+                  "id": "quota",
+                  "type": "block",
+                  "content": {
+                    "mod": "hualun-quota"
+                  },
+                  "size": {
+                    "weight": 1.6
+                  }
+                },
+                {
+                  "id": "status",
+                  "type": "block",
+                  "content": {
+                    "mod": "zh-workspace-status"
+                  },
+                  "size": {
+                    "weight": 1
+                  }
+                }
+              ],
+              "size": {
+                "px": 28
+              }
+            }
+          ],
+          "resizable": false
+        }
+      ]
+    }
+  ],
+  "background": "canvas",
+  "theme": {
+    "light": "QQ冰蓝",
+    "dark": "QQ暗夜酷黑"
+  },
+  "terminal_padding": [
+    14,
+    12
+  ],
+  "divider": {
+    "width": 1,
+    "color": "border"
+  },
+  "titlebar": "none",
+  "traffic_lights": [
+    12,
+    16
+  ]
+}

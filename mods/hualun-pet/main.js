@@ -112,7 +112,6 @@ export default class Pet extends View {
     this.mood = Math.max(20, Math.min(100, Number(localStorage.getItem("pet.mood") ?? 98) || 98));
     this.hudOpen = false;
     this.reply = null;      // { text, badge, anim, until }
-    this.lastDone = agents().filter((a) => a.status === "done").length;
     this.initCare();
     cx.timer.every(30000, (cx) => this.careTick(cx));
     // 180ms 切一帧，在所有 QQ 皮肤（动态企鹅）下刷新。
@@ -123,10 +122,8 @@ export default class Pet extends View {
     });
     cx.timer.every(4000, (cx) => {
       this.tick++;
-      const done = agents().filter((a) => a.status === "done").length;
-      if (done > this.lastDone) this.addMood(2);
-      this.lastDone = done;
-      if (this.tick % 45 === 0 && this.mood > 60) this.addMood(-1);
+      // 爱心值只靠陪它（喂食、逗它、K歌、睡觉、点「喝了/动过了」）涨；AI 交活不算。没人陪每 10 分钟 -1，最低 30
+      if (this.tick % 150 === 0 && this.mood > 30) this.addMood(-1);
       cx.notify();
     });
   }
@@ -218,7 +215,6 @@ export default class Pet extends View {
     if (now - this.praiseAt > CARE.praiseGap * MIN) {
       if (this.doneLog.length >= 3) {
         this.praiseAt = now; const n = this.doneLog.length; this.doneLog = [];
-        this.addMood(2);
         return this.showCare(cx, { kind: "praise", text: fill(pick(PRAISE_DONE), { n }), badge: "🎉", anim: "jumping" }, 8000);
       }
       if (this.decideLog.length >= 5) {

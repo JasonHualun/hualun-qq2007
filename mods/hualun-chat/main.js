@@ -2,7 +2,7 @@
 // 和终端是同一个对话：对话框右上角「对话 | 终端」切换（layout 里 main-stack 栈的 chat / main）。
 // 同时支持 Claude（~/.claude/projects/*/<会话号>.jsonl）与 Antigravity（~/.gemini/antigravity-cli/brain/<会话号>/.../transcript.jsonl）。
 import { View, div, image } from "gpui-kit";
-import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle, TextView } from "gpui-base";
+import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile } from "herdr";
 // 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
 // DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
@@ -112,6 +112,15 @@ const markU = (src) => {
   return { text: out + s0.slice(last), ranges };
 };
 const withMarks = (tv, ranges) => ranges.reduce((el, [a, b]) => el.highlight_range(a, b, "#ffe866"), tv);
+// 聊天内查找：在原文里找关键词（不分大小写），返回要涂色的位置
+const findRanges = (src, q) => {
+  const out = [];
+  if (!q || !src) return out;
+  const s = String(src).toLowerCase();
+  for (let i = s.indexOf(q); i !== -1; i = s.indexOf(q, i + q.length)) out.push([i, i + q.length]);
+  return out;
+};
+const withFind = (tv, src, q, color) => findRanges(src, q).reduce((el, [a, b]) => el.highlight_range(a, b, color), tv);
 // /btw（顺便问一句）的回答不进聊天记录，只在终端底部小框里，这里从屏幕上抓回来。
 // 小框长这样：一行「/btw 问题」，下面缩进 4 格是回答，最后一行带「Esc to close」。
 const dispW = (s) => [...s].reduce((n, ch) => n + (ch.codePointAt(0) > 0x2e7f ? 2 : 1), 0);
@@ -205,6 +214,12 @@ export default class Chat extends View {
     this.reqId = 0;
     cx.timer.every(500, (cx) => { if (this.working) { this.dots = (this.dots + 1) % 3; cx.notify(); } });
     this.scroll = ScrollHandle.new();
+    // 聊天内查找：⌘F 或工具栏「🔍 查找」打开，回车/↑ 往前（更早）找，↓ 往后找，Esc 关
+    this.findOpen = false;
+    this.findCur = -1;
+    this.findIn = InputState.new({ placeholder: "查找聊天内容，回车或 ↑ 找上一条，↓ 找下一条" });
+    this.findIn.on("change", (_e, cx) => this.findGo(cx, 0));
+    this.findIn.on("submit", (_e, cx) => this.findGo(cx, -1));
     this.input = TextareaState.new({ placeholder: "输入消息，自动换行，按 Enter 发送" });
     this.input.set_soft_wrap(true);
     this.input.set_auto_grow(2, 6);
@@ -1171,6 +1186,34 @@ export default class Chat extends View {
     else this.dispatchPending(cx, item);
   }
 
+  findQ() { return this.findOpen ? this.findIn.value().trim().toLowerCase() : ""; }
+  findHits() {
+    const q = this.findQ();
+    if (!q) return [];
+    const out = [];
+    this.msgs.forEach((m, i) => {
+      if (this.stripMediaPaths(m.text, m.media, m.who === "me").toLowerCase().includes(q)) out.push(i);
+    });
+    return out;
+  }
+  // dir：0 跳到最新一条命中（或保持当前），-1 往更早，1 往更新
+  findGo(cx, dir) {
+    const hits = this.findHits();
+    if (!hits.length) { this.findCur = -1; cx.notify(); return; }
+    let k = hits.indexOf(this.findCur);
+    if (k < 0) k = hits.length - 1;
+    else if (dir) k = (k + dir + hits.length) % hits.length;
+    this.findCur = hits[k];
+    this.scroll.scroll_to_item(this.findCur);
+    cx.notify();
+  }
+  toggleFind(cx, open = !this.findOpen) {
+    this.findOpen = open;
+    if (open) { this.findCur = -1; this.findIn.focus(); this.findGo(cx, 0); }
+    else { this.findCur = -1; this.input.focus(); }
+    cx.notify();
+  }
+
   render(cx) {
     const grp = shared("hualun.group");
     const wantKey = grp?.parent ? `grp:${grp.parent}` : this.target();
@@ -1189,6 +1232,8 @@ export default class Chat extends View {
       if (this.msgs[k]?.who === "me") { lastMeIdx = k; break; }
     }
     const curAddr = this.shown || this.addr;
+    const fq = this.findQ();
+    const fHits = fq ? this.findHits() : [];
     const pending = this.pendingByAddr.get(curAddr) || [];
     const btw = !grp?.parent ? this.btwByAddr.get(curAddr) : null;
     const hasAny = this.msgs.length > 0 || pending.length > 0 || Boolean(btw);
@@ -1205,7 +1250,9 @@ export default class Chat extends View {
         const isRecalled = !isGroupView && m.who === "me" && this.recalledKeys.has(`${curAddr}\u0000${meSig(m)}`);
         const canRecall = !isGroupView && m.who === "me" && !m.relay && i === lastMeIdx && pending.length === 0;
         const meDisplay = m.who === "me" ? this.stripMediaPaths(m.text, m.media, true) : "";
+        const fc = i === this.findCur ? "#ff9e3d" : "#ffd9a8";
         return v_flex().gap(3)
+          .when(Boolean(fq) && i === this.findCur, (el) => el.bg("#ffcf6630").rounded(4))
           .when(isGroupView && i > 0, (el) => el.pt(8).border_t(1).border_color(pal.dark ? pal.border : "#e6f0fa"))
           .child(h_flex().gap(6).items_center()
             .when(isGroupView && Boolean(m.badge), (el) => el.child(div().px(5).h(16).flex().items_center().rounded(3)
@@ -1222,7 +1269,7 @@ export default class Chat extends View {
             .child(div().text_color(skc("#6f8aa4")).child(`（正在${this.activity || "思考回复"}${m.tools > 0 ? ` · 已用 ${m.tools} 次工具` : ""}）`))))
           .when(!isLiveAi && m.who === "ai" && m.tools > 0, (el) => el.child(div().text_size(11).text_color("#7d93a8").child(`用了 ${m.tools} 次工具`)))
           .when(m.who === "me" && Boolean(meDisplay), (el) => el.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
-            .child(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}`, meDisplay).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(true).raw_html(false))))
+            .child(withFind(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}`, meDisplay).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(true).raw_html(false), meDisplay, fq, fc))))
           .when(m.who === "ai" && parts.length > 0, (el) => el.child(v_flex().pl(14).gap(6).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
             .children(parts.map((pt, j) => pt.type === "code"
               ? v_flex().rounded(5).border_1().border_color(pal.codeBorder).bg(pal.codeBg).overflow_hidden()
@@ -1234,8 +1281,8 @@ export default class Chat extends View {
                       .on_click(() => this.copyText(pt.code, "已复制到剪贴板"))
                       .child("📋 复制")))
                   .child(div().px(10).py(8).text_size(Math.max(11.5, this.size - 0.5)).text_color(pal.text)
-                    .child(TextView.markdown(`cc-${sk}-${this.shown || "c"}-${i}-${j}`, pt.code).text_color(pal.text).selectable(true).raw_html(false)))
-              : ((mk) => withMarks(TextView.markdown(`cm-${sk}-${this.shown || "c"}-${i}-${j}`, mk.text).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(true).raw_html(true), mk.ranges))(markU(pt.text))))))
+                    .child(withFind(TextView.markdown(`cc-${sk}-${this.shown || "c"}-${i}-${j}`, pt.code).text_color(pal.text).selectable(true).raw_html(false), pt.code, fq, fc)))
+              : ((mk) => withFind(withMarks(TextView.markdown(`cm-${sk}-${this.shown || "c"}-${i}-${j}`, mk.text).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(true).raw_html(true), mk.ranges), mk.text, fq, fc))(markU(pt.text))))))
           .when((m.media?.length ?? 0) > 0, (el) => el.child(h_flex().pl(14).pt(4).gap(8).flex_wrap()
             .children(m.media.map((med, j) => med.kind === "video"
               ? v_flex().id(`med-${this.shown || "c"}-${i}-${j}`).w(184).rounded(6).overflow_hidden()
@@ -1400,9 +1447,23 @@ export default class Chat extends View {
       : null;
     return v_flex().size_full().bg(pal.chatBg).rounded(10).border_1().border_color(pal.border).overflow_hidden()
       .on_drop((e, cx) => this.dropFiles(cx, e.paths))
+      .on_key_down((e, cx) => { if (e.keystroke === "cmd-f") { cx.stop_propagation(); this.toggleFind(cx, true); } })
       .child(head)
       .when(Boolean(groupBar), (el) => el.child(groupBar))
       .when(Boolean(planBar), (el) => el.child(planBar))
+      .when(this.findOpen, (el) => el.child(h_flex().id("chat-find").mx(8).mt(4).px(6).h(28).gap(4).items_center().rounded(3)
+        .bg(pal.msgBg).border_1().border_color(pal.border)
+        .on_key_down((e, cx) => {
+          if (e.key === "escape") { cx.stop_propagation(); this.toggleFind(cx, false); }
+          else if (e.keystroke === "up" || e.keystroke === "down") { cx.stop_propagation(); this.findGo(cx, e.keystroke === "up" ? -1 : 1); }
+        })
+        .child(div().text_size(12).child("🔍"))
+        .child(div().flex_1().min_w(0).child(Input.new(this.findIn).w_full().text_size(12).text_color(pal.text)))
+        .child(div().flex_none().text_size(11).text_color(fq && !fHits.length ? "#c9382e" : pal.headSub)
+          .child(!fq ? "" : fHits.length ? `${fHits.indexOf(this.findCur) + 1}/${fHits.length}` : "没找到"))
+        .child(tbtn("cf-up", "↑", (cx) => this.findGo(cx, -1)))
+        .child(tbtn("cf-down", "↓", (cx) => this.findGo(cx, 1)))
+        .child(tbtn("cf-x", "✕", (cx) => this.toggleFind(cx, false)))))
       .child(body)
       .child(gloss(h_flex().mx(8).mt(6).h(28).px(4).gap(2).items_center().border_1().border_color(pal.borderSoft), pal.toolTop, pal.toolBot, 28)
         .child(div().relative().child(tbtn("ct-font", "A 字体", (cx) => { this.fontBar = !this.fontBar; if (this.fontBar) this.emoji = false; cx.notify(); })))
@@ -1417,7 +1478,8 @@ export default class Chat extends View {
           .tooltip("立刻打断当前正在进行的回复（Esc）")
           .on_click((_e, cx) => this.stopWorking(cx)).child("⏹ 停止"))))
         .child(div().relative().flex_1())
-        .child(div().relative().child(tbtn("ct-term", "📜 聊天记录 / 终端", () => (sub?.addr ? run("terminal.peek", { terminal: sub.addr }) : run("layout.select", { stack: "main-stack", child: "main" }))))))
+        .child(div().relative().child(tbtn("ct-term", "📜 聊天记录 / 终端", () => (sub?.addr ? run("terminal.peek", { terminal: sub.addr }) : run("layout.select", { stack: "main-stack", child: "main" })))))
+        .child(div().relative().child(tbtn("ct-find", "🔍 查找聊天内容", (cx) => this.toggleFind(cx)).tooltip("在这个对话的聊天记录里搜关键词（⌘F）"))))
       .when(Boolean(this.previewPic), (el) => el.child(v_flex().mx(8).p(8).gap(6).bg(skc("#ffffff")).border_1().border_color(skc("#4b8bc5"))
         .child(h_flex().items_center().justify_between().text_size(11.5)
           .child(div().text_color(skc("#14365a")).font_semibold().child("图片预览（确认无误再发送）"))

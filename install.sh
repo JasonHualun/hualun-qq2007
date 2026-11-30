@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Hualun QQ2007 插件一键安装（仅 macOS，需已装好 Herdr）
-# 用法：./install.sh [--yes] [--call-name 名字] [--deepseek | --no-deepseek] [--deepseek-key-file 文件] [--gateway 网关地址 [--gateway-name 名字]] [--no-open-permissions]
-#   --yes              不提问，全部按默认（已有配置一律保留、不覆盖）
+# Hualun QQ2007 插件一键安装（仅 Apple 芯片的 Mac；没装 Herdr 会问你要不要帮装官方最新版）
+# 用法：./install.sh [--yes] [--install-agents 列表] [--call-name 名字] [--deepseek | --no-deepseek] [--deepseek-key-file 文件] [--gateway 网关地址 [--gateway-name 名字]] [--no-open-permissions]
+#   --yes              不提问，全部按默认（已有配置一律保留、不覆盖；没装 Herdr 直接帮装；不弹 AI 工具菜单、不帮装）
+#   --install-agents   不弹菜单，直接帮装这几家（逗号隔开）：claude,deepseek,gemini,codex,ollama
 #   --call-name        想被 AI 怎么称呼，默认「你」；已装过时用它可以直接改称呼
 #   --deepseek         接入 DeepSeek（本机没装 Claude Code 会先帮你装）
 #   --no-deepseek      不接 DeepSeek，也不问
@@ -41,6 +42,7 @@ DS_URL="https://api.deepseek.com/anthropic"
 GW_LABEL=""
 GW_URL="$DS_URL"   # 要接的网关地址：默认 DeepSeek，--gateway 换成别的
 OPEN_PERMS=ask    # ask | no
+INSTALL_AGENTS="" # --install-agents 给的列表（空格隔开）
 while [ $# -gt 0 ]; do
   case "$1" in
     -y|--yes) ASSUME_YES=1 ;;
@@ -63,7 +65,14 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { echo "--gateway-name 后面要跟名字" >&2; exit 2; }
       shift; GW_LABEL="$(printf '%s' "$1" | tr -d '\r\n')" ;;
     --no-open-permissions) OPEN_PERMS=no ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    --install-agents)
+      [ $# -ge 2 ] || { echo "--install-agents 后面要跟列表，比如 claude,codex" >&2; exit 2; }
+      shift; INSTALL_AGENTS="$(printf '%s' "$1" | tr ',' ' ')"
+      for _a in $INSTALL_AGENTS; do
+        case "$_a" in claude|deepseek|gemini|codex|ollama) ;; *) echo "--install-agents 不认识：${_a}（只能是 claude,deepseek,gemini,codex,ollama）" >&2; exit 2 ;; esac
+      done
+      [ -n "$INSTALL_AGENTS" ] || { echo "--install-agents 后面的列表是空的" >&2; exit 2; } ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "不认识的参数：${1}" >&2; exit 2 ;;
   esac
   shift
@@ -163,27 +172,127 @@ except Exception:
 PY
 }
 
-# 装 Claude Code：先试用户级 npm（不用管理员密码），不行再试官方安装脚本
-install_claude_code() {
-  if command -v claude >/dev/null 2>&1; then say "  已经有 claude 命令，跳过安装。"; return 0; fi
-  say "正在安装 Claude Code（装到 ~/.local/bin，不需要管理员密码）..."
-  if command -v npm >/dev/null 2>&1; then
-    say "  用 npm 装官方的 @anthropic-ai/claude-code（下面是安装过程）..."
-    npm install -g --prefix "${HOME}/.local" @anthropic-ai/claude-code || true
-  fi
-  # 两种方式都装到 ~/.local/bin；这个目录常常不在 PATH 里，后面测试 Key 要直接调 claude，先补进来
+# ---------- 帮装软件（Herdr、AI 工具）用的函数 ----------
+NPM_MIRROR="https://registry.npmmirror.com"
+HELPED_FILE="${DATA}/.herdr-qq-helped"   # 记下帮装了什么，卸载时提示怎么删（卸载本身不删这些软件）
+NEXT_STEPS=""                              # 帮装完每家下一步怎么登录，最后一起打印
+note_helped() {  # note_helped <名字:装法>
+  mkdir -p "$DATA"
+  { if [ -f "$HELPED_FILE" ]; then cat "$HELPED_FILE"; fi; printf '%s\n' "$1"; } | sort -u > "${HELPED_FILE}.tmp"
+  mv "${HELPED_FILE}.tmp" "$HELPED_FILE"
+}
+add_next() { NEXT_STEPS="${NEXT_STEPS}  · $*
+"; }
+# ~/.local/bin 常常不在 PATH 里，装完要直接调用新命令，先补进来
+use_local_bin() {
   case ":${PATH}:" in *":${HOME}/.local/bin:"*) ;; *) export PATH="${HOME}/.local/bin:${PATH}" ;; esac
   hash -r 2>/dev/null || true
+}
+# 跑官方安装脚本：先下载到临时文件再跑，下载失败（含超时）和安装出错能分开说。返回 2 = 下载失败
+run_official_script() {  # run_official_script <名字> <网址> <sh|bash>
+  local name="$1" url="$2" runner="$3" tmp rc=0
+  tmp="$(mktemp)"
+  say "  下载 ${name} 的官方安装脚本：${url}"
+  if ! curl -fsSL --connect-timeout 20 --max-time 300 "$url" -o "$tmp"; then
+    rm -f "$tmp"; warn "下载 ${url} 失败（网络连不上或超时）。"; return 2
+  fi
+  say "  运行官方安装脚本（下面是安装过程）..."
+  "$runner" "$tmp" || rc=$?
+  rm -f "$tmp"
+  [ "$rc" = 0 ] || warn "${name} 的官方安装脚本出错了（返回码 ${rc}）。"
+  return "$rc"
+}
+# 用 npm 装到 ~/.local（不用管理员密码）；下载失败时问要不要换国内镜像重试，不偷偷换源
+npm_install_user() {  # npm_install_user <包名>
+  local pkg="$1" a
+  say "  用 npm 装官方的 ${pkg}（装到 ~/.local，不需要管理员密码；下面是安装过程）..."
+  if npm install -g --prefix "${HOME}/.local" "$pkg"; then return 0; fi
+  warn "npm 装 ${pkg} 失败（多半是连不上 npm 官方源或超时）。"
+  a="$(ask "要改用国内镜像 ${NPM_MIRROR} 重试吗？[y/N]" n)"
+  case "$a" in y|Y|yes) ;; *) return 1 ;; esac
+  say "  改用国内镜像重试（只这一次，不改你的 npm 设置）..."
+  npm install -g --prefix "${HOME}/.local" "$pkg" --registry="$NPM_MIRROR"
+}
+
+# 装 Claude Code：先试用户级 npm（不用管理员密码），不行再试官方安装脚本
+# 来源：https://code.claude.com/docs/en/setup
+install_claude_code() {
+  if command -v claude >/dev/null 2>&1; then say "  已经有 claude 命令，跳过安装。"; return 0; fi
+  say "正在安装 Claude Code（装到 ~/.local，不需要管理员密码）..."
+  if command -v npm >/dev/null 2>&1 && npm_install_user @anthropic-ai/claude-code; then
+    use_local_bin
+    command -v claude >/dev/null 2>&1 && note_helped claude:npm
+  fi
+  use_local_bin
   if ! command -v claude >/dev/null 2>&1; then
-    say "  npm 方式没成，改用 Anthropic 官方安装脚本 https://claude.ai/install.sh（下面是安装过程）..."
-    curl -fsSL https://claude.ai/install.sh | bash || true
-    hash -r 2>/dev/null || true
+    say "  改用 Anthropic 官方安装脚本 https://claude.ai/install.sh ..."
+    run_official_script "Claude Code" https://claude.ai/install.sh bash || true
+    use_local_bin
+    command -v claude >/dev/null 2>&1 && note_helped claude:native
   fi
   if command -v claude >/dev/null 2>&1; then
     say "  ✅ Claude Code 装好了"
     return 0
   fi
-  warn "Claude Code 没装上。可以自己装（见 https://code.claude.com/docs 的安装说明），装好后再运行本脚本。"
+  warn "Claude Code 没装上。可以自己装（见 https://code.claude.com/docs/en/setup ），装好后再运行本脚本。"
+  warn "在国内网络可以用 npm 镜像装（没有 npm 先装 Node.js：https://nodejs.org ）：npm install -g --prefix ~/.local @anthropic-ai/claude-code --registry=${NPM_MIRROR}"
+  return 1
+}
+
+# 装 Codex（OpenAI）：有 npm 先用 npm（能换国内镜像），不行再用官方安装脚本（装到 ~/.local/bin）
+# 来源：https://github.com/openai/codex
+install_codex() {
+  if command -v codex >/dev/null 2>&1; then say "  已经有 codex 命令，跳过安装。"; return 0; fi
+  say "正在安装 Codex..."
+  if command -v npm >/dev/null 2>&1 && npm_install_user @openai/codex; then
+    use_local_bin; command -v codex >/dev/null 2>&1 && note_helped codex:npm
+  fi
+  use_local_bin
+  if ! command -v codex >/dev/null 2>&1; then
+    run_official_script Codex https://chatgpt.com/codex/install.sh sh || true
+    use_local_bin; command -v codex >/dev/null 2>&1 && note_helped codex:native
+  fi
+  if command -v codex >/dev/null 2>&1; then
+    say "  ✅ Codex 装好了"
+    add_next "Codex：终端里运行 codex，选「Sign in with ChatGPT」用 ChatGPT 账号登录（Plus 及以上）。"
+    return 0
+  fi
+  warn "Codex 没装上。手动装法见 https://github.com/openai/codex （国内网络可装 Node.js 后用 npm install -g --prefix ~/.local @openai/codex --registry=${NPM_MIRROR}）"
+  return 1
+}
+
+# 装 Gemini（agy，Google Antigravity 的命令行）：官方脚本，装到 ~/.local/bin/agy，不用管理员密码
+# 来源：https://antigravity.google/docs/install?tab=cli
+install_agy() {
+  if command -v agy >/dev/null 2>&1; then say "  已经有 agy 命令，跳过安装。"; return 0; fi
+  say "正在安装 Gemini（agy）..."
+  run_official_script "Gemini（agy）" https://antigravity.google/cli/install.sh bash || true
+  use_local_bin
+  if command -v agy >/dev/null 2>&1; then
+    note_helped agy:native
+    say "  ✅ agy 装好了"
+    add_next "Gemini（agy）：终端里运行 agy，会自动打开浏览器，用 Google 账号登录。"
+    return 0
+  fi
+  warn "agy 没装上。它没有可靠的国内镜像：换一个能连上 Google 的网络再重跑，或照 https://antigravity.google/docs/install?tab=cli 手动装。"
+  return 1
+}
+
+# 装 Ollama（本地模型）：官方脚本，装到 /Applications/Ollama.app；
+# 建 /usr/local/bin/ollama 命令时这个目录不可写会要开机密码（官方脚本自己用 sudo）
+# 来源：https://ollama.com/download/mac
+install_ollama() {
+  if command -v ollama >/dev/null 2>&1; then say "  已经有 ollama 命令，跳过安装。"; return 0; fi
+  say "正在安装 Ollama（装到 /Applications/Ollama.app；建 ollama 命令时可能要你输入开机密码）..."
+  run_official_script Ollama https://ollama.com/install.sh sh || true
+  hash -r 2>/dev/null || true
+  if command -v ollama >/dev/null 2>&1; then
+    note_helped ollama:native
+    say "  ✅ Ollama 装好了"
+    add_next "Ollama：先下一个模型，比如 ollama pull qwen3（几 GB），再重新运行本脚本把它接上。"
+    return 0
+  fi
+  warn "Ollama 没装上。可以手动下载 https://ollama.com/download/Ollama.dmg 安装（国内下载慢就多试几次，或换个网络）。"
   return 1
 }
 
@@ -339,11 +448,56 @@ backup_path() {  # backup_path <源路径> <备份里的相对目录>
 
 # ---------- 1. 环境检查 ----------
 [ "$(uname -s)" = "Darwin" ] || die "只支持 macOS。"
-[ -d "$HERDR_DIR" ] || die "没找到 ${HERDR_DIR}，请先安装并打开一次 Herdr。"
-# hc 是 Herdr 自带的命令，装在 ~/.local/bin；这个目录不在 PATH 里也能继续，最后会提示怎么加
-if ! command -v hc >/dev/null 2>&1 && [ ! -x "${BIN_DST}/hc" ]; then
-  die "找不到 hc 命令（Herdr 自带，一般在 ${BIN_DST}/hc），请确认 Herdr 装好并打开过一次。"
+# Herdr 官网写明 macOS 版只支持 Apple 芯片。用 Rosetta 跑的终端 uname -m 会报 x86_64，再看一眼 proc_translated
+if [ "$(uname -m)" != arm64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" != 1 ]; then
+  die "这台 Mac 是 Intel 芯片（$(uname -m)）。Herdr 的 macOS 版只支持 Apple 芯片（M1 及以后，见 https://herdr.dev ），所以本插件也装不了。"
 fi
+HERDR_INSTALL_URL="https://releases.herdr.dev/app/install.sh"
+# hc 是 Herdr 自带的命令，装在 ~/.local/bin；这个目录不在 PATH 里也能继续，最后会提示怎么加
+has_hc() { command -v hc >/dev/null 2>&1 || [ -x "${BIN_DST}/hc" ]; }
+herdr_app_path() {
+  local p
+  # HERDR_QQ_APP_DIRS 仅测试用（只认这一个目录）：在假 HOME 里测试时不让它看到真机 /Applications 里的 Herdr
+  if [ -n "${HERDR_QQ_APP_DIRS:-}" ]; then set -- "$HERDR_QQ_APP_DIRS"; else set -- "${HOME}/Applications" /Applications; fi
+  for p in "$@"; do
+    p="${p}/Herdr.app"
+    [ -d "$p" ] && { printf '%s' "$p"; return 0; }
+  done
+  return 0
+}
+# 没装 Herdr：问一句，用官方命令装最新版；装好（或早就装了但没打开过）就打开一次，等配置目录和 hc 出现
+# 官方安装脚本把 Herdr.app 放进 ~/Applications、herdr-app / herdr-core / hc 放进 ~/.local/bin，不用 sudo
+ensure_herdr() {
+  local app a waited=0 limit="${HERDR_QQ_WAIT_SECS:-180}"
+  app="$(herdr_app_path)"
+  if [ -z "$app" ] && ! command -v herdr-app >/dev/null 2>&1 && [ ! -x "${BIN_DST}/herdr-app" ]; then
+    say "== 安装 Herdr =="
+    say "没找到 Herdr（本插件是装在 Herdr 里的）。可以帮你装官方最新版："
+    say "  官方命令：curl -fsSL ${HERDR_INSTALL_URL} | sh"
+    say "  装到 ~/Applications/Herdr.app，命令放在 ~/.local/bin，不需要管理员密码。"
+    a="$(ask '要帮你装 Herdr 吗？[Y/n]' y)"
+    case "$a" in
+      y|Y|yes) ;;
+      *) die "那就先自己装好 Herdr（https://herdr.dev ）并打开一次，再运行本脚本。" ;;
+    esac
+    if ! run_official_script Herdr "$HERDR_INSTALL_URL" sh; then
+      die "Herdr 没装上。可以手动下载 https://releases.herdr.dev/app/Herdr.dmg 安装、打开一次，再运行本脚本。"
+    fi
+    note_helped herdr
+    say "  ✅ Herdr 装好了"
+    app="$(herdr_app_path)"
+  fi
+  say "正在打开 Herdr，等它第一次启动生成配置（最多等 ${limit} 秒）..."
+  if [ -n "$app" ]; then open "$app" >/dev/null 2>&1 || true; else open -a Herdr >/dev/null 2>&1 || true; fi
+  while [ ! -d "$HERDR_DIR" ] || ! has_hc; do
+    if [ "$waited" -ge "$limit" ]; then
+      die "等了 ${limit} 秒还没看到 ${HERDR_DIR} 和 hc 命令。请手动打开一次 Herdr，等窗口出来后再运行本脚本。"
+    fi
+    sleep 2; waited=$((waited+2))
+  done
+  say "  ✅ Herdr 已就绪"
+}
+if [ ! -d "$HERDR_DIR" ] || ! has_hc; then ensure_herdr; fi
 # 界面汉化插件（zh-*）是照 Herdr 0.1.18 自带插件改的；版本不一样不拦，只提醒
 HERDR_TESTED="0.1.18"
 _ha="$(command -v herdr-app 2>/dev/null || true)"; [ -n "$_ha" ] || { [ -x "${BIN_DST}/herdr-app" ] && _ha="${BIN_DST}/herdr-app"; }
@@ -362,10 +516,11 @@ if ! command -v zstd >/dev/null 2>&1 \
   say "（提示：没装 zstd，Codex 对话的聊天记录读不了、只能看终端；brew install zstd 后就行，其他功能不受影响）"
 fi
 
-say "== 查找本机的 AI Agent 命令行 =="
 # 命令 → 插件里的 provider id（顺序即默认优先级：claude > agy > codex > ollama）
 CMDS=(claude agy codex ollama)
 PIDS=(claude gemini codex ollama)
+DS_CODE_DIR="${HOME}/.claude-deepseek"
+detect_agents() {
 FOUND=()
 OLLAMA_MODEL=""
 for i in "${!CMDS[@]}"; do
@@ -393,12 +548,90 @@ for i in "${!CMDS[@]}"; do
 done
 # deepseek-code：借 Claude Code 外壳跑 DeepSeek、和 Claude 订阅并存的启动器（本仓库 bin/ 里带，下面会装到 ~/.local/bin）。
 # 只在你放好了 Key（~/.claude-deepseek/deepseek-key 或环境变量 DEEPSEEK_API_KEY）时接成单独一家「DeepSeek」；怎么放见 docs/INSTALL.md
-DS_CODE_DIR="${HOME}/.claude-deepseek"
 if command -v claude >/dev/null 2>&1 && { [ -s "${DS_CODE_DIR}/deepseek-key" ] || [ -n "${DEEPSEEK_API_KEY:-}" ]; }; then
   say "  ✅ deepseek-code（找到 DeepSeek 的 Key，单独接成一家 DeepSeek）"
   FOUND+=(deepseek)
 fi
+}
+say "== 查找本机的 AI Agent 命令行 =="
+detect_agents
+
+# ---------- 没装的 AI 工具：列菜单让用户勾（--yes 不弹、不帮装；--install-agents 直接装列出的） ----------
+MENU_DONE=0
+want_agent() { case " ${AGENT_PICK} " in *" $1 "*) return 0 ;; esac; return 1; }
+AGENT_PICK=""
+if [ -n "$INSTALL_AGENTS" ]; then
+  AGENT_PICK=" ${INSTALL_AGENTS} "
+  MENU_DONE=1
+elif [ "$ASSUME_YES" = 0 ]; then
+  # 编号固定：1 Claude Code  2 DeepSeek  3 Gemini  4 Codex  5 Ollama；只列没装的
+  MENU_IDS=""
+  say ""
+  say "== 想再装哪些 AI 工具？（可多选，直接回车跳过）=="
+  if ! command -v claude >/dev/null 2>&1; then
+    say "  1) Claude Code —— Anthropic 官方，要 Claude 账号（Pro / Max 等订阅）或 Anthropic API"
+    MENU_IDS="${MENU_IDS} 1"
+  fi
+  if [ "$DS_MODE" = auto ] && [ "$GW_URL" = "$DS_URL" ] && [ "$(existing_base_url)" != "$DS_URL" ] \
+     && ! { [ -s "${DS_CODE_DIR}/deepseek-key" ] || [ -n "${DEEPSEEK_API_KEY:-}" ]; }; then
+    say "  2) DeepSeek —— 借 Claude Code 的外壳跑 DeepSeek，要 DeepSeek 的 API Key（按量付费）。在中国大陆等用不了 Claude 的地方选这个"
+    MENU_IDS="${MENU_IDS} 2"
+  fi
+  if ! command -v agy >/dev/null 2>&1; then
+    say "  3) Gemini（agy）—— Google Antigravity 的命令行，用 Google 账号登录"
+    MENU_IDS="${MENU_IDS} 3"
+  fi
+  if ! command -v codex >/dev/null 2>&1; then
+    say "  4) Codex —— OpenAI 出的，用 ChatGPT 账号登录"
+    MENU_IDS="${MENU_IDS} 4"
+  fi
+  if ! command -v ollama >/dev/null 2>&1; then
+    say "  5) Ollama —— 在本机跑开源模型，不花钱，但要下几 GB 模型，人设、聊天记录这几块功能用不了"
+    MENU_IDS="${MENU_IDS} 5"
+  fi
+  if [ -n "$MENU_IDS" ]; then
+    MENU_DONE=1
+    a="$(ask "输入编号（多个用空格或逗号隔开，直接回车跳过）：" "")"
+    for n in $(printf '%s' "$a" | sed 's/，/ /g; s/,/ /g'); do
+      case " ${MENU_IDS} " in *" ${n} "*) ;; *) warn "没有 ${n} 这个选项，忽略。"; continue ;; esac
+      case "$n" in 1) AGENT_PICK="${AGENT_PICK} claude" ;; 2) AGENT_PICK="${AGENT_PICK} deepseek" ;;
+                   3) AGENT_PICK="${AGENT_PICK} gemini" ;; 4) AGENT_PICK="${AGENT_PICK} codex" ;; 5) AGENT_PICK="${AGENT_PICK} ollama" ;; esac
+    done
+    [ -n "$AGENT_PICK" ] || say "  跳过，不帮装。"
+  else
+    say "  五家都装了，不用再装。"
+  fi
+fi
 DS_DONE=0
+if [ -n "$AGENT_PICK" ]; then
+  say ""
+  say "== 帮你装选中的 AI 工具（登录、填 Key 由你自己来）=="
+  if want_agent claude; then
+    _had_claude=0; command -v claude >/dev/null 2>&1 && _had_claude=1
+    install_claude_code || true
+  fi
+  if want_agent deepseek; then
+    if want_agent claude; then
+      warn "Claude Code 和 DeepSeek 都选了：接上 DeepSeek 后 claude 命令会走 DeepSeek。想两个并存，见 docs/INSTALL.md 的 deepseek-code。"
+    fi
+    if claude_has_subscription; then
+      warn "这台机器的 claude 已经登录了 Claude 订阅，不把它改成 DeepSeek。想并存，见 docs/INSTALL.md 的 deepseek-code。"
+    elif setup_deepseek; then
+      DS_DONE=1
+    fi
+    DS_MODE=no   # 这次已经试过接 DeepSeek（成没成都算），后面不再问、不再重试
+  fi
+  # 新装的 Claude Code 没接上 DeepSeek，就要用户自己登录 Claude 账号
+  if want_agent claude && [ "$_had_claude" = 0 ] && [ "$DS_DONE" = 0 ] && command -v claude >/dev/null 2>&1; then
+    add_next "Claude Code：终端里运行 claude，按浏览器提示登录 Claude 账号（要 Pro / Max 等订阅，免费版不行）。"
+  fi
+  want_agent gemini && { install_agy || true; }
+  want_agent codex && { install_codex || true; }
+  want_agent ollama && { install_ollama || true; }
+  say ""
+  say "== 装完再查一遍 =="
+  detect_agents
+fi
 # 有没有「完整支持」的 Agent（Claude Code / Gemini / Codex）；只有 ollama 不算
 FULL_FOUND=0
 if [ ${#FOUND[@]} -gt 0 ]; then
@@ -408,7 +641,8 @@ if [ ${#FOUND[@]} -gt 0 ]; then
 fi
 
 if [ ${#FOUND[@]} -eq 0 ]; then
-  if [ "$DS_MODE" = no ] || { [ "$DS_MODE" = auto ] && [ "$ASSUME_YES" = 1 ]; }; then
+  if [ "$DS_MODE" = no ] || { [ "$DS_MODE" = auto ] && { [ "$ASSUME_YES" = 1 ] || [ "$MENU_DONE" = 1 ]; }; }; then
+    [ -z "$NEXT_STEPS" ] || { say ""; say "帮你装好的 AI 工具，下一步："; printf '%s' "$NEXT_STEPS"; }
     die "一个 AI Agent 命令行都没找到。请先装好其中一个（比如 Claude Code 的 claude 命令），再运行本脚本。"
   fi
   say ""
@@ -441,7 +675,7 @@ if [ "$DS_DONE" = 0 ] && [ "$DS_MODE" != no ] && [ "$FULL_FOUND" = 0 ]; then
   say "可以再装一个 Claude Code 配 ${GW_NAME} 的 API，把功能补齐。"
   if [ "$DS_MODE" = yes ]; then
     setup_deepseek && { DS_DONE=1; FOUND=(claude "${FOUND[@]}"); FULL_FOUND=1; } || true
-  elif [ "$ASSUME_YES" = 0 ]; then
+  elif [ "$ASSUME_YES" = 0 ] && [ "$MENU_DONE" = 0 ]; then
     a="$(ask '要装吗？[Y/n]' y)"
     case "$a" in
       y|Y|yes) setup_deepseek && { DS_DONE=1; FOUND=(claude "${FOUND[@]}"); FULL_FOUND=1; } || true ;;
@@ -454,7 +688,7 @@ fi
 if [ "$DS_DONE" = 0 ] && [ "$DS_MODE" != no ] && command -v claude >/dev/null 2>&1 && ! claude_has_subscription; then
   if [ "$DS_MODE" = yes ]; then
     setup_deepseek && DS_DONE=1 || true
-  elif [ "$ASSUME_YES" = 0 ] && [ -z "$(existing_base_url)" ] && ! claude_has_api_key; then
+  elif [ "$ASSUME_YES" = 0 ] && [ "$MENU_DONE" = 0 ] && [ -z "$(existing_base_url)" ] && ! claude_has_api_key; then
     say "（想用别的 API，不用 DeepSeek：这里先选 n，装好后跟你的 AI 说「照 ${REPO}/docs/INSTALL.md 帮我接别的 API 网关」，它会问你网关地址，Key 还是像这样由你自己敲、不进聊天）"
     a="$(ask 'claude 装了但还没配 Key。要接 DeepSeek 的 API 吗？[Y/n]' y)"
     case "$a" in
@@ -915,4 +1149,9 @@ fi
 say "  ${step}. 想要窗口抖动：打开「系统设置 → 隐私与安全性 → 辅助功能」，给 Herdr 打开权限。"
 step=$((step+1))
 say "  ${step}. 完全退出并重新打开 Herdr，插件才会生效。"
-say "卸载：${REPO}/uninstall.sh（会保留 ${DATA} 里你的数据）"
+if [ -n "$NEXT_STEPS" ]; then
+  step=$((step+1))
+  say "  ${step}. 帮你装好的 AI 工具，登录或填 Key 要你自己来："
+  printf '%s' "$NEXT_STEPS"
+fi
+say "卸载：${REPO}/uninstall.sh（会保留 ${DATA} 里你的数据；帮你装的 Herdr 和 AI 工具不会删）"

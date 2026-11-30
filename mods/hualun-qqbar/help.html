@@ -141,6 +141,7 @@
 <section id="agent"><h2>🔌 接 AI / API 网关 / 本地模型</h2><div class="b">
   <table>
     <tr><th>想做什么</th><th>怎么做</th></tr>
+    <tr><td>还没装 AI 工具 / 想再装一家</td><td>在项目文件夹重新运行 <code>./install.sh</code>，它会列出没装的（Claude Code、DeepSeek、Gemini、Codex、Ollama）让你输编号勾选；<b>在中国大陆等用不了 Claude 的地方选 DeepSeek</b>。登录、填 Key 由你自己来。只支持 Apple 芯片的 Mac</td></tr>
     <tr><td>新装了 Claude Code、Gemini（agy）、Codex</td><td>在项目文件夹重新运行 <code>./install.sh</code>，问到 <code>models.json</code> 时回答 <code>y</code></td></tr>
     <tr><td>没订阅，用 DeepSeek 的 API 跑 Claude Code</td><td><code>./install.sh --deepseek</code>，按提示填 Key（Key 不会出现在聊天里）</td></tr>
     <tr><td>用别家兼容 Anthropic 接口的 API 网关</td><td><code>./install.sh --gateway 网关地址</code>，或跟 AI 说「帮我接别的 API 网关」</td></tr>

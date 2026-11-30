@@ -34,10 +34,11 @@
 
 ## 要求
 
-- macOS（窗口抖动、粘贴图片等用到系统自带工具）
-- 已安装 Herdr
-- 一个 AI Agent 命令行：Claude Code、Gemini（agy）、Codex 或 Ollama（本地模型要先 `ollama pull` 一个模型）
-  - 一个都没有也行：安装脚本会问你要不要帮你装 Claude Code，并用 **DeepSeek 的 API** 跑起来（按量付费，比订阅便宜），你只需要一个 DeepSeek API Key
+- **Apple 芯片（M1 及以后）的 Mac**：Herdr 的 macOS 版只支持 Apple 芯片，Intel Mac 装不了
+- Herdr：没装也行，安装脚本会问一句，帮你用官方命令装最新版并打开一次
+- 一个 AI Agent 命令行：Claude Code、DeepSeek（借 Claude Code 外壳）、Gemini（agy）、Codex 或 Ollama（本地模型要先 `ollama pull` 一个模型）
+  - 没装的，安装脚本会列出来让你勾，勾哪个装哪个（都装在你自己的用户目录，Ollama 例外，见 [docs/INSTALL.md](docs/INSTALL.md)）；登录、填 Key 由你自己来
+  - **在中国大陆等用不了 Claude 的地方，选 DeepSeek**：用 DeepSeek 的 API 跑（按量付费），你只需要一个 DeepSeek API Key
 - python3 3.9 或更新（macOS 自带的就够）
 - 可选：Google Chrome（抽屉网页预览、浏览器小窗）、ffmpeg（视频缩略图）
 - 已自带：Claude Code 的进度条插件 plan-progress（侧栏进度条、群顶部「📌 群任务清单」，MIT 许可的第三方插件，安装时问你要不要装）。⚠️ 它用的是 Claude Code 的**试验性插件接口**，Claude Code 升级后可能失效，见 [docs/INSTALL.md](docs/INSTALL.md)「群任务清单」一节
@@ -75,7 +76,12 @@ cd hualun-qq2007
 ./install.sh
 ```
 
-装完完全退出 Herdr 再打开。详细说明见 [docs/INSTALL.md](docs/INSTALL.md)。安装脚本会先查你电脑上有哪些 Agent，只接已有的；一个都没有会问你要不要帮忙装 Claude Code 并接 DeepSeek（用 `--yes` 不提问时不会帮装），其余情况不替你装任何东西。
+装完完全退出 Herdr 再打开。详细说明见 [docs/INSTALL.md](docs/INSTALL.md)。安装脚本会：
+
+- 没装 Herdr：问你要不要装，同意就用官方命令装最新版、自动打开一次（`--yes` 时直接装）
+- 查你电脑上有哪些 Agent，没装的列成菜单让你勾（可多选，回车跳过）；下载失败时问你要不要改用国内镜像重试，不会自己偷偷换源
+- `--yes` 时不弹菜单、不帮装 AI 工具；脚本化部署用 `--install-agents claude,deepseek,gemini,codex,ollama` 指定要装的
+- 卸载不会删帮你装的 Herdr 和 AI 工具（已经是你的软件了），只在最后告诉你怎么删
 
 ## 版本和反馈
 

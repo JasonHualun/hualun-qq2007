@@ -300,6 +300,26 @@ elif [ "$RESTORE" = 1 ]; then
   say "  没有安装前的备份可恢复"
 fi
 
+# ---------- 5. 安装时帮装的软件：不删（已经是你的软件了），只告诉你怎么删 ----------
+HELPED_FILE="${DATA}/.herdr-qq-helped"
+if [ -s "$HELPED_FILE" ]; then
+  say ""
+  say "== 这些是安装时帮你装的，没有删（已经是你自己的软件了）。要删的话这样删 =="
+  while IFS= read -r h; do
+    case "$h" in
+      herdr)          say "  · Herdr：退出 Herdr，把 ~/Applications/Herdr.app 拖进废纸篓，再删 ~/.local/bin 里的 herdr-app、herdr-core、hc；设置在 ~/.config/herdr-app" ;;
+      claude:npm)     say "  · Claude Code：npm uninstall -g --prefix ~/.local @anthropic-ai/claude-code（设置和聊天记录在 ~/.claude、~/.claude.json）" ;;
+      claude:native)  say "  · Claude Code：rm -f ~/.local/bin/claude && rm -rf ~/.local/share/claude（设置和聊天记录在 ~/.claude、~/.claude.json）" ;;
+      codex:npm)      say "  · Codex：npm uninstall -g --prefix ~/.local @openai/codex（设置在 ~/.codex）" ;;
+      codex:native)   say "  · Codex：rm -f ~/.local/bin/codex，再删 ~/.codex/packages（整个 ~/.codex 是它的设置和记录）" ;;
+      agy:native)     say "  · Gemini（agy）：rm -f ~/.local/bin/agy（设置在 ~/.gemini/antigravity-cli）" ;;
+      ollama:native)  say "  · Ollama：退出 Ollama，把 /Applications/Ollama.app 拖进废纸篓，删 /usr/local/bin/ollama（可能要开机密码）；下载的模型在 ~/.ollama" ;;
+      *)              say "  · ${h}" ;;
+    esac
+  done < "$HELPED_FILE"
+  rm -f "$HELPED_FILE"
+fi
+
 say ""
 say "✅ 卸载完成。你的数据（好友、模型、记忆本）还在 ${DATA}，没动。"
 [ -d "$REMOVED" ] && say "移除的文件在 ${REMOVED}，确认不要了可以自己删掉。"

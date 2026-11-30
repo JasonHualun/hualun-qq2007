@@ -4,10 +4,10 @@
 
 必须有：
 
-- macOS
-- 已安装并打开过一次 Herdr（`~/.config/herdr-app` 存在，`~/.local/bin/hc` 存在）
+- **Apple 芯片（M1 及以后）的 Mac**：Herdr 官网（https://herdr.dev ）写明 macOS 版只支持 Apple 芯片。脚本一开头就查，Intel Mac 直接说明原因退出
+- Herdr（`~/.config/herdr-app` 和 `~/.local/bin/hc` 存在）。没装也行，见下面「帮你装 Herdr」
 - 一个 AI Agent 命令行：`claude`（Claude Code）、`agy`（Gemini）、`codex` 或 `ollama`（本地模型：至少 `ollama pull` 过一个模型，ollama 服务要开着）
-  - 一个都没有也行：安装脚本会问你要不要帮你装 Claude Code，并用 DeepSeek 的 API 跑（见下面「用 DeepSeek 的 API 跑 Claude Code」）
+  - 没装的可以让脚本帮你装，见下面「帮你装 AI 工具」。**在中国大陆等用不了 Claude 的地方选 DeepSeek**（见下面「用 DeepSeek 的 API 跑 Claude Code」）
 - `python3` 3.9 或更新（macOS 自带的就够；没有的话运行 `xcode-select --install`）
 
 可选（没有也能装，只是对应功能用不了）：
@@ -18,7 +18,34 @@
 | `ffmpeg` | 聊天窗里视频的缩略图 | 视频不显示缩略图 |
 | `zstd`（`brew install zstd`） | 读 Codex 对话的聊天记录（会话是 zstd 压缩的） | Codex 对话只能在终端视图里看；Python 3.14+ 也能读，不用装 |
 
-安装脚本不会替你安装任何依赖。唯一的例外：一个 Agent 都没找到（或者只有 ollama 本地模型）、并且你同意时，它会帮你装 Claude Code 并接上 DeepSeek。
+上面这些可选依赖，安装脚本不会替你装。它只会在你同意时帮你装 Herdr 和你勾选的 AI 工具（见下面两节）。
+
+### 帮你装 Herdr
+
+没找到 Herdr 时，脚本先问一句「要帮你装 Herdr 吗？」（`--yes` 时直接装），同意就运行 Herdr 官方安装命令 `curl -fsSL https://releases.herdr.dev/app/install.sh | sh`（来源 https://herdr.dev 首页），安装过程照常显示给你看：
+
+- 它下载最新版、校验 SHA-256，把 `Herdr.app` 放进 `~/Applications`，`herdr-app`、`herdr-core`、`hc` 放进 `~/.local/bin`，**不需要管理员密码**。
+- 装完脚本自动打开一次 Herdr，等 `~/.config/herdr-app` 和 `hc` 出现（最多 3 分钟）再往下装。等不到就提示你手动打开一次 Herdr、再重新运行脚本。
+- 已经装了但没打开过的，不重装，只帮你打开一次。
+- 下载失败：提示你手动下载 https://releases.herdr.dev/app/Herdr.dmg 安装。
+
+### 帮你装 AI 工具
+
+脚本查完本机有哪些 Agent，把没装的列成菜单，你输编号（可多选，用空格或逗号隔开；直接回车跳过）：
+
+| 编号 | 选项 | 要什么 | 怎么装（官方方式） |
+|---|---|---|---|
+| 1 | Claude Code | Claude 账号（Pro / Max 等订阅）或 Anthropic API | 有 npm 先 `npm install -g --prefix ~/.local @anthropic-ai/claude-code`，不行再用 `curl -fsSL https://claude.ai/install.sh \| bash`；都装到 `~/.local`（[来源](https://code.claude.com/docs/en/setup)） |
+| 2 | DeepSeek | DeepSeek API Key（按量付费）。**中国大陆等用不了 Claude 的地方选这个** | 先装 Claude Code，再走下面「用 DeepSeek 的 API 跑 Claude Code」的 Key 流程 |
+| 3 | Gemini（agy） | Google 账号 | `curl -fsSL https://antigravity.google/cli/install.sh \| bash`，装到 `~/.local/bin/agy`（[来源](https://antigravity.google/docs/install?tab=cli)） |
+| 4 | Codex | ChatGPT 账号（Plus 及以上） | 有 npm 先 `npm install -g --prefix ~/.local @openai/codex`，不行再用 `curl -fsSL https://chatgpt.com/codex/install.sh \| sh`，装到 `~/.local/bin`（[来源](https://github.com/openai/codex)） |
+| 5 | Ollama | 不要账号，要几 GB 硬盘放模型 | `curl -fsSL https://ollama.com/install.sh \| sh`：装到 `/Applications/Ollama.app`，建 `/usr/local/bin/ollama` 时这个目录不可写会**要你输开机密码**（[来源](https://ollama.com/download/mac)） |
+
+- Claude 能不能用由你自己判断，脚本不探测你在哪个地区。
+- 登录、填 Key 都由你自己来：装完脚本会把每家下一步怎么登录列在最后（DeepSeek 直接问你要 Key）。
+- 下载失败（网络不通或超时）时：npm 装的会问你「要改用国内镜像 https://registry.npmmirror.com 重试吗」，你同意才换，只换这一次，不改你的 npm 设置；Gemini、Ollama 没有可靠的国内镜像，会告诉你失败原因和手动装法。
+- `--yes` 时不弹菜单、不帮装；脚本化部署用 `--install-agents claude,deepseek,gemini,codex,ollama` 指定要装哪几家（DeepSeek 还要配 `--deepseek-key-file`）。
+- 帮你装了什么记在 `~/.claude/herdr-quota/.herdr-qq-helped`，卸载时不删这些软件，只告诉你怎么删。
 
 ## 安装
 
@@ -30,10 +57,9 @@ cd hualun-qq2007
 
 脚本会依次做这些事：
 
-1. 检查系统、Herdr 和 python3 版本。
-2. 查找本机有哪些 Agent 命令行，只接入已经装好的。默认 Agent 按 claude > agy > codex > ollama 的顺序选第一个找到的。ollama 装了但还没有模型时不接入。
-   - 一个都没有：问你要不要帮你装 Claude Code 并用 DeepSeek 的 API 跑；同意就问你要 Key，验证通过后写进 `~/.claude/settings.json`。
-   - 装了 claude 但没登录过：问你要不要接 DeepSeek；已经登录 Claude 订阅的一律不碰。
+1. 检查系统（Apple 芯片的 Mac）、Herdr（没装就问你要不要帮装）和 python3 版本。
+2. 查找本机有哪些 Agent 命令行，没装的列菜单让你勾（见上面「帮你装 AI 工具」），装完再查一遍，只接入已经装好的。默认 Agent 按 claude > agy > codex > ollama 的顺序选第一个找到的。ollama 装了但还没有模型时不接入。
+   - `--yes` 时不弹菜单。这时一个都没有就退出；只有 ollama、或装了 claude 但没登录过时，加了 `--deepseek` 才会接 DeepSeek。
 3. 问你想让 AI 怎么称呼你（直接回车就叫「你」），写进 `~/.claude/herdr-quota/profile.json`。
 4. 在 `~/.claude/herdr-quota/` 生成配置：
    - `models.json`：可选的模型，只列你装了的 Agent
@@ -64,7 +90,8 @@ cd hualun-qq2007
 
 | 参数 | 作用 |
 |---|---|
-| `--yes` | 不提问，全按默认（已有配置一律保留） |
+| `--yes` | 不提问，全按默认（已有配置一律保留；没装 Herdr 直接帮装；不弹 AI 工具菜单、不帮装） |
+| `--install-agents 列表` | 不弹菜单，直接帮装这几家，逗号隔开：`claude,deepseek,gemini,codex,ollama` |
 | `--call-name 名字` | 直接指定称呼；已经装过时，用它重新运行就能改称呼（旧的 `profile.json` 先备份）。示例 Bot 人设里的称呼是第一次安装时写进去的，不会跟着改 |
 | `--deepseek` | 接入 DeepSeek（本机没装 Claude Code 会先帮你装） |
 | `--no-deepseek` | 不接 DeepSeek，也不问 |
@@ -97,8 +124,8 @@ Claude Code 支持把请求发到任何兼容 Anthropic 接口的服务，DeepSe
 
 | 本机情况 | 安装脚本怎么做 |
 |---|---|
-| 一个 Agent 都没有 | 问你要不要装 Claude Code + 接 DeepSeek |
-| 装了 `claude`，没登录过 Claude 订阅 | 问你要不要接 DeepSeek |
+| AI 工具菜单里勾了 DeepSeek（或 `--install-agents deepseek`） | 需要的话先装 Claude Code，再问你要 Key |
+| 没弹菜单（`--yes` 等），加了 `--deepseek` | 照接（`--yes` 时要配 `--deepseek-key-file`） |
 | 装了 `claude`，已经登录 Claude 订阅 | 不问、不碰（想接就加 `--deepseek`） |
 
 要准备的：一个 DeepSeek API Key，去 https://platform.deepseek.com 申请。
@@ -281,7 +308,7 @@ Herdr 开的对话终端都是「保活」的（`hc` 的 keep）：电脑或 Her
 - 放开的 Agent 权限、自动标过信任的文件夹撤回（只撤安装脚本改的，见上面「放开 Agent 权限」）。
 - 安装脚本写进 `~/.claude/settings.json` 的 DeepSeek 配置撤掉（只删 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN` 两项；你自己配的别的网关不碰），原文件备份到 `~/.herdr-qq-backup/<时间>-uninstalled/claude/`。
 - 你的数据 `~/.claude/herdr-quota/`（好友、模型、称呼、记忆本）保留不动；彻底不要了再手动删掉。
-- 安装时帮你装的 Claude Code 不会卸（你可能还在别处用它）；不要了按 Claude Code 官方说明自己卸。
+- 安装时帮你装的 Herdr 和 AI 工具（Claude Code、Gemini、Codex、Ollama）不会卸，已经是你自己的软件了。卸载最后会按安装时记的（`~/.claude/herdr-quota/.herdr-qq-helped`）列出「这些是安装时帮你装的，要删的话这样删」，照着做就行。
 - 卸载后完全退出并重新打开 Herdr。
 
 ## 模板

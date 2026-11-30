@@ -57,7 +57,7 @@ Ollama 不在菜单里（它的官方安装要开机密码）：自己去 https:
 
 - **新装**：先问「数据放 `~/hualun-qq2007` 可以吗？回车确认，或输入别的路径」。路径可以带空格、中文、`~`；不存在就建；已存在且里面有东西会再确认一次。`--yes` 用默认位置，`--data-dir 路径` 直接指定。
 - **以前装过的**（有 `~/.claude/herdr-quota`）：不问、不搬，照旧用它。
-- 位置记在指针文件 `~/.config/herdr-app/hualun-qq2007.json`（`{"dataDir": "绝对路径"}`）。插件、命令、Skill 都先读它，没有这个文件就用旧位置 `~/.claude/herdr-quota`。
+- 位置记在指针文件 `~/.config/herdr-app/hualun-qq2007.json`（`{"dataDir": "绝对路径"}`，也可以写成 `~/` 开头）。重装时有指针就直接用，不再问路径；卸载也保留它。插件、命令、Skill 都先读它，没有这个文件就用旧位置 `~/.claude/herdr-quota`。
 - 想搬家：退出 Herdr，把整个文件夹挪走，改指针文件里的 `dataDir`（没有就新建），再重新运行 `./install.sh`（Skill 里写的路径会跟着换）。
 - 每次安装结束都会在数据文件夹里重写一份 `安装清单.md`：每个子目录干什么、装到 Herdr / Claude / 命令文件夹等固定位置的东西、帮装的软件和删法、改过的配置和卸载怎么还原。换哪家 AI，让它读这一份就能找到全部东西。
 
@@ -326,7 +326,7 @@ Herdr 开的对话终端都是「保活」的（`hc` 的 keep）：电脑或 Her
 - 启动文件（`~/.zshrc` 等）里「重启后自动接回」那一段整段删掉，其余逐字不动。
 - 放开的 Agent 权限、自动标过信任的文件夹撤回（只撤安装脚本改的，见上面「放开 Agent 权限」）。
 - 安装脚本写进 `~/.claude/settings.json` 的 DeepSeek 配置撤掉（只删 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN` 两项；你自己配的别的网关不碰），原文件备份到 `~/.herdr-qq-backup/<时间>-uninstalled/claude/`。
-- 你的数据文件夹（好友、模型、称呼、记忆本）保留不动，最后会提示位置；彻底不要了再手动删掉。指针文件 `~/.config/herdr-app/hualun-qq2007.json` 和 `安装清单.md` 挪进备份。
+- 你的数据文件夹（好友、模型、称呼、记忆本）保留不动，最后会提示位置；彻底不要了再手动删掉。指针文件 `~/.config/herdr-app/hualun-qq2007.json` 也留着，重装自动用回这个位置；想彻底删就把数据文件夹和指针都删掉。`安装清单.md` 挪进备份。
 - 安装脚本以并存模式写的 `~/.claude-deepseek/deepseek-key` 挪到 `~/.herdr-qq-backup/<时间>-uninstalled/claude-deepseek/`（权限 600）；你自己放的不碰。
 - 安装时帮你装的 Herdr、AI 工具（Claude Code、Gemini、Codex）和 Node.js 不会卸，已经是你自己的软件了。卸载最后会按安装时记的（`数据文件夹/.herdr-qq-helped`）列出「这些是安装时帮你装的，要删的话这样删」，照着做就行。
 - 卸载后完全退出并重新打开 Herdr。

@@ -20,6 +20,8 @@ def _hq_data():
     try:
         with open(_o.path.expanduser("~/.config/herdr-app/hualun-qq2007.json"), encoding="utf-8") as fh:
             d = _j.load(fh).get("dataDir")
+        if isinstance(d, str) and d.startswith("~/"):
+            d = _o.path.expanduser("~") + d[1:]
         if isinstance(d, str) and d.startswith("/"):
             return d.rstrip("/") or "/"
     except Exception:

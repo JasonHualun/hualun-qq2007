@@ -80,7 +80,7 @@ def write(data, repo, pointer):
     a("")
     a(f"- 位置：`{data}`")
     if os.path.exists(pointer):
-        a(f"- 位置记在指针文件 `{pointer}`（`dataDir` 一项）。插件、命令都先读它；没有这个文件就用旧位置 `~/.claude/herdr-quota`。")
+        a(f"- 位置记在指针文件 `{pointer}`（`dataDir` 一项）。插件、命令都先读它（`dataDir` 可以写绝对路径，也可以 `~/` 开头）；没有这个文件就用旧位置 `~/.claude/herdr-quota`。")
     else:
         a(f"- 用的是旧位置，没有指针文件（插件、命令找不到 `{pointer}` 时就用 `~/.claude/herdr-quota`）。")
     a("- 想搬家：退出 Herdr，把整个文件夹挪到新位置，改指针文件里的 `dataDir`（没有就新建：`{\"dataDir\": \"新的绝对路径\"}`），再重新运行 install.sh（Skill 里写的路径会跟着换）。")
@@ -123,7 +123,7 @@ def write(data, repo, pointer):
         shown.update(skills)
     for d in sorted(set(groups) - shown):
         a(f"- `{tilde(d)}/`：" + "、".join(sorted(groups[d])))
-    a(f"- **指针文件** `{tilde(pointer)}`：记数据文件夹在哪" + ("" if os.path.exists(pointer) else "（本机没有，用旧位置）"))
+    a(f"- **指针文件** `{tilde(pointer)}`：记数据文件夹在哪（卸载时保留）" + ("" if os.path.exists(pointer) else "（本机没有，用旧位置）"))
     a("")
 
     a("## 改过的你的配置（卸载时只撤我们加的，别的不动）")
@@ -170,8 +170,8 @@ def write(data, repo, pointer):
     a("## 怎么卸载")
     a("")
     a(f"在项目文件夹运行 `{repo}/uninstall.sh`（不提问加 `--yes`；想拿回安装前被盖掉的同名文件加 `--restore`）。")
-    a("会挪走上面「固定位置」的东西、撤回「改过的配置」、删掉指针文件，并列出帮装软件的删法。")
-    a(f"数据文件夹 `{data}`（好友、记忆本）默认保留，彻底不要了再自己删。")
+    a("会挪走上面「固定位置」的东西、撤回「改过的配置」，并列出帮装软件的删法。")
+    a(f"数据文件夹 `{data}`（好友、记忆本）和指针文件 `{pointer}` 都保留，重装会自动用回这个位置、不再问路径；想彻底删就删掉这两样。")
     a("")
     out = os.path.join(data, "安装清单.md")
     tmp = out + ".tmp"

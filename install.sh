@@ -129,6 +129,8 @@ read_pointer() {
 import json, sys
 try:
     d = json.load(open(sys.argv[1], encoding="utf-8")).get("dataDir")
+    if isinstance(d, str) and d.startswith("~/"):
+        import os; d = os.path.expanduser("~") + d[1:]
     if isinstance(d, str) and d.startswith("/") and "\n" not in d:
         print(d.rstrip("/") or "/")
 except Exception:
@@ -194,9 +196,9 @@ choose_data_dir() {
   fi
   say "  数据文件夹：${DATA}"
 }
-# 新装时写指针（Herdr 的配置目录这时已经有了）；用旧位置的不写
+# 新装时写指针（Herdr 的配置目录这时已经有了）；用旧位置的、已有指针的不写
 write_pointer() {
-  [ "$DATA_SRC" = new ] || [ "$DATA_SRC" = pointer ] || return 0
+  [ "$DATA_SRC" = new ] || return 0   # 已有指针的不重写（用户手写的 ~/ 写法原样保留）
   mkdir -p "$HERDR_DIR"
   python3 - "$POINTER" "$DATA" <<'PY'
 import json, os, sys

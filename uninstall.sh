@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hualun QQ2007 插件卸载：移除装上去的插件（含汉化版 zh-* 和 toast-edited）、命令、布局、主题、快捷键、Skill（总控、子对话、Gemini 子对话、QQ 好友管理）、
-# 接进 Claude Code 的状态栏、会话钩子和进度条插件 plan-progress、放开的 Agent 权限和自动信任的文件夹、rc 文件里的「重启后自动接回」那段、API 网关配置和数据文件夹指针，保留数据文件夹（新装默认 ~/hualun-qq2007，老用户 ~/.claude/herdr-quota）里的数据
+# 接进 Claude Code 的状态栏、会话钩子和进度条插件 plan-progress、放开的 Agent 权限和自动信任的文件夹、rc 文件里的「重启后自动接回」那段、API 网关配置，保留数据文件夹和指针文件（新装默认 ~/hualun-qq2007，老用户 ~/.claude/herdr-quota）里的数据
 # 用法：./uninstall.sh [--yes] [--restore]
 #   --yes      不提问（默认不恢复旧版本）
 #   --restore  卸载后从「第一次安装前」的备份恢复原来的同名插件/命令/布局/主题/Skill
@@ -26,6 +26,8 @@ DATA="$(python3 - "$POINTER" <<'PY' 2>/dev/null || true
 import json, sys
 try:
     d = json.load(open(sys.argv[1], encoding="utf-8")).get("dataDir")
+    if isinstance(d, str) and d.startswith("~/"):
+        import os; d = os.path.expanduser("~") + d[1:]
     if isinstance(d, str) and d.startswith("/") and "\n" not in d:
         print(d.rstrip("/") or "/")
 except Exception:
@@ -331,11 +333,7 @@ if [ -s "$HELPED_FILE" ]; then
   rm -f "$HELPED_FILE"
 fi
 
-# ---------- 6. 指针文件和安装清单：挪进备份（数据文件夹本身留着） ----------
-if [ -f "$POINTER" ]; then
-  mkdir -p "${REMOVED}/herdr-app"
-  mv "$POINTER" "${REMOVED}/herdr-app/" && say "  移除数据文件夹指针 ${POINTER}"
-fi
+# ---------- 6. 安装清单挪进备份；指针文件和数据文件夹一样留着（重装自动用回这个位置） ----------
 if [ -f "${DATA}/安装清单.md" ]; then
   mkdir -p "${REMOVED}/data"
   mv "${DATA}/安装清单.md" "${REMOVED}/data/"
@@ -343,6 +341,9 @@ fi
 
 say ""
 say "✅ 卸载完成。你的数据（好友、模型、记忆本）还在 ${DATA}，没动；彻底不要了再自己删。"
+if [ -f "$POINTER" ]; then
+  say "数据和指针都留着，重装会自动用回这个位置；想彻底删就删掉 ${DATA} 和 ${POINTER}"
+fi
 [ ! -d "${DATA}/tools" ] || say "帮你装的 Node.js 和用它装的 AI 工具在 ${DATA}/tools，也没删（删法见上面）。"
 [ -d "$REMOVED" ] && say "移除的文件在 ${REMOVED}，确认不要了可以自己删掉。"
 say "完全退出并重新打开 Herdr 生效。"

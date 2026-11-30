@@ -1,8 +1,16 @@
 // 花伦：QQ 2007「添加 / 编辑身份 Agent 好友」弹窗。
-// 持久化保存到 ~/.claude/herdr-quota/friends.json；添加成功播原版 QQ 咳嗽声（cough.wav）。
+// 持久化保存到 <数据文件夹>/friends.json；添加成功播原版 QQ 咳嗽声（cough.wav）。
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { exec, home, props, closeOverlay, readTextFile, pickFolder, pickFiles, setShared, shared, notify } from "herdr";
+// 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
+// DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
+let DATA = `${home()}/.claude/herdr-quota`;
+const DATA_READY = readTextFile(`${home()}/.config/herdr-app/hualun-qq2007.json`).then((x) => {
+  try { const d = JSON.parse(x || "{}").dataDir; if (typeof d === "string" && d.startsWith("/")) DATA = d.replace(/\/+$/, "") || "/"; } catch {}
+  return DATA;
+}).catch(() => DATA);
+const dread = (rel) => DATA_READY.then((d) => readTextFile(`${d}/${rel}`));
 
 // 换皮肤：下面代码里写的是冰蓝配色，显示时按当前皮肤换成对应颜色（皮肤表在 hualun-agents 的 SKINS）
 const SKIN_KEY = {"#ffffff": "msgBg", "#2475c9": "primary", "#2f84d4": "barBot", "#17579d": "barBorder", "#175599": "primaryDark", "#15569c": "primaryDark", "#14365a": "btnText", "#5b7898": "headSub", "#6f8aa4": "headSub", "#79a7d4": "border", "#7aaed8": "border", "#8abae8": "border", "#4b8bc5": "btnBorder", "#e6f2ff": "navBg", "#e8f3ff": "navBg", "#e4f2fd": "navBg", "#9cc3e6": "borderSoft", "#b8d4ee": "borderSoft", "#a9cbea": "borderSoft", "#b5d4f0": "borderSoft", "#a6c9e8": "secBorder", "#0b2c52": "headText", "#f3f9ff": "headTop", "#f7fbff": "headTop", "#f6fbff": "toolTop", "#dbeeff": "btnBot", "#d4e8fa": "btnBot", "#f5faff": "btnTop", "#fbfdff": "btnTop", "#f3f8fd": "btnTop", "#174370": "navText", "#eff7fe": "chatBg", "#eef7ff": "codeBg", "#eef5fc": "secTop", "#e1f0fc": "secTop", "#cde2f5": "secBot", "#cce4f8": "secBot", "#e2f0fc": "toolBot", "#dceefc": "codeHead", "#d7ebfb": "headBot", "#0b5cb8": "aiColor"};
@@ -92,7 +100,7 @@ export default class FriendDialog extends View {
     this.grpBaseName = "";
     const f = p.friend ?? null;
     this.editId = f?.id ?? null;
-    this.file = `${home()}/.claude/herdr-quota/friends.json`;
+    Object.defineProperty(this, "file", { get: () => `${DATA}/friends.json` });
     this.groups = Array.isArray(p.groups) && p.groups.length ? [...p.groups] : [...DEFAULT_GROUPS];
     this.group = f?.group || this.groups[0] || "葬爱·ゞAI家族灬";
     this.avatar = f?.avatar || "a2";
@@ -104,7 +112,7 @@ export default class FriendDialog extends View {
     this.cwd = f?.cwd || "";
     this.profile = f?.profile || "";
     this.error = "";
-    readTextFile(`${home()}/.claude/herdr-quota/models.json`).then((raw) => {
+    dread(`models.json`).then((raw) => {
       try { const d = raw ? JSON.parse(raw) : null; if (d?.providers?.length) this.modelsCfg = d; } catch {}
       if (!this.model) this.model = this.defaultPv()?.id ?? "";
       cx.notify();
@@ -137,7 +145,7 @@ export default class FriendDialog extends View {
 
   async loadStore() {
     // 文件不存在时返回 null（当成空）；读出错（太大、没权限）直接抛错中止，不能当成空去覆盖。
-    const raw = await readTextFile(this.file);
+    const raw = await dread("friends.json");
     if (!raw || !raw.trim()) return { groups: [...DEFAULT_GROUPS], friends: [] };
     // 若已有文件但解析损坏，抛错中止保存，绝不静默清空已有好友。
     const d = JSON.parse(raw);
@@ -148,7 +156,7 @@ export default class FriendDialog extends View {
   }
 
   async saveStore(data) {
-    const mk = await exec("mkdir", ["-p", `${home()}/.claude/herdr-quota`]);
+    const mk = await exec("mkdir", ["-p", `${DATA}`]);
     if (mk.code !== 0) throw new Error(mk.stderr || "建目录失败");
     // 原子写入：先写临时文件再 mv 替换，避免并发截断；临时文件名加随机数，同一毫秒两次保存也不撞。
     const tmp = `${this.file}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;

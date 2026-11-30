@@ -33,9 +33,25 @@ import subprocess
 import sys
 import time
 
+
+def _hq_data():
+    """Hualun QQ2007 的数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。"""
+    import json as _j, os as _o
+    try:
+        with open(_o.path.expanduser("~/.config/herdr-app/hualun-qq2007.json"), encoding="utf-8") as fh:
+            d = _j.load(fh).get("dataDir")
+        if isinstance(d, str) and d.startswith("/"):
+            return d.rstrip("/") or "/"
+    except Exception:
+        pass
+    return _o.path.expanduser("~/.claude/herdr-quota")
+
+
+HQ_DATA = _hq_data()
+
 HOME = os.path.expanduser("~")
 HC = shutil.which("hc") or os.path.join(HOME, ".local/bin/hc")
-DATA = os.path.join(HOME, ".claude/herdr-quota")
+DATA = HQ_DATA
 SID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # 接回时允许带上的启动参数：参数名 → 值的校验（None 表示不带值）
 FLAG_RULES = {

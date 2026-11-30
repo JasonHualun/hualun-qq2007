@@ -1,8 +1,24 @@
 # 通过 Antigravity 官方 CLI `agy -p "/usage"` 获取 Gemini 5小时 / 本周真实额度百分比与重置时间。
-# 带 3 分钟本地缓存（~/.claude/herdr-quota/gemini-quota.json），传 --force 强制立即刷新。
+# 带 3 分钟本地缓存（<数据文件夹>/gemini-quota.json），传 --force 强制立即刷新。
 import json, os, re, shutil, subprocess, sys, time
 
-CACHE = os.path.expanduser("~/.claude/herdr-quota/gemini-quota.json")
+
+def _hq_data():
+    """Hualun QQ2007 的数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。"""
+    import json as _j, os as _o
+    try:
+        with open(_o.path.expanduser("~/.config/herdr-app/hualun-qq2007.json"), encoding="utf-8") as fh:
+            d = _j.load(fh).get("dataDir")
+        if isinstance(d, str) and d.startswith("/"):
+            return d.rstrip("/") or "/"
+    except Exception:
+        pass
+    return _o.path.expanduser("~/.claude/herdr-quota")
+
+
+HQ_DATA = _hq_data()
+
+CACHE = os.path.join(HQ_DATA, "gemini-quota.json")
 TTL = 180  # 3 分钟缓存，既实时又省资源
 
 def read_cache():

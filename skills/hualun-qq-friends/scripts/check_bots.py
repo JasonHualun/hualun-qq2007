@@ -13,7 +13,23 @@ import re
 import sys
 from pathlib import Path
 
-FRIENDS = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.home() / ".claude/herdr-quota/friends.json"
+
+def _hq_data():
+    """Hualun QQ2007 的数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。"""
+    import json as _j, os as _o
+    try:
+        with open(_o.path.expanduser("~/.config/herdr-app/hualun-qq2007.json"), encoding="utf-8") as fh:
+            d = _j.load(fh).get("dataDir")
+        if isinstance(d, str) and d.startswith("/"):
+            return d.rstrip("/") or "/"
+    except Exception:
+        pass
+    return _o.path.expanduser("~/.claude/herdr-quota")
+
+
+HQ_DATA = _hq_data()
+
+FRIENDS = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(HQ_DATA) / "friends.json"
 SKILLS = Path.home() / ".claude/skills"
 # 安装时下面这个占位符会换成用户设的称呼；没换（直接在仓库里跑）也不影响其他检查
 CALL = re.escape("__CALLNAME__")

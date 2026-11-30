@@ -39,7 +39,7 @@ The interface, the bundled agent personas and the docs are in Chinese.
 - **A Mac with Apple silicon (M1 or later)**. Herdr's macOS build only supports Apple silicon, so Intel Macs are out
 - [Herdr](https://herdr.dev). Not installed yet? The installer asks once, installs the latest release with the official command and opens it once
 - At least one agent CLI: Claude Code, DeepSeek (through the Claude Code shell), Gemini (agy), Codex, or Ollama with a model pulled
-  - The installer lists the ones you are missing and installs the ones you tick (into your home folder; Ollama is the exception, see docs/INSTALL.md). You sign in or enter keys yourself
+  - The installer lists the ones you are missing and installs the ones you tick (into your home folder, no admin password). Ollama is not installed for you: install it yourself, pull a model, and the installer connects it. You sign in or enter keys yourself
   - **Where Claude is not available (mainland China, for example), pick DeepSeek**: it runs on the DeepSeek API (pay-as-you-go) and only needs a DeepSeek API key
 - python3 3.9+ (the one that ships with macOS is fine)
 - Optional: Google Chrome (web preview in the drawer), ffmpeg (video thumbnails)
@@ -55,7 +55,7 @@ cd hualun-qq2007
 ./install.sh
 ```
 
-Then quit Herdr completely and open it again. If Herdr is missing, the installer offers to install it (`--yes` installs it without asking). It then lists the agent CLIs you don't have and lets you pick some by number (Enter skips). If a download fails it asks before retrying through a mirror in China; it never switches sources silently. `--yes` shows no menu and installs no agents; for scripted setups use `--install-agents claude,deepseek,gemini,codex,ollama`. `./uninstall.sh` leaves Herdr and the agents it installed in place and tells you how to remove them. It backs up anything it replaces, and `./uninstall.sh` puts everything back. Full details (in Chinese) are in [docs/INSTALL.md](docs/INSTALL.md). If you get stuck, ask your own AI agent to read that file and follow it.
+Then quit Herdr completely and open it again. If Herdr is missing, the installer offers to install it (`--yes` installs it without asking). It then lists the agent CLIs you don't have and lets you pick some by number (Enter skips). If a download fails it asks before retrying through a mirror in China; it never switches sources silently. `--yes` shows no menu and installs no agents; for scripted setups use `--install-agents claude,deepseek,gemini,codex`. Official native installers come first; Node.js is only needed when installing through npm, and only then does the installer offer to put a private copy of Node.js in the data folder (no admin password, your own Node is untouched; never with `--yes`). On a first install it asks where to keep your data (default `~/hualun-qq2007`; existing installs keep `~/.claude/herdr-quota`), and every run writes `安装清单.md` (install manifest: what was installed where, what was changed, how to remove it) into that folder. `./uninstall.sh` leaves Herdr and the agents it installed in place and tells you how to remove them. It backs up anything it replaces, and `./uninstall.sh` puts everything back. Full details (in Chinese) are in [docs/INSTALL.md](docs/INSTALL.md). If you get stuck, ask your own AI agent to read that file and follow it.
 
 Useful flags:
 
@@ -65,8 +65,9 @@ Useful flags:
 | `--deepseek` / `--no-deepseek` | Connect / don't connect Claude Code to the DeepSeek API |
 | `--gateway URL` | Use another Anthropic-compatible API gateway instead of DeepSeek |
 | `--yes` | Don't ask, use the defaults (installs Herdr if missing; no agent menu) |
-| `--mirror` | Install agents through the npm mirror in China (`registry.npmmirror.com`), also with `--yes` |
-| `--install-agents LIST` | Install these agents without the menu, comma-separated: `claude,deepseek,gemini,codex,ollama` |
+| `--data-dir PATH` | Where to keep your data on a first install (default `~/hualun-qq2007`); ignored if already installed |
+| `--mirror` | Install agents through the npm mirror in China (`registry.npmmirror.com`) and Node.js from npmmirror, also with `--yes` |
+| `--install-agents LIST` | Install these agents without the menu, comma-separated: `claude,deepseek,gemini,codex` |
 | `--no-open-permissions` | Keep the agents asking before they act (by default the installer opens permissions) |
 
 ## Current limitations

@@ -15,7 +15,7 @@
     herdr-trust --undo      按记录逐项撤回：值还是我们写的才还原成原值（原来没有就删掉）；你后来自己改过的不动。
                             撤完和第一次改之前一样的设置文件，把原文件逐字放回。
 
-改了什么都记在 ~/.claude/herdr-quota/.herdr-qq-perms.json；原来已经是放开档位的不动、不记。
+改了什么都记在 <数据文件夹>/.herdr-qq-perms.json；原来已经是放开档位的不动、不记。
 开对话时出任何错都安静退出、返回 0，不影响开对话。"""
 import copy
 import json
@@ -24,8 +24,24 @@ import re
 import shutil
 import sys
 
+
+def _hq_data():
+    """Hualun QQ2007 的数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。"""
+    import json as _j, os as _o
+    try:
+        with open(_o.path.expanduser("~/.config/herdr-app/hualun-qq2007.json"), encoding="utf-8") as fh:
+            d = _j.load(fh).get("dataDir")
+        if isinstance(d, str) and d.startswith("/"):
+            return d.rstrip("/") or "/"
+    except Exception:
+        pass
+    return _o.path.expanduser("~/.claude/herdr-quota")
+
+
+HQ_DATA = _hq_data()
+
 HOME = os.path.expanduser("~")
-DATA = os.path.join(HOME, ".claude/herdr-quota")
+DATA = HQ_DATA
 REC = os.path.join(DATA, ".herdr-qq-perms.json")
 CC = {"claude": os.path.join(HOME, ".claude"), "deepseek": os.path.join(HOME, ".claude-deepseek")}
 AGY = os.path.join(HOME, ".gemini/antigravity-cli/settings.json")

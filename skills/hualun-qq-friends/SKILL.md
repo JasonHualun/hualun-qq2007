@@ -11,8 +11,8 @@ description: 在 Hualun QQ2007 界面中管理 Bot（好友列表与好友分类
 
 ## 1. 文件位置
 
-- **人设数据（唯一真源）**：`~/.claude/herdr-quota/friends.json`（安装时已用示例生成；不存在就按下方格式新建）。__CALLNAME__在好友弹窗里改的就是这份。
-- **Bot 的家（记忆本）**：`~/.claude/herdr-quota/bots/<id>/MEMORY.md`，由 Bot 自己读写，规矩只写在 `~/.claude/herdr-quota/bots/记忆规矩.md`。拉起时插件会自动建文件夹，并在开场白里指向这份规矩（`hualun-agents/main.js` 的 `botMemoryBlock`）。人设不复制到这里。
+- **人设数据（唯一真源）**：`__DATA__/friends.json`（安装时已用示例生成；不存在就按下方格式新建）。__CALLNAME__在好友弹窗里改的就是这份。
+- **Bot 的家（记忆本）**：`__DATA__/bots/<id>/MEMORY.md`，由 Bot 自己读写，规矩只写在 `__DATA__/bots/记忆规矩.md`。拉起时插件会自动建文件夹，并在开场白里指向这份规矩（`hualun-agents/main.js` 的 `botMemoryBlock`）。人设不复制到这里。
 - **界面源码（如需核对字段）**：
   - 弹窗：`~/.config/herdr-app/mods/hualun-friend/main.js`
   - 侧栏列表：`~/.config/herdr-app/mods/hualun-agents/main.js`
@@ -74,7 +74,7 @@ description: 在 Hualun QQ2007 界面中管理 Bot（好友列表与好友分类
 | `name` | 好友昵称，规则见第 3 节。 |
 | `group` | 所属分类名，必须是 `groups` 里已有的一项。 |
 | `avatar` | 从 `"a2"` 到 `"a131"` 中挑选（`a1` 留给__CALLNAME__本人），**必须和人设性别对上**：先读 `~/.config/herdr-app/mods/hualun-agents/avatars/分类.json`，女 Bot 只从「女」里挑，男 Bot 只从「男」里挑，「动物」男女都可。尽量不重样（先看 friends.json 里已用的），没空位时宁可和别人重样也不配错性别。以后再加头像，要同步改 `分类.json` 和两个插件里的 `AVATARS` 数量。 |
-| `model` | 提供商 ID：`"claude"` / `"gemini"` / `"codex"` / `"ollama"` 等（实际可用列表读 `~/.claude/herdr-quota/models.json`）。有总控的 `Agent档案.md` 就按它选；碰家人、账号、健康这类隐私信息的岗位，慎选第三方模型。 |
+| `model` | 提供商 ID：`"claude"` / `"gemini"` / `"codex"` / `"ollama"` 等（实际可用列表读 `__DATA__/models.json`）。有总控的 `Agent档案.md` 就按它选；碰家人、账号、健康这类隐私信息的岗位，慎选第三方模型。 |
 | `submodel` | 可选子模型版本（如 `sonnet`/`opus`/`haiku`，或 `models.json` 里该提供商列出的版本；留空用该提供商默认版本）。 |
 | `level` | 可选思考等级：`"low"` / `"medium"`（默认）/ `"high"`；本地模型留空 `""`。 |
 | `profile` | QQ 资料卡一行标签（悬停显示），如 `"31岁 · 御姐 · 狮子座 · O型 · ENTJ · 北京"`。 |

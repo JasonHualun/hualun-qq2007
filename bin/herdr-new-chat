@@ -15,9 +15,25 @@ import subprocess
 import sys
 import time
 
+
+def _hq_data():
+    """Hualun QQ2007 的数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。"""
+    import json as _j, os as _o
+    try:
+        with open(_o.path.expanduser("~/.config/herdr-app/hualun-qq2007.json"), encoding="utf-8") as fh:
+            d = _j.load(fh).get("dataDir")
+        if isinstance(d, str) and d.startswith("/"):
+            return d.rstrip("/") or "/"
+    except Exception:
+        pass
+    return _o.path.expanduser("~/.claude/herdr-quota")
+
+
+HQ_DATA = _hq_data()
+
 HOME = os.path.expanduser("~")
-FRIENDS_FILE = os.path.join(HOME, ".claude/herdr-quota/friends.json")
-MODELS_FILE = os.path.join(HOME, ".claude/herdr-quota/models.json")
+FRIENDS_FILE = os.path.join(HQ_DATA, "friends.json")
+MODELS_FILE = os.path.join(HQ_DATA, "models.json")
 HERDR_APP = os.path.join(HOME, ".local/bin/herdr-app")
 HC_BIN = "hc"
 
@@ -39,9 +55,9 @@ class CliError(Exception):
 
 
 def _call_name():
-    """用户称呼：~/.claude/herdr-quota/profile.json 的 callName；没填默认「用户」（写进给 AI 的提示词）。"""
+    """用户称呼：<数据文件夹>/profile.json 的 callName；没填默认「用户」（写进给 AI 的提示词）。"""
     try:
-        with open(os.path.expanduser("~/.claude/herdr-quota/profile.json"), encoding="utf-8") as fh:
+        with open(os.path.join(HQ_DATA, "profile.json"), encoding="utf-8") as fh:
             return str(json.load(fh).get("callName") or "").strip() or "用户"
     except Exception:
         return "用户"
@@ -156,7 +172,7 @@ def build_launch_argv(pv, submodel=None, level=None, persona=""):
     if full_prompt:
         # 人设写成文件再用 --append-system-prompt-file 带上：重启后「复活」会连这个参数一起接回，人设不丢
         import hashlib
-        pdir = os.path.expanduser("~/.claude/herdr-quota/personas")
+        pdir = os.path.join(HQ_DATA, "personas")
         os.makedirs(pdir, exist_ok=True)
         ppath = os.path.join(pdir, hashlib.sha1(full_prompt.encode("utf-8")).hexdigest()[:16] + ".md")
         if not os.path.exists(ppath):
@@ -172,9 +188,9 @@ def bot_memory_block(bot):
     bid = re.sub(r"[^A-Za-z0-9_-]+", "_", str(bot.get("id") or "")).strip("_")
     if not bid:
         return ""
-    bdir = os.path.join(HOME, ".claude/herdr-quota/bots", bid)
+    bdir = os.path.join(HQ_DATA, "bots", bid)
     os.makedirs(bdir, exist_ok=True)
-    rules = os.path.join(HOME, ".claude/herdr-quota/bots/记忆规矩.md")
+    rules = os.path.join(HQ_DATA, "bots/记忆规矩.md")
     return f"【我的记忆】开工先读 {rules}，按它读写你的记忆本 {bdir}/MEMORY.md。"
 
 

@@ -1,11 +1,19 @@
 // 底部额度栏：按当前打开/聚焦的大模型显示对应额度（Claude 显示 Claude，Antigravity/Gemini 显示 Gemini 真实 5小时/本周进度条与重置倒计时）。
-// 只显示本机装了的：看 ~/.claude/herdr-quota/models.json 里有哪些 provider（安装脚本按本机找到的 Agent 生成）。
-// Claude 订阅额度：读 ~/.claude/herdr-quota/quota.json（Claude Code 状态栏命令 herdr-statusline 写入，安装脚本经你同意后接上）。
-// Gemini 订阅额度：通过官方 `agy -p "/usage"` 获取并缓存到 ~/.claude/herdr-quota/gemini-quota.json（本 mod 自带的 agy_usage.py）。
+// 只显示本机装了的：看 <数据文件夹>/models.json 里有哪些 provider（安装脚本按本机找到的 Agent 生成）。
+// Claude 订阅额度：读 <数据文件夹>/quota.json（Claude Code 状态栏命令 herdr-statusline 写入，安装脚本经你同意后接上）。
+// Gemini 订阅额度：通过官方 `agy -p "/usage"` 获取并缓存到 <数据文件夹>/gemini-quota.json（本 mod 自带的 agy_usage.py）。
 // 今日花费：hualun-agents 的 scan.py 汇总进 hualun-desk.json 的 today（按 API 价折算，订阅用户只是参考）。
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { exec, home, readTextFile, watchFolder, theme, notify, run, layout, focused, panes, agents, shared } from "herdr";
+// 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
+// DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
+let DATA = `${home()}/.claude/herdr-quota`;
+const DATA_READY = readTextFile(`${home()}/.config/herdr-app/hualun-qq2007.json`).then((x) => {
+  try { const d = JSON.parse(x || "{}").dataDir; if (typeof d === "string" && d.startsWith("/")) DATA = d.replace(/\/+$/, "") || "/"; } catch {}
+  return DATA;
+}).catch(() => DATA);
+const dread = (rel) => DATA_READY.then((d) => readTextFile(`${d}/${rel}`));
 
 const findNode = (n, id) => n?.id === id ? n : (n?.children ?? []).reduce((f, c) => f ?? findNode(c, id), null);
 
@@ -29,7 +37,7 @@ function span(ms) {
 
 export default class Quota extends View {
   init(_props, cx) {
-    this.dir = `${home()}/.claude/herdr-quota`;
+    Object.defineProperty(this, "dir", { get: () => `${DATA}` });
     this.data = null;
     this.gemini = null;
     this.gemBusy = false;
@@ -41,6 +49,7 @@ export default class Quota extends View {
     cx.timer.every(60000, (cx) => this.load(cx));
     cx.timer.every(5 * 60000, (cx) => this.refreshGemini(cx, false));
     cx.spawn(async (cx) => {
+      await DATA_READY;
       await exec("mkdir", ["-p", this.dir]);
       for (;;) {
         try { await watchFolder(this.dir); } catch { return; }
@@ -64,16 +73,16 @@ export default class Quota extends View {
 
   load(cx) {
     cx.spawn(async (cx) => {
-      const text = await readTextFile(`${this.dir}/quota.json`).catch(() => "");
+      const text = await dread(`quota.json`).catch(() => "");
       try { this.data = text ? JSON.parse(text) : null; } catch {}
-      const mtext = await readTextFile(`${this.dir}/models.json`).catch(() => "");
+      const mtext = await dread(`models.json`).catch(() => "");
       try {
         const ids = (JSON.parse(mtext)?.providers ?? []).map((x) => x?.id);
         this.installed = { claude: ids.includes("claude") || ids.includes("deepseek"), gemini: ids.includes("gemini") };
       } catch {}
-      const desk = await readTextFile(`${this.dir}/hualun-desk.json`).catch(() => "");
+      const desk = await dread(`hualun-desk.json`).catch(() => "");
       try { this.today = desk ? JSON.parse(desk).today : null; } catch {}
-      const gtext = await readTextFile(`${this.dir}/gemini-quota.json`).catch(() => "");
+      const gtext = await dread(`gemini-quota.json`).catch(() => "");
       try {
         const g = gtext ? JSON.parse(gtext) : null;
         if (g?.windows?.length) this.gemini = g;

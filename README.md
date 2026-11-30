@@ -37,7 +37,7 @@
 - **Apple 芯片（M1 及以后）的 Mac**：Herdr 的 macOS 版只支持 Apple 芯片，Intel Mac 装不了
 - Herdr：没装也行，安装脚本会问一句，帮你用官方命令装最新版并打开一次
 - 一个 AI Agent 命令行：Claude Code、DeepSeek（借 Claude Code 外壳）、Gemini（agy）、Codex 或 Ollama（本地模型要先 `ollama pull` 一个模型）
-  - 没装的，安装脚本会列出来让你勾，勾哪个装哪个（都装在你自己的用户目录，Ollama 例外，见 [docs/INSTALL.md](docs/INSTALL.md)）；登录、填 Key 由你自己来
+  - 没装的，安装脚本会列出来让你勾，勾哪个装哪个（都装在你自己的用户目录，不要管理员密码）；登录、填 Key 由你自己来。Ollama 不帮装，自己装好、下了模型，安装脚本会自动接上
   - **在中国大陆等用不了 Claude 的地方，选 DeepSeek**：用 DeepSeek 的 API 跑（按量付费），你只需要一个 DeepSeek API Key
 - python3 3.9 或更新（macOS 自带的就够）
 - 可选：Google Chrome（抽屉网页预览、浏览器小窗）、ffmpeg（视频缩略图）
@@ -80,9 +80,12 @@ cd hualun-qq2007
 
 - 没装 Herdr：问你要不要装，同意就用官方命令装最新版、自动打开一次（`--yes` 时直接装）
 - 查你电脑上有哪些 Agent，没装的列成菜单让你勾（可多选，回车跳过）；下载失败时问你要不要改用国内镜像重试，不会自己偷偷换源
-- `--yes` 时不弹菜单、不帮装 AI 工具；脚本化部署用 `--install-agents claude,deepseek,gemini,codex,ollama` 指定要装的，加 `--mirror` 直接走国内 npm 镜像
+- 第一次装会问数据（好友、记忆本）放哪，默认 `~/hualun-qq2007`，回车就行；也可以 `--data-dir 路径` 直接指定。以前装过的照旧用原来的位置，不问也不搬
+- 优先用各家官方安装器（不需要 Node.js）；只有要用 npm 装、而你电脑上没有或 Node.js 太旧时，才问你要不要帮装一份 Node.js（放进数据文件夹，不动系统、不要密码）
+- `--yes` 时不弹菜单、不帮装 AI 工具和 Node.js；脚本化部署用 `--install-agents claude,deepseek,gemini,codex` 指定要装的，加 `--mirror` 直接走国内镜像
+- 装完在数据文件夹里生成一份 `安装清单.md`：装了什么、放在哪、改了哪些配置、怎么删，人和 AI 都能看懂
 - Claude Code 和 DeepSeek 都勾：Claude 照常用你的账号，DeepSeek 另作一家（`deepseek-code`）
-- 卸载不会删帮你装的 Herdr 和 AI 工具（已经是你的软件了），只在最后告诉你怎么删
+- 卸载不会删帮你装的 Herdr、AI 工具和 Node.js（已经是你的软件了），也不删数据文件夹里你的数据，只在最后告诉你怎么删
 
 ## 版本和反馈
 

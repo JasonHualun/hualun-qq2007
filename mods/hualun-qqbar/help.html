@@ -61,7 +61,7 @@
     <li>每个 Bot 有头像、名字、个性签名、分组，状态有在线、挂机、等你。</li>
     <li><b>加好友</b>：点「+ 好友」，填名字、头像、用哪个 AI，再写人设。人设建议写四块：<code>【人物】</code>是谁、什么性格；<code>【干什么】</code>负责哪类活；<code>【红线】</code>什么事必须先问你；<code>【输出规范】</code>怎么跟你说话。</li>
     <li>也可以直接跟 AI 说「帮我建个 Bot，管 XX 的」或「把这几个角色加进好友」，它会帮你写人设、加分组。</li>
-    <li>好友资料存在 <code>~/.claude/herdr-quota/friends.json</code>，鼠标移到好友上点「编辑」可以改。</li>
+    <li>好友资料存在 <code>数据文件夹/friends.json</code>，鼠标移到好友上点「编辑」可以改。</li>
     <li>新加的好友会标「新」，点开过就消失。</li>
   </ul>
 </div></section>
@@ -106,15 +106,15 @@
 
 <section id="memory"><h2>📒 记忆本</h2><div class="b">
   <ul>
-    <li>每个 Bot 有自己的记忆本：<code>~/.claude/herdr-quota/bots/&lt;Bot id&gt;/MEMORY.md</code>，开工先读，换个对话也记得你的偏好和踩过的坑。</li>
+    <li>每个 Bot 有自己的记忆本：<code>数据文件夹/bots/&lt;Bot id&gt;/MEMORY.md</code>，开工先读，换个对话也记得你的偏好和踩过的坑。</li>
     <li>你说「记一下：以后 XX」，它就记进去；说法变了它会改掉旧的那条，不留两条打架的。</li>
-    <li>记什么、不记什么（比如密码、账号不记），规矩在 <code>~/.claude/herdr-quota/bots/记忆规矩.md</code>，可以自己改。</li>
+    <li>记什么、不记什么（比如密码、账号不记），规矩在 <code>数据文件夹/bots/记忆规矩.md</code>，可以自己改。</li>
     <li>记忆本就是普通文本，打开就能看、能删。</li>
   </ul>
 </div></section>
 
 <section id="quick"><h2>▶ 快捷按钮</h2><div class="b">
-  <p>把要一直开着的服务，或者常跑的命令放进聊天窗「▶ 快捷」，点一下就跑，<b>不经过 AI，不花 Token</b>。清单在 <code>~/.claude/herdr-quota/quick-commands.json</code>：</p>
+  <p>把要一直开着的服务，或者常跑的命令放进聊天窗「▶ 快捷」，点一下就跑，<b>不经过 AI，不花 Token</b>。清单在 <code>数据文件夹/quick-commands.json</code>：</p>
 <pre>[
   { "id": "preview", "name": "网页预览服务", "cmd": "python3 -m http.server 8080", "cwd": "~/我的网站" },
   { "id": "weather", "name": "查天气", "cmd": "herdr-weather 北京", "once": true }
@@ -141,12 +141,12 @@
 <section id="agent"><h2>🔌 接 AI / API 网关 / 本地模型</h2><div class="b">
   <table>
     <tr><th>想做什么</th><th>怎么做</th></tr>
-    <tr><td>还没装 AI 工具 / 想再装一家</td><td>在项目文件夹重新运行 <code>./install.sh</code>，它会列出没装的（Claude Code、DeepSeek、Gemini、Codex、Ollama）让你输编号勾选；<b>在中国大陆等用不了 Claude 的地方选 DeepSeek</b>。登录、填 Key 由你自己来。只支持 Apple 芯片的 Mac</td></tr>
+    <tr><td>还没装 AI 工具 / 想再装一家</td><td>在项目文件夹重新运行 <code>./install.sh</code>，它会列出没装的（Claude Code、DeepSeek、Gemini、Codex）让你输编号勾选；<b>在中国大陆等用不了 Claude 的地方选 DeepSeek</b>。登录、填 Key 由你自己来。只支持 Apple 芯片的 Mac</td></tr>
     <tr><td>新装了 Claude Code、Gemini（agy）、Codex</td><td>在项目文件夹重新运行 <code>./install.sh</code>，问到 <code>models.json</code> 时回答 <code>y</code></td></tr>
     <tr><td>没订阅，用 DeepSeek 的 API 跑 Claude Code</td><td><code>./install.sh --deepseek</code>，按提示填 Key（Key 不会出现在聊天里）</td></tr>
     <tr><td>用别家兼容 Anthropic 接口的 API 网关</td><td><code>./install.sh --gateway 网关地址</code>，或跟 AI 说「帮我接别的 API 网关」</td></tr>
     <tr><td>AI 别每一步都问我 / 改回每步都问</td><td>安装时问到「放开权限」直接回车就是放开；不想放开用 <code>./install.sh --no-open-permissions</code>。放开后 Claude 用自动模式（危险操作仍会拦），Gemini 全部自动同意，Codex 不再要你批准、可能直接改删文件；开对话时把要进的那个文件夹标成信任。卸载时都撤回</td></tr>
-    <tr><td>用本地模型（Ollama）</td><td>先 <code>ollama pull 模型名</code>，再重新运行 <code>./install.sh</code></td></tr>
+    <tr><td>用本地模型（Ollama）</td><td>安装脚本不帮装 Ollama：自己去 ollama.com 装好、<code>ollama pull 模型名</code>，再重新运行 <code>./install.sh</code>，它会自动接上</td></tr>
   </table>
   <p class="say">本地模型目前能开对话、能当群成员，但聊天窗里看不到记录、点好友开时不带人设。各家支持程度见 README「目前的限制」。</p>
 </div></section>
@@ -162,6 +162,7 @@
     <li><b>Q宠</b>：标题栏「Q宠」叫出桌面企鹅，干久了提醒你喝水、起来动动。</li>
     <li><b>皮肤</b>：标题栏「皮肤」或 <code>⌘⇧K</code> 换 4 套 QQ 配色；「🔊 音效」开关提示音。</li>
     <li><b>查找</b>：<code>⌘D</code> 搜好友和会话。</li>
+    <li><b>我的数据放在哪</b>：好友、记忆本、快捷按钮这些都在「数据文件夹」里，新装默认是 <code>~/hualun-qq2007</code>（老用户还是 <code>~/.claude/herdr-quota</code>）；打开里面的 <code>安装清单.md</code> 能看到装了什么、放在哪、怎么卸。</li>
     <li><b>换素材</b>：头像、表情、提示音都能换成你自己的，见 <code>docs/INSTALL.md</code>「自定义素材」。</li>
   </ul>
 </div></section>

@@ -5,22 +5,30 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { checking, exec, home, readTextFile, watchFolder, agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, notify, writeTextFile, pickFolder } from "herdr";
+// 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
+// DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
+let DATA = `${home()}/.claude/herdr-quota`;
+const DATA_READY = readTextFile(`${home()}/.config/herdr-app/hualun-qq2007.json`).then((x) => {
+  try { const d = JSON.parse(x || "{}").dataDir; if (typeof d === "string" && d.startsWith("/")) DATA = d.replace(/\/+$/, "") || "/"; } catch {}
+  return DATA;
+}).catch(() => DATA);
+const dread = (rel) => DATA_READY.then((d) => readTextFile(`${d}/${rel}`));
 
-// 用户称呼：读 ~/.claude/herdr-quota/profile.json 的 callName，没填默认「你」。CALL 给界面用，PCALL 给发给 AI 的提示词用（默认「用户」，避免「跟你说话」指错人）。
+// 用户称呼：读 <数据文件夹>/profile.json 的 callName，没填默认「你」。CALL 给界面用，PCALL 给发给 AI 的提示词用（默认「用户」，避免「跟你说话」指错人）。
 let CALL = "你";
 let PCALL = "用户";
 try {
-  readTextFile(`${home()}/.claude/herdr-quota/profile.json`).then((x) => {
+  dread(`profile.json`).then((x) => {
     const v = String(JSON.parse(x).callName || "").trim();
     if (v) { CALL = v; PCALL = v; }
   }).catch(() => {});
 } catch {}
-// 「我」的资料卡：读 ~/.claude/herdr-quota/me.json（可选，字段都可省）：
+// 「我」的资料卡：读 <数据文件夹>/me.json（可选，字段都可省）：
 // { "group", "modelLabel", "profile"（用 · 分隔的标签）, "sig", "skills", "qzoneUrl", "qzoneLabel" }
 // 文件不存在就只显示称呼；没填 qzoneUrl 就不显示「QQ 空间」按钮。
 let ME = {};
 try {
-  readTextFile(`${home()}/.claude/herdr-quota/me.json`).then((x) => {
+  dread(`me.json`).then((x) => {
     const j = JSON.parse(x);
     if (j && typeof j === "object" && !Array.isArray(j)) ME = j;
   }).catch(() => {});
@@ -35,7 +43,7 @@ const hlTop = () => ((shared("hualun.qqPalette") ?? {}).dark ? "#3b3522" : "#fff
 const hlBot = () => ((shared("hualun.qqPalette") ?? {}).dark ? "#4d4220" : "#ffe699");
 const hlSoft = () => ((shared("hualun.qqPalette") ?? {}).dark ? "#3b3522" : "#fff6d1");
 
-// 默认模型配置（实际运行时优先读取 ~/.claude/herdr-quota/models.json，方便开源后按用户本机环境自由增删）。
+// 默认模型配置（实际运行时优先读取 <数据文件夹>/models.json，方便开源后按用户本机环境自由增删）。
 const DEFAULT_MODELS_CFG = {
   defaultProvider: "claude",
   providers: [
@@ -58,10 +66,10 @@ const READONLY_NOTE = "【群里的权限】你只能看、只能讨论：能读
 function botMemoryBlock(f) {
   const id = String(f.id || "").replace(/[^A-Za-z0-9_-]+/g, "_");
   if (!id) return "";
-  const dir = `${home()}/.claude/herdr-quota/bots/${id}`;
+  const dir = `${DATA}/bots/${id}`;
   exec("mkdir", ["-p", dir]).catch(() => {});
   // 规矩只写在 bots/记忆规矩.md 一处，总控用 hc run 派 Bot 时也指向它。
-  return `【我的记忆】开工先读 ${home()}/.claude/herdr-quota/bots/记忆规矩.md，按它读写你的记忆本 ${dir}/MEMORY.md。`;
+  return `【我的记忆】开工先读 ${DATA}/bots/记忆规矩.md，按它读写你的记忆本 ${dir}/MEMORY.md。`;
 }
 
 // Herdr 聊天窗统一口吻：有人设按人设聊，没人设正常说人话，不写终端汇报模板。
@@ -99,7 +107,7 @@ const OLLAMA_NAME = /^[A-Za-z0-9._:\/-]+$/;
 // 提供商不在 models.json、本地模型名为空或不合法时抛出 Error（message 是给用户看的人话）。
 function buildLaunchArgv(cfg, providerId, submodel, level, persona = "") {
   const pv = resolvePv(cfg, providerId);
-  if (!pv) throw new Error(`models.json 里没有「${providerId || "默认大模型"}」，先重新运行安装脚本或改 ~/.claude/herdr-quota/models.json`);
+  if (!pv) throw new Error(`models.json 里没有「${providerId || "默认大模型"}」，先重新运行安装脚本或改 <数据文件夹>/models.json`);
   const m = submodel !== undefined && submodel !== null ? submodel : (pv.defaultModel ?? "");
   const lv = level !== undefined && level !== null ? level : (pv.defaultLevel ?? "");
   if (pv.id === "gemini") {
@@ -127,7 +135,7 @@ function buildLaunchArgv(cfg, providerId, submodel, level, persona = "") {
   const fullPrompt = [persona, chatStyle()].filter(Boolean).join("\n\n");
   // 人设写成文件再用 --append-system-prompt-file 带上：重启后「复活」会连这个参数一起接回，人设不丢
   if (fullPrompt) {
-    const path = `${home()}/.claude/herdr-quota/personas/${hash53(fullPrompt)}.md`;
+    const path = `${DATA}/personas/${hash53(fullPrompt)}.md`;
     argv.push("--append-system-prompt-file", path);
     argv.persona = { path, text: fullPrompt };
   }
@@ -520,7 +528,9 @@ function gwOf(url, given) {
 }
 async function gwRefresh(cx) {
   const rd = (f) => readTextFile(`${home()}/.claude/${f}`).catch(() => "");
-  const [st, mark, nm] = await Promise.all([rd("settings.json"), rd("herdr-quota/.herdr-qq-gateway"), rd("herdr-quota/.herdr-qq-gateway-name")]);
+  await DATA_READY;
+  const rdd = (f) => dread(`${f}`).catch(() => "");
+  const [st, mark, nm] = await Promise.all([rd("settings.json"), rdd(".herdr-qq-gateway"), rdd(".herdr-qq-gateway-name")]);
   let url = "";
   try { url = String(JSON.parse(st)?.env?.ANTHROPIC_BASE_URL ?? "").replace(/\/+$/, ""); } catch {}
   // 安装时起的名字只认它当时接的那个地址；用户后来自己换了网关就不再套这个名字
@@ -551,7 +561,7 @@ export default class Agents extends View {
     // 手里拿的是打开时那份旧休眠清单，会把刚休眠的对话当成空壳把标签关掉（手机控制对话丢失就是这么来的）。
     if (props()?.friendCard) {
       this.modelsCfg = DEFAULT_MODELS_CFG;
-      readTextFile(`${home()}/.claude/herdr-quota/models.json`).then((raw) => {
+      dread(`models.json`).then((raw) => {
         try { const d = raw ? JSON.parse(raw) : null; if (d?.providers?.length) this.modelsCfg = d; } catch {}
         cx.notify();
       }).catch(() => {});
@@ -585,13 +595,13 @@ export default class Agents extends View {
     }
     this.newModel = localStorage.getItem("newModel") ?? "";
     this.newLevel = localStorage.getItem("newLevel") || "medium";
-    readTextFile(`${home()}/.claude/herdr-quota/models.json`).then((raw) => {
+    dread(`models.json`).then((raw) => {
       try { const d = raw ? JSON.parse(raw) : null; if (d?.providers?.length) this.modelsCfg = d; } catch {}
       cx.notify();
     }).catch(() => {});
     // QQ 皮肤左侧导航页签：chat（会话）| friends（好友列表：固定身份 Agent）| groups（QQ 群，下一站做）
     this.qqTab = localStorage.getItem("qqTab") || "chat";
-    this.friendsFile = `${home()}/.claude/herdr-quota/friends.json`;
+    Object.defineProperty(this, "friendsFile", { get: () => `${DATA}/friends.json` });
     this.friendsData = { groups: ["葬爱·ゞAI家族灬"], friends: [] };
     this.friendsVer = 0;
     this.groupEditMode = null; // null | { kind: "new" } | { kind: "rename", oldName: string }
@@ -656,7 +666,7 @@ export default class Agents extends View {
     // 正在看的对话在等你拍板时，每 2 秒刷新一次拍板条。
     cx.timer.every(2000, (cx) => { if (agents().some((a) => a.status === "blocked") || terminals().some((k) => k.state === "live" && k.status === "blocked")) cx.notify(); });
     // 进度数据
-    this.dir = `${home()}/.claude/herdr-quota`;
+    Object.defineProperty(this, "dir", { get: () => `${DATA}` });
     this.script = `${home()}/.config/herdr-app/mods/hualun-agents/bin/scan.py`;
     this.data = null;
     this.prev = new Map();
@@ -664,18 +674,18 @@ export default class Agents extends View {
     cx.timer.every(20000, (cx) => this.scan(cx));
     // 闲置休眠：Claude 对话空闲超过 2 小时，记下会话号后退出（省内存），侧栏「休眠」里一点就接着聊。
     this.cx0 = cx;
-    this.sleepFile = `${home()}/.claude/herdr-quota/sleep.json`;
+    Object.defineProperty(this, "sleepFile", { get: () => `${DATA}/sleep.json` });
     this.sleeping = [];
     // 读坏了（截断、手改坏、超过 1 MiB）：sleepReady 保持 false、sleepBroken = true，休眠和保存都停，原文件不动（另存了 .bad 备份）。
-    readListFile(this.sleepFile).then((v) => {
+    DATA_READY.then(() => readListFile(this.sleepFile)).then((v) => {
       if (v === null) { this.sleepBroken = true; notify({ title: "休眠清单 sleep.json 读不了", body: "已另存一份 .bad 备份；修好或删掉这个文件再重开 Herdr，在那之前不再自动休眠、不改它", level: "warning" }); }
       else { this.sleeping = v; this.sleepReady = true; }
       cx.notify();
     });
     // 归档：休眠区点 × 收起的、侧栏 × 关掉的对话都放这里，记录不丢，点开「归档」还能接着聊
-    this.archiveFile = `${home()}/.claude/herdr-quota/sleep-archive.json`;
+    Object.defineProperty(this, "archiveFile", { get: () => `${DATA}/sleep-archive.json` });
     this.archived = [];
-    readListFile(this.archiveFile).then((v) => {
+    DATA_READY.then(() => readListFile(this.archiveFile)).then((v) => {
       if (v === null) { this.archiveBroken = true; notify({ title: "归档清单 sleep-archive.json 读不了", body: "已另存一份 .bad 备份；在修好之前不改它", level: "warning" }); }
       else {
         // 读完之前已经归档的（内存里的）合并进来，不丢
@@ -707,7 +717,7 @@ export default class Agents extends View {
         this.archive(z);
         exec("hc", ["get", addr, "--json"]).then((gr) => JSON.parse(gr.stdout)).catch(() => ({})).then((g) => {
           const line = JSON.stringify({ at: new Date().toISOString(), addr, title: z.title, state: g.state ?? "gone", reason: g.reason ?? null });
-          exec("/bin/sh", ["-c", 'printf "%s\n" "$1" >> "$2"', "sh", line, `${home()}/.claude/herdr-quota/close-log.jsonl`]).catch(() => {});
+          exec("/bin/sh", ["-c", 'printf "%s\n" "$1" >> "$2"', "sh", line, `${DATA}/close-log.jsonl`]).catch(() => {});
         });
       }
       this.liveRec = now;
@@ -768,7 +778,7 @@ export default class Agents extends View {
           const g = JSON.parse(gr.stdout);
           // 关之前再读一遍磁盘上的休眠清单：在清单里的是休眠对话，不是空壳，绝不关
           try {
-            const disk = JSON.parse((await readTextFile(this.sleepFile)) || "[]");
+            const disk = JSON.parse((await dread("sleep.json")) || "[]");
             if (disk.some((z) => z.address === k.address)) { this.reaping.delete(k.address); return; }
           } catch {}
           const fg = String(g.foreground?.name ?? "").toLowerCase();
@@ -797,6 +807,7 @@ export default class Agents extends View {
       }
     });
     cx.spawn(async (cx) => {
+      await DATA_READY;
       await exec("mkdir", ["-p", `${this.dir}/sessions`]);
       for (;;) {
         try { await watchFolder(`${this.dir}/sessions`); } catch { return; }
@@ -811,7 +822,7 @@ export default class Agents extends View {
     cx.spawn(async (cx) => {
       try {
         await exec("python3", ["-I", this.script], { timeout: 15000 });
-        const text = await readTextFile(`${this.dir}/hualun-desk.json`);
+        const text = await dread(`hualun-desk.json`);
         if (text) this.data = JSON.parse(text);
       } catch {}
       this.busy = false;
@@ -974,7 +985,7 @@ export default class Agents extends View {
                 `1. 你是主持人：${PCALL}在群里抛题后，用 hc send <成员终端号> "<题目与角色要求>" 派给各成员，再用 hc wait --children all 收齐观点。`,
                 `2. 第 2 轮可把彼此观点转给成员反驳/补充（默认 2 轮、最多 3 轮），最后汇总「共识、分歧、你的建议」交${PCALL}拍板。`,
                 `3. 如果是${PCALL}布置的多步骤执行任务，有 plan-progress 进度条工具就先用它建计划（点亮群顶部「📌 群任务清单」），没有就在群里列个简短清单，每做完一步更新状态；遇到方向/品味/对外发布等关卡停下来等${PCALL}拍板。`,
-                `【班子记忆】先读 ${home()}/.claude/herdr-quota/teams/班子记忆规矩.md，按它判断这件活要不要建班子记忆、读哪本。`,
+                `【班子记忆】先读 ${DATA}/teams/班子记忆规矩.md，按它判断这件活要不要建班子记忆、读哪本。`,
                 `4. 现在先用一句话欢迎成员并告诉${PCALL}群已建好、请抛题（先不要给成员发消息，省 Token）。`,
               ].join("\n")
             : [
@@ -984,7 +995,7 @@ export default class Agents extends View {
                 `1. 本群为自由圆桌探讨：${PCALL}抛题后，你把题目和花名册用 hc send 发给各位成员，宣布开始自由探讨（成员之间直接 hc send 互发，每人最多 3 条，说完交结论给你）。`,
                 `2. 你用 hc wait --children all 盯控进度；若超过条数或在原地打转就叫停，最后汇总「共识、分歧、你的建议」交${PCALL}拍板。`,
                 `3. 如果是${PCALL}布置的多步骤执行任务，有 plan-progress 进度条工具就先用它建计划（点亮群顶部「📌 群任务清单」），没有就在群里列个简短清单；遇到方向/品味/风险关卡等${PCALL}拍板。`,
-                `【班子记忆】先读 ${home()}/.claude/herdr-quota/teams/班子记忆规矩.md，按它判断这件活要不要建班子记忆、读哪本。`,
+                `【班子记忆】先读 ${DATA}/teams/班子记忆规矩.md，按它判断这件活要不要建班子记忆、读哪本。`,
                 `4. 现在先用一句话欢迎成员并告诉${PCALL}自由探讨群已建好、请抛题（先不要给成员发消息，省 Token）。`,
               ].join("\n");
           cx.spawn(async (cx) => { await sendWhenReady(cx, t.address, hostBrief, `群主「${gJob.hostName}」`); });
@@ -1018,7 +1029,7 @@ export default class Agents extends View {
   }
 
   loadFriends(cx) {
-    readTextFile(this.friendsFile).then((raw) => {
+    dread("friends.json").then((raw) => {
       if (raw && raw === this.friendsRaw) return;
       try {
         const d = raw ? JSON.parse(raw) : {};
@@ -1072,7 +1083,7 @@ export default class Agents extends View {
   launchFriend(f, cx) {
     cx.spawn(async (cx) => {
       let cur = f;
-      try { cur = (JSON.parse(await readTextFile(this.friendsFile))?.friends ?? []).find((x) => x.id === f.id) ?? f; } catch {}
+      try { cur = (JSON.parse(await dread("friends.json"))?.friends ?? []).find((x) => x.id === f.id) ?? f; } catch {}
       this.launchFriendNow(cur, cx);
     });
   }
@@ -1378,7 +1389,7 @@ export default class Agents extends View {
     cx.spawn(async (cx) => {
       try {
         // 不存在 → null（当成空）；读出错直接走「保存失败」，不当成空去覆盖。
-        const raw = await readTextFile(this.friendsFile);
+        const raw = await dread("friends.json");
         const d = raw && raw.trim() ? JSON.parse(raw) : {};
         const data = {
           ...d,
@@ -1387,7 +1398,7 @@ export default class Agents extends View {
         };
         const okMsg = mutate(data);
         if (okMsg === false) return;
-        const mk = await exec("mkdir", ["-p", `${home()}/.claude/herdr-quota`]);
+        const mk = await exec("mkdir", ["-p", `${DATA}`]);
         if (mk.code !== 0) throw new Error(mk.stderr || "建目录失败");
         await atomicWrite(this.friendsFile, JSON.stringify(data, null, 2));
         this.friendsData = { groups: data.groups, friends: data.friends };
@@ -1468,7 +1479,7 @@ export default class Agents extends View {
     return { sig, skills, tags };
   }
 
-  // 用户本人的 QQ 迷你资料卡数据：只从 ~/.claude/herdr-quota/me.json 读，没有就只显示称呼。
+  // 用户本人的 QQ 迷你资料卡数据：只从 <数据文件夹>/me.json 读，没有就只显示称呼。
   myProfileData() {
     return {
       id: "__me__",

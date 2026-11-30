@@ -3,9 +3,17 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
 import { exec, props, closeOverlay, theme, agents, notify, checking, home, readTextFile } from "herdr";
+// 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
+// DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
+let DATA = `${home()}/.claude/herdr-quota`;
+const DATA_READY = readTextFile(`${home()}/.config/herdr-app/hualun-qq2007.json`).then((x) => {
+  try { const d = JSON.parse(x || "{}").dataDir; if (typeof d === "string" && d.startsWith("/")) DATA = d.replace(/\/+$/, "") || "/"; } catch {}
+  return DATA;
+}).catch(() => DATA);
+const dread = (rel) => DATA_READY.then((d) => readTextFile(`${d}/${rel}`));
 
 const NONE = "";
-// 子代理能用的大模型：从 ~/.claude/herdr-quota/models.json 生成（只列用户实际装了的）。
+// 子代理能用的大模型：从 <数据文件夹>/models.json 生成（只列用户实际装了的）。
 // 本地模型（ollama）不能执行 hc send 回报，不列。
 const SPAWNABLE = new Set(["claude", "deepseek", "gemini", "codex"]);
 function modelOptions(cfg) {
@@ -70,7 +78,7 @@ export default class Spawn extends View {
   loadModels(cx) {
     cx.spawn(async (cx) => {
       let cfg = null;
-      try { const raw = await readTextFile(`${home()}/.claude/herdr-quota/models.json`); cfg = raw ? JSON.parse(raw) : null; } catch { cfg = null; }
+      try { const raw = await dread(`models.json`); cfg = raw ? JSON.parse(raw) : null; } catch { cfg = null; }
       this.models = modelOptions(cfg);
       const dp = (cfg?.providers ?? []).find((x) => x.id === cfg?.defaultProvider);
       const pick = this.models.find((o) => dp && o.pv.id === dp.id && o.sub === (dp.defaultModel ?? "")) ?? this.models.find((o) => dp && o.pv.id === dp.id) ?? this.models[0];

@@ -35,20 +35,33 @@
 
 | 编号 | 选项 | 要什么 | 怎么装（官方方式） |
 |---|---|---|---|
-| 1 | Claude Code | Claude 账号（Pro / Max 等订阅）或 Anthropic API | 有 npm 先 `npm install -g --prefix ~/.local @anthropic-ai/claude-code`，不行再用 `curl -fsSL https://claude.ai/install.sh \| bash`；都装到 `~/.local`（[来源](https://code.claude.com/docs/en/setup)） |
+| 1 | Claude Code | Claude 账号（Pro / Max 等订阅）或 Anthropic API | 先用官方原生安装器 `curl -fsSL https://claude.ai/install.sh \| bash`（不需要 Node.js），不行再用 npm 装 `@anthropic-ai/claude-code`（要 Node.js 22+）；都装在你的用户目录（[来源](https://code.claude.com/docs/en/setup)） |
 | 2 | DeepSeek | DeepSeek API Key（按量付费）。**中国大陆等用不了 Claude 的地方选这个** | 先装 Claude Code，再走下面「用 DeepSeek 的 API 跑 Claude Code」的 Key 流程 |
 | 3 | Gemini（agy） | Google 账号 | `curl -fsSL https://antigravity.google/cli/install.sh \| bash`，装到 `~/.local/bin/agy`（[来源](https://antigravity.google/docs/install?tab=cli)） |
-| 4 | Codex | ChatGPT 账号（Plus 及以上） | 有 npm 先 `npm install -g --prefix ~/.local @openai/codex`，不行再用 `curl -fsSL https://chatgpt.com/codex/install.sh \| sh`，装到 `~/.local/bin`（[来源](https://github.com/openai/codex)） |
-| 5 | Ollama | 不要账号，要几 GB 硬盘放模型 | `curl -fsSL https://ollama.com/install.sh \| sh`：装到 `/Applications/Ollama.app`，建 `/usr/local/bin/ollama` 时这个目录不可写会**要你输开机密码**（[来源](https://ollama.com/download/mac)） |
+| 4 | Codex | ChatGPT 账号（Plus 及以上） | 先用官方原生安装器 `curl -fsSL https://chatgpt.com/codex/install.sh \| sh`（装到 `~/.local/bin`，不需要 Node.js），不行再用 npm 装 `@openai/codex`（要 Node.js 16+，[来源](https://github.com/openai/codex/blob/main/codex-cli/package.json)） |
+
+Ollama 不在菜单里（它的官方安装要开机密码）：自己去 https://ollama.com 装好、`ollama pull` 一个模型，再运行本脚本就会自动接上。
 
 - Claude 能不能用由你自己判断，脚本不探测你在哪个地区。
 - 登录、填 Key 都由你自己来：装完脚本会把每家下一步怎么登录列在最后（DeepSeek 直接问你要 Key）。
-- 下载失败（网络不通或超时）时：npm 装的会问你「要改用国内镜像 https://registry.npmmirror.com 重试吗」，你同意才换，只换这一次，不改你的 npm 设置；Gemini、Ollama 没有可靠的国内镜像，会告诉你失败原因和手动装法。加 `--mirror` 就一开始直接走国内镜像（`--yes` 时也生效）。
+- 下载失败（网络不通或超时）时：npm 装的会问你「要改用国内镜像 https://registry.npmmirror.com 重试吗」，你同意才换，只换这一次，不改你的 npm 设置；Gemini 没有可靠的国内镜像，会告诉你失败原因和手动装法。加 `--mirror` 就一开始直接走国内镜像（Claude Code、Codex 改成先走 npm 镜像，Node.js 从 npmmirror 下；`--yes` 时也生效）。
+- **Node.js 按需处理**：只有要用 npm 装时才看 Node.js。你电脑上的 `node` / `npm` 版本够（Claude Code 要 22+，Codex 要 16+）就直接用，什么都不装、不提示；没有或太旧，才说明情况并问你要不要帮装。帮装的是 nodejs.org 官方的 Node.js 22 最新版（darwin-arm64，`--mirror` 时从 npmmirror 下，校验值仍尽量用官方的），下载后核对 SHA256，放进 `数据文件夹/tools/`，不动系统、不要管理员密码、不覆盖你原有的 Node；用它装的 AI 工具在 `数据文件夹/tools/npm-global/`，并在 `~/.local/bin` 放一个小启动脚本直接用这份 Node 跑，不改 PATH，你自己的 `node` 照旧。`--yes` 时不帮装 Node.js（`--install-agents` 不加 `--yes` 时照样会问）。
 - **同时勾了 Claude Code 和 DeepSeek**（或者 claude 已经登录了 Claude 订阅）：用并存模式，Key 校验通过后写进 `~/.claude-deepseek/deepseek-key`（权限 600），`claude` 保持原样走 Claude 账号，另加一家「DeepSeek」用 `deepseek-code` 启动（见下面「同时用 Claude 订阅和 DeepSeek」）。只勾 DeepSeek 的，`claude` 整个走 DeepSeek。
-- Ollama 装之前会提示「可能要输开机密码，不想输就去 https://ollama.com/download/mac 下载 dmg 自己装」并让你确认（`--yes`、`--install-agents` 时只提示不问）。
 - 所有提问都从键盘（`/dev/tty`）读，所以 `curl … | bash` 这样跑也能回答；没有终端时才读标准输入。
-- `--yes` 时不弹菜单、不帮装；脚本化部署用 `--install-agents claude,deepseek,gemini,codex,ollama` 指定要装哪几家（DeepSeek 还要配 `--deepseek-key-file`）。
-- 帮你装了什么记在 `~/.claude/herdr-quota/.herdr-qq-helped`，卸载时不删这些软件，只告诉你怎么删。
+- `--yes` 时不弹菜单、不帮装；脚本化部署用 `--install-agents claude,deepseek,gemini,codex` 指定要装哪几家（DeepSeek 还要配 `--deepseek-key-file`）。
+- 帮你装了什么记在 `数据文件夹/.herdr-qq-helped`，也写进 `数据文件夹/安装清单.md`；卸载时不删这些软件，只告诉你怎么删。
+
+### 数据文件夹
+
+好友、记忆本、快捷按钮、安装记录都放在一个「数据文件夹」里：
+
+- **新装**：先问「数据放 `~/hualun-qq2007` 可以吗？回车确认，或输入别的路径」。路径可以带空格、中文、`~`；不存在就建；已存在且里面有东西会再确认一次。`--yes` 用默认位置，`--data-dir 路径` 直接指定。
+- **以前装过的**（有 `~/.claude/herdr-quota`）：不问、不搬，照旧用它。
+- 位置记在指针文件 `~/.config/herdr-app/hualun-qq2007.json`（`{"dataDir": "绝对路径"}`）。插件、命令、Skill 都先读它，没有这个文件就用旧位置 `~/.claude/herdr-quota`。
+- 想搬家：退出 Herdr，把整个文件夹挪走，改指针文件里的 `dataDir`（没有就新建），再重新运行 `./install.sh`（Skill 里写的路径会跟着换）。
+- 每次安装结束都会在数据文件夹里重写一份 `安装清单.md`：每个子目录干什么、装到 Herdr / Claude / 命令文件夹等固定位置的东西、帮装的软件和删法、改过的配置和卸载怎么还原。换哪家 AI，让它读这一份就能找到全部东西。
+
+下文写的 `数据文件夹/…`，老用户就是 `~/.claude/herdr-quota/…`。
 
 ## 安装
 
@@ -60,11 +73,11 @@ cd hualun-qq2007
 
 脚本会依次做这些事：
 
-1. 检查系统（Apple 芯片的 Mac）、Herdr（没装就问你要不要帮装）和 python3 版本。
+1. 检查系统（Apple 芯片的 Mac）和 python3 版本；新装时问数据放哪（见上面「数据文件夹」）；再看 Herdr（没装就问你要不要帮装）。
 2. 查找本机有哪些 Agent 命令行，没装的列菜单让你勾（见上面「帮你装 AI 工具」），装完再查一遍，只接入已经装好的。默认 Agent 按 claude > agy > codex > ollama 的顺序选第一个找到的。ollama 装了但还没有模型时不接入。
    - `--yes` 时不弹菜单。这时一个都没有就退出；只有 ollama、或装了 claude 但没登录过时，加了 `--deepseek` 才会接 DeepSeek。
-3. 问你想让 AI 怎么称呼你（直接回车就叫「你」），写进 `~/.claude/herdr-quota/profile.json`。
-4. 在 `~/.claude/herdr-quota/` 生成配置：
+3. 问你想让 AI 怎么称呼你（直接回车就叫「你」），写进 `数据文件夹/profile.json`。
+4. 在 `数据文件夹/` 生成配置：
    - `models.json`：可选的模型，只列你装了的 Agent
    - `friends.json`：4 个示例 Bot（项目管家、写手、查资料、冷少·项目总控），都用默认 Agent
    - `bots/记忆规矩.md`：Bot 记忆本的规矩
@@ -86,6 +99,7 @@ cd hualun-qq2007
 
    最后问要不要放开 Agent 权限（直接回车 = 放开），见下面「放开 Agent 权限」。
 6. 装界面：`herdr-config/layouts/` 里的布局复制到 `~/.config/herdr-app/layouts/`，`herdr-config/themes/` 里的主题复制到 `~/.config/herdr-app/themes/`，`herdr-config/keys.json` 里的快捷键合并进你的 `~/.config/herdr-app/keys.json`（不整个覆盖，见下面「快捷键」一节）：只加你还没用的键；同一个键你已经绑了别的，就保留你的、在屏幕上提示冲突。最后切到 `hualun` 布局（Herdr 开着就直接切，没开就下次打开时生效；随时可以按 `ctrl-shift-l` 换布局）。
+7. 在数据文件夹里写 `安装清单.md`（见上面「数据文件夹」）。
 
 覆盖前的旧文件都会备份到 `~/.herdr-qq-backup/<时间>/`。第一次安装前你原有的同名插件、命令、布局、主题单独记作「原版备份」，卸载时可以恢复；装到一半中断再重装也不会弄丢它。
 
@@ -93,9 +107,10 @@ cd hualun-qq2007
 
 | 参数 | 作用 |
 |---|---|
-| `--yes` | 不提问，全按默认（已有配置一律保留；没装 Herdr 直接帮装；不弹 AI 工具菜单、不帮装） |
-| `--install-agents 列表` | 不弹菜单，直接帮装这几家，逗号隔开：`claude,deepseek,gemini,codex,ollama` |
-| `--mirror` | 帮装 AI 工具时 npm 直接走国内镜像 `https://registry.npmmirror.com`（`--yes` 时也生效）；不加时 `--yes` 下不换源 |
+| `--yes` | 不提问，全按默认（已有配置一律保留；数据放默认位置；没装 Herdr 直接帮装；不弹 AI 工具菜单、不帮装、不装 Node.js） |
+| `--data-dir 路径` | 新装时数据文件夹放这里（默认 `~/hualun-qq2007`）；已经装过的照旧用原位置，这个参数不生效 |
+| `--install-agents 列表` | 不弹菜单，直接帮装这几家，逗号隔开：`claude,deepseek,gemini,codex` |
+| `--mirror` | 帮装时走国内镜像：npm 用 `https://registry.npmmirror.com`，Node.js 用 npmmirror（`--yes` 时也生效）；不加时 `--yes` 下不换源 |
 | `--call-name 名字` | 直接指定称呼；已经装过时，用它重新运行就能改称呼（旧的 `profile.json` 先备份）。示例 Bot 人设里的称呼是第一次安装时写进去的，不会跟着改 |
 | `--deepseek` | 接入 DeepSeek（本机没装 Claude Code 会先帮你装） |
 | `--no-deepseek` | 不接 DeepSeek，也不问 |
@@ -106,7 +121,7 @@ cd hualun-qq2007
 
 ### 工作台巡检扫哪些文件夹
 
-`herdr-worktree-check` 每小时找一次没收尾的 git worktree。默认扫 `~/Documents`、`~/Projects`、`~/code`、`~/dev`、`~/src`、`~/workspace`、`~/GitHub` 里存在的那些，各往下 3 层。想改就在 `~/.claude/herdr-quota/profile.json` 里加一项：
+`herdr-worktree-check` 每小时找一次没收尾的 git worktree。默认扫 `~/Documents`、`~/Projects`、`~/code`、`~/dev`、`~/src`、`~/workspace`、`~/GitHub` 里存在的那些，各往下 3 层。想改就在 `数据文件夹/profile.json` 里加一项：
 
 ```json
 { "callName": "你", "worktreeRoots": ["~/work", "~/Documents/项目"] }
@@ -192,8 +207,8 @@ Claude Code 支持把请求发到任何兼容 Anthropic 接口的服务，DeepSe
 
 QQ 布局最底下一条是额度栏（插件 `hualun-quota`）：Claude 订阅 5 小时 / 本周用了多少、多久后重置，Gemini 的同样两格，聊天窗正在看的对话用了多少上下文，今天按 API 价折算的花费，最右边是右栏开关。用到 90% 会弹一次提醒。
 
-- **只显示你装了的**：按 `~/.claude/herdr-quota/models.json` 里有哪几家。只装 Gemini 就只有 Gemini 两格；只装 Codex / 本地模型的，只剩上下文和右栏开关（这两家没有额度数据）。聚焦哪个对话，就优先显示那家。
-- **Claude 的数据从哪来**：Claude Code 每次刷新底部状态栏，会把额度、上下文占比、累计花费交给状态栏命令。安装脚本把 `~/.claude/settings.json` 的 `statusLine` 设成 `herdr-statusline`（`bin/` 里带，python3 写的，不用 jq），它写 `~/.claude/herdr-quota/quota.json`、`sessions/<会话号>.json`、`ctx/pid-<进程号>.json`。用 API Key 或 DeepSeek 的没有订阅额度，额度格一直空着是正常的，上下文和花费照常。
+- **只显示你装了的**：按 `数据文件夹/models.json` 里有哪几家。只装 Gemini 就只有 Gemini 两格；只装 Codex / 本地模型的，只剩上下文和右栏开关（这两家没有额度数据）。聚焦哪个对话，就优先显示那家。
+- **Claude 的数据从哪来**：Claude Code 每次刷新底部状态栏，会把额度、上下文占比、累计花费交给状态栏命令。安装脚本把 `~/.claude/settings.json` 的 `statusLine` 设成 `herdr-statusline`（`bin/` 里带，python3 写的，不用 jq），它写 `数据文件夹/quota.json`、`sessions/<会话号>.json`、`ctx/pid-<进程号>.json`。用 API Key 或 DeepSeek 的没有订阅额度，额度格一直空着是正常的，上下文和花费照常。
 - **Gemini 的数据从哪来**：额度由插件自带的 `agy_usage.py` 跑官方的 `agy -p "/usage"` 查，缓存 3 分钟（`gemini-quota.json`），每 5 分钟刷新一次，点 ↻ 立即刷新；没装 agy 就不查。上下文占比靠 agy 的状态栏：安装脚本在 `~/.gemini/antigravity-cli/settings.json` 里把 `statusLine` 设成 `herdr-statusline`（这个目录要先打开过一次 agy 才有）。
 - **你已经有自己的状态栏命令**：安装脚本不覆盖，只提示。想两个都要，在你自己的状态栏脚本开头加一句，再照常往下走：
   ```sh
@@ -203,7 +218,7 @@ QQ 布局最底下一条是额度栏（插件 `hualun-quota`）：Claude 订阅 
 - **会话钩子 `herdr-session-label`**：聊天窗读 Claude 的聊天记录、休眠后点一下接着聊、归档，都要先知道这个终端里跑的是哪个 Claude 会话。安装脚本在 `~/.claude/settings.json` 的 `hooks` 里加 `SessionStart`、`SessionEnd` 两个钩子，Claude Code 开始或结束一个会话时，它把会话号、文件夹和要带上的启动参数贴到 Herdr 终端的标签上（`revive.session` 等）。不接的话，聊天窗看不到 Claude 的聊天记录（终端视图照常），也不能休眠接着聊。
   - 已经装了 Herdr 的 **Revive** 插件（`hooks` 里有 `revive.mjs`）就不加：Revive 贴的是同样的标签，重启后自动接回也由它做。
 - **DeepSeek（deepseek-code）**：它用单独的配置目录 `~/.claude-deepseek`，安装脚本对那里的 `settings.json` 做同样的接法。
-- **撤回**：卸载时只撤安装脚本加的那几项；撤完和安装前一样，就把安装前的原文件逐字放回（安装前的那份抄在 `~/.claude/herdr-quota/.herdr-qq-cc-settings.json.orig`，权限 600，卸载后删掉）。
+- **撤回**：卸载时只撤安装脚本加的那几项；撤完和安装前一样，就把安装前的原文件逐字放回（安装前的那份抄在 `数据文件夹/.herdr-qq-cc-settings.json.orig`，权限 600，卸载后删掉）。
 - **不想接 / 以后再接**：安装时选 n；想接了重新运行 `./install.sh`。手动接的话，照上面把 `statusLine.command` 设成 `"$HOME/.local/bin/herdr-statusline"`，`hooks.SessionStart` 和 `hooks.SessionEnd` 各加一个 `{"type": "command", "command": "\"$HOME/.local/bin/herdr-session-label\"", "timeout": 10}`。
 
 ## 放开 Agent 权限
@@ -218,7 +233,7 @@ Claude Code、Gemini、Codex 默认每要改文件、跑命令都先问你；在
 
 **文件夹信任**：放开后，用 `herdr-new-chat`、`herdr-new-group` 开对话、拉群，或在好友面板点开 Bot、新建对话、拉群时，把**即将进去的那一个文件夹**标成信任，省掉第一次进文件夹时的「信任这个文件夹吗」：Claude 写 `~/.claude.json` 的 `projects.<文件夹>.hasTrustDialogAccepted`（`deepseek-code` 是 `~/.claude-deepseek/.claude.json`），agy 加进 `trustedWorkspaces`，Codex 在 `config.toml` 加一段 `[projects."<文件夹>"]` `trust_level = "trusted"`。家目录和根目录不标；没放开就什么都不标；还没启动过 Claude Code（没有 `~/.claude.json`）的不替它新建。
 
-**卸载**：每一项只撤安装脚本改的——装前的原值记在 `~/.claude/herdr-quota/.herdr-qq-perms.json`，卸载时值还是安装脚本写的那个，就还原成原值（原来没有就删掉）；你后来自己改过的不动。自动标过信任的文件夹也一一撤掉。撤完和改之前一样的设置文件，原文件逐字放回。
+**卸载**：每一项只撤安装脚本改的——装前的原值记在 `数据文件夹/.herdr-qq-perms.json`，卸载时值还是安装脚本写的那个，就还原成原值（原来没有就删掉）；你后来自己改过的不动。自动标过信任的文件夹也一一撤掉。撤完和改之前一样的设置文件，原文件逐字放回。
 
 **想改回每步都问**：卸载重装时加 `--no-open-permissions`；或者自己把上表那几项改回去（Claude 在会话里按 Shift+Tab 也能临时切模式）。
 
@@ -226,7 +241,7 @@ Claude Code、Gemini、Codex 默认每要改文件、跑命令都先问你；在
 
 Herdr 开的对话终端都是「保活」的（`hc` 的 keep）：电脑或 Herdr 重启后，herdr-core 不会重跑原来的命令，而是在**原来那个终端**（编号、标签不变）里换上一个新的 shell。安装时选了接，就会在 shell 的启动文件末尾加一段代码：新 shell 起来时调用 `herdr-resume` 看这个终端上原来是哪个 Claude 会话，在第一个提示符出现前用**原会话号、原文件夹、原启动参数**（模型、思考等级、权限模式、Bot 人设文件）跑 `claude --resume`，带人设的 Bot、子对话、群成员都一样续上。用 `deepseek-code` 开的，用 `deepseek-code` 续。
 
-- **不会拉起来的**：你自己 `/exit` 退掉的（钩子已经把会话标签撤了）；休眠、归档的（在 `~/.claude/herdr-quota/sleep.json`、`sleep-archive.json` 里的）；一句话都没说过的；原来的文件夹没了、不是你的或别人能写的；上次自动接回几秒内就失败的（不反复试）；你在终端里手动再开的 shell。
+- **不会拉起来的**：你自己 `/exit` 退掉的（钩子已经把会话标签撤了）；休眠、归档的（在 `数据文件夹/sleep.json`、`sleep-archive.json` 里的）；一句话都没说过的；原来的文件夹没了、不是你的或别人能写的；上次自动接回几秒内就失败的（不反复试）；你在终端里手动再开的 shell。
 - **带的启动参数只认白名单**：`--model`、`--effort`、`--permission-mode`、`--agent`、`--append-system-prompt-file`、`--dangerously-skip-permissions`、`--allow-dangerously-skip-permissions`，每个值都要合规（人设文件要是你自己的普通文件），会话号要是标准格式，否则整个不接、只提示一行原因。每个词都加了引号，标签里塞别的字符也拼不出别的命令。
 - **改了哪个文件**：用 zsh 的（macOS 默认）是 `~/.zshrc`（设了 `ZDOTDIR` 就是那里的 `.zshrc`）；你的登录 shell 是 bash 的，另加到 `~/.bash_profile`（已有 `.bash_login` 或 `.profile` 就加到先找到的那个，因为 Herdr 开的 bash 是登录 shell，不读 `.bashrc`）。加的那段以 `# >>> herdr-qq auto-resume >>>` 开头、`# <<< herdr-qq auto-resume <<<` 结尾，卸载时整段删掉，文件其余部分逐字不动。fish 等别的 shell 不支持。
 - **临时不想接回**：在启动文件里这段**前面**加 `export HERDR_QQ_NO_RESUME=1`。
@@ -276,7 +291,7 @@ Herdr 开的对话终端都是「保活」的（`hc` 的 keep）：电脑或 Her
 
 ## 「我」的资料卡（可选）
 
-侧栏里你自己的 QQ 资料卡默认只显示称呼。想多显示点东西，新建 `~/.claude/herdr-quota/me.json`，字段都可以不填：
+侧栏里你自己的 QQ 资料卡默认只显示称呼。想多显示点东西，新建 `数据文件夹/me.json`，字段都可以不填：
 
 ```json
 {
@@ -311,9 +326,9 @@ Herdr 开的对话终端都是「保活」的（`hc` 的 keep）：电脑或 Her
 - 启动文件（`~/.zshrc` 等）里「重启后自动接回」那一段整段删掉，其余逐字不动。
 - 放开的 Agent 权限、自动标过信任的文件夹撤回（只撤安装脚本改的，见上面「放开 Agent 权限」）。
 - 安装脚本写进 `~/.claude/settings.json` 的 DeepSeek 配置撤掉（只删 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN` 两项；你自己配的别的网关不碰），原文件备份到 `~/.herdr-qq-backup/<时间>-uninstalled/claude/`。
-- 你的数据 `~/.claude/herdr-quota/`（好友、模型、称呼、记忆本）保留不动；彻底不要了再手动删掉。
+- 你的数据文件夹（好友、模型、称呼、记忆本）保留不动，最后会提示位置；彻底不要了再手动删掉。指针文件 `~/.config/herdr-app/hualun-qq2007.json` 和 `安装清单.md` 挪进备份。
 - 安装脚本以并存模式写的 `~/.claude-deepseek/deepseek-key` 挪到 `~/.herdr-qq-backup/<时间>-uninstalled/claude-deepseek/`（权限 600）；你自己放的不碰。
-- 安装时帮你装的 Herdr 和 AI 工具（Claude Code、Gemini、Codex、Ollama）不会卸，已经是你自己的软件了。卸载最后会按安装时记的（`~/.claude/herdr-quota/.herdr-qq-helped`）列出「这些是安装时帮你装的，要删的话这样删」，照着做就行。
+- 安装时帮你装的 Herdr、AI 工具（Claude Code、Gemini、Codex）和 Node.js 不会卸，已经是你自己的软件了。卸载最后会按安装时记的（`数据文件夹/.herdr-qq-helped`）列出「这些是安装时帮你装的，要删的话这样删」，照着做就行。
 - 卸载后完全退出并重新打开 Herdr。
 
 ## 模板

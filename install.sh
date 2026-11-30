@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Hualun QQ2007 插件一键安装（仅 Apple 芯片的 Mac；没装 Herdr 会问你要不要帮装官方最新版）
-# 用法：./install.sh [--yes] [--install-agents 列表] [--mirror] [--call-name 名字] [--deepseek | --no-deepseek] [--deepseek-key-file 文件] [--gateway 网关地址 [--gateway-name 名字]] [--no-open-permissions]
-#   --yes              不提问，全部按默认（已有配置一律保留、不覆盖；没装 Herdr 直接帮装；不弹 AI 工具菜单、不帮装）
-#   --install-agents   不弹菜单，直接帮装这几家（逗号隔开）：claude,deepseek,gemini,codex,ollama
-#   --mirror           帮装 AI 工具时 npm 直接走国内镜像 registry.npmmirror.com（--yes 时也生效）
+# 用法：./install.sh [--yes] [--data-dir 路径] [--install-agents 列表] [--mirror] [--call-name 名字] [--deepseek | --no-deepseek] [--deepseek-key-file 文件] [--gateway 网关地址 [--gateway-name 名字]] [--no-open-permissions]
+#   --yes              不提问，全部按默认（已有配置一律保留、不覆盖；数据放默认位置；没装 Herdr 直接帮装；不弹 AI 工具菜单、不帮装、不装 Node）
+#   --data-dir         新装时数据文件夹放这里（默认 ~/hualun-qq2007）；已经装过的照旧用原来的位置，不搬
+#   --install-agents   不弹菜单，直接帮装这几家（逗号隔开）：claude,deepseek,gemini,codex
+#   --mirror           帮装时走国内镜像：npm 用 registry.npmmirror.com、Node.js 用 npmmirror（--yes 时也生效）
 #   --call-name        想被 AI 怎么称呼，默认「你」；已装过时用它可以直接改称呼
 #   --deepseek         接入 DeepSeek（本机没装 Claude Code 会先帮你装）
 #   --no-deepseek      不接 DeepSeek，也不问
@@ -24,13 +25,16 @@ THEMES_DST="${HERDR_DIR}/themes"
 KEYS_FILE="${HERDR_DIR}/keys.json"
 SHARED_FILE="${HERDR_DIR}/shared.json"
 BIN_DST="${HOME}/.local/bin"
-DATA="${HOME}/.claude/herdr-quota"
+# 数据文件夹：指针文件记着位置；没有指针、有旧数据 ~/.claude/herdr-quota 的照旧用旧位置（不问、不搬）；
+# 都没有就是新装，问一句放哪（默认 ~/hualun-qq2007）。真正的值在下面 choose_data_dir 里定。
+POINTER="${HERDR_DIR}/hualun-qq2007.json"
+LEGACY_DATA="${HOME}/.claude/herdr-quota"
+DEFAULT_DATA="${HOME}/hualun-qq2007"
+DATA="$LEGACY_DATA"
 BACKUP_ROOT="${HOME}/.herdr-qq-backup"
 BACKUP="${BACKUP_ROOT}/${TS}"
 # 同一秒跑两次也不能共用一个备份目录（否则后一次会盖掉前一次备份的原版）
 _i=1; while [ -e "$BACKUP" ]; do _i=$((_i+1)); BACKUP="${BACKUP_ROOT}/${TS}-${_i}"; done
-MANIFEST="${DATA}/.herdr-qq-installed"
-KEYS_ADDED="${DATA}/.herdr-qq-keys-added.json"
 CFG_SRC="${REPO}/herdr-config"
 LAYOUT_NAME="hualun"
 
@@ -45,6 +49,7 @@ GW_URL="$DS_URL"   # 要接的网关地址：默认 DeepSeek，--gateway 换成�
 OPEN_PERMS=ask    # ask | no
 INSTALL_AGENTS="" # --install-agents 给的列表（空格隔开）
 USE_MIRROR=0      # --mirror：npm 直接走国内镜像（--yes 时也生效）
+DATA_DIR_ARG=""   # --data-dir 给的路径
 while [ $# -gt 0 ]; do
   case "$1" in
     -y|--yes) ASSUME_YES=1 ;;
@@ -71,11 +76,16 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { echo "--install-agents 后面要跟列表，比如 claude,codex" >&2; exit 2; }
       shift; INSTALL_AGENTS="$(printf '%s' "$1" | tr ',' ' ')"
       for _a in $INSTALL_AGENTS; do
-        case "$_a" in claude|deepseek|gemini|codex|ollama) ;; *) echo "--install-agents 不认识：${_a}（只能是 claude,deepseek,gemini,codex,ollama）" >&2; exit 2 ;; esac
+        case "$_a" in claude|deepseek|gemini|codex) ;;
+          ollama) echo "--install-agents 不再帮装 Ollama：自己装好（https://ollama.com ）并 ollama pull 一个模型，重新运行本脚本会自动接上" >&2; exit 2 ;;
+          *) echo "--install-agents 不认识：${_a}（只能是 claude,deepseek,gemini,codex）" >&2; exit 2 ;; esac
       done
       [ -n "$INSTALL_AGENTS" ] || { echo "--install-agents 后面的列表是空的" >&2; exit 2; } ;;
     --mirror) USE_MIRROR=1 ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    --data-dir)
+      [ $# -ge 2 ] || { echo "--data-dir 后面要跟路径" >&2; exit 2; }
+      shift; DATA_DIR_ARG="$1"; [ -n "$DATA_DIR_ARG" ] || { echo "--data-dir 后面的路径是空的" >&2; exit 2; } ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "不认识的参数：${1}" >&2; exit 2 ;;
   esac
   shift
@@ -109,6 +119,191 @@ ask() {
   if read_answer; then ans="$REPLY"; else ans=""; fi
   [ -n "$ans" ] || ans="$def"
   printf '%s' "$ans"
+}
+
+# ---------- 数据文件夹 ----------
+# 指针文件里的 dataDir（必须是绝对路径；没有或不对就输出空）
+read_pointer() {
+  [ -f "$POINTER" ] || return 0
+  python3 - "$POINTER" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8")).get("dataDir")
+    if isinstance(d, str) and d.startswith("/") and "\n" not in d:
+        print(d.rstrip("/") or "/")
+except Exception:
+    pass
+PY
+}
+# 用户给的路径 → 绝对路径：认 ~、空格、中文；相对路径按当前文件夹算
+abs_path() {
+  python3 -c 'import os,sys; print(os.path.normpath(os.path.abspath(os.path.expanduser(sys.argv[1].strip()))))' "$1"
+}
+# 检查一个候选数据文件夹能不能用：是文件不行；已存在且非空要确认（--yes 或 --data-dir 明说的直接用）。返回 0 = 能用
+data_dir_ok() {  # data_dir_ok <绝对路径> <1=不用确认>
+  local d="$1" sure="$2" a
+  case "$d" in *"
+"*) warn "路径里不能有换行。"; return 1 ;; esac
+  [ "$d" != "/" ] && [ "$d" != "$HOME" ] || { warn "不能直接用 ${d}，请给一个专门的文件夹。"; return 1; }
+  if [ -e "$d" ] && [ ! -d "$d" ]; then warn "${d} 是个文件，不是文件夹。"; return 1; fi
+  if [ -d "$d" ] && [ -n "$(ls -A "$d" 2>/dev/null)" ] && [ "$sure" != 1 ] && [ "$ASSUME_YES" = 0 ]; then
+    if [ -f "${d}/friends.json" ] || [ -f "${d}/.herdr-qq-installed" ]; then
+      a="$(ask "${d} 里已经有 Hualun QQ2007 的数据（像是以前装过的），接着用它吗？[Y/n]" y)"
+    else
+      a="$(ask "${d} 已经存在而且里面有别的东西，确定放这里吗？（我们只加自己的文件，不动已有的）[y/N]" n)"
+    fi
+    case "$a" in y|Y|yes) ;; *) return 1 ;; esac
+  fi
+  mkdir -p "$d" 2>/dev/null || { warn "建不了 ${d}（没权限？）。"; return 1; }
+  [ -w "$d" ] || { warn "${d} 不能写。"; return 1; }
+  return 0
+}
+DATA_SRC=""   # pointer | legacy | new
+choose_data_dir() {
+  local p a tries=0
+  p="$(read_pointer)"
+  if [ -n "$p" ]; then DATA="$p"; DATA_SRC=pointer
+  elif [ -d "$LEGACY_DATA" ]; then DATA="$LEGACY_DATA"; DATA_SRC=legacy
+  fi
+  if [ -n "$DATA_SRC" ]; then
+    if [ -n "$DATA_DIR_ARG" ] && [ "$(abs_path "$DATA_DIR_ARG")" != "$DATA" ]; then
+      warn "已经装过，数据在 ${DATA}：照旧用它，--data-dir 不生效，也不会帮你搬数据。真要换位置见 docs/INSTALL.md「数据文件夹」。"
+    fi
+    mkdir -p "$DATA"
+    say "数据文件夹：${DATA}"
+    return 0
+  fi
+  DATA_SRC=new
+  say ""
+  say "== 数据放哪 =="
+  say "好友、记忆本、快捷按钮这些数据会放在一个文件夹里。"
+  if [ -n "$DATA_DIR_ARG" ]; then
+    DATA="$(abs_path "$DATA_DIR_ARG")"
+    data_dir_ok "$DATA" 1 || die "--data-dir 给的 ${DATA} 用不了。"
+  elif [ "$ASSUME_YES" = 1 ]; then
+    DATA="$DEFAULT_DATA"
+    data_dir_ok "$DATA" 1 || die "默认位置 ${DATA} 用不了，请用 --data-dir 指定别的路径。"
+  else
+    while :; do
+      tries=$((tries+1))
+      [ "$tries" -le 5 ] || die "试了 5 次都没选好位置，先退出。可以用 --data-dir 路径 直接指定。"
+      a="$(ask "数据放 ${DEFAULT_DATA} 可以吗？回车确认，或输入别的路径：" "$DEFAULT_DATA")"
+      DATA="$(abs_path "$a")"
+      data_dir_ok "$DATA" 0 && break
+    done
+  fi
+  say "  数据文件夹：${DATA}"
+}
+# 新装时写指针（Herdr 的配置目录这时已经有了）；用旧位置的不写
+write_pointer() {
+  [ "$DATA_SRC" = new ] || [ "$DATA_SRC" = pointer ] || return 0
+  mkdir -p "$HERDR_DIR"
+  python3 - "$POINTER" "$DATA" <<'PY'
+import json, os, sys
+p, d = sys.argv[1], sys.argv[2]
+tmp = p + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump({"dataDir": d, "note": "Hualun QQ2007 的数据文件夹在哪；插件和命令都先读这里。装了什么见数据文件夹里的 安装清单.md"}, f, ensure_ascii=False, indent=1)
+    f.write("\n")
+os.replace(tmp, p)
+PY
+}
+set_data_paths() {
+  MANIFEST="${DATA}/.herdr-qq-installed"
+  KEYS_ADDED="${DATA}/.herdr-qq-keys-added.json"
+  HELPED_FILE="${DATA}/.herdr-qq-helped"
+  TOOLS_DIR="${DATA}/tools"
+  NODE_HOME="${TOOLS_DIR}/node"           # 指向 node-vX-darwin-arm64 的软链接
+  NPM_TOOLS="${TOOLS_DIR}/npm-global"     # 用帮装的 Node 装的 npm 包放这
+}
+set_data_paths
+
+# ---------- Node.js：只有要用 npm 装东西时才管 ----------
+# 最低版本以官方为准：Claude Code 的 npm 包要 Node.js 22+（https://code.claude.com/docs/en/setup 「Install with npm」）；
+# Codex 的 npm 包 engines 写 node >=16（https://github.com/openai/codex/blob/main/codex-cli/package.json）
+NODE_LINE="22"   # 帮装时装 Node.js 22 的最新版（LTS），两家都够
+node_major() {  # node_major <node 可执行文件> → 主版本号（拿不到输出 0）
+  local v
+  v="$("$1" -v 2>/dev/null || true)"; v="${v#v}"; v="${v%%.*}"
+  case "$v" in ''|*[!0-9]*) echo 0 ;; *) echo "$v" ;; esac
+}
+NPM_CMD=""; NPM_PREFIX=""; OWN_NODE=0
+# 下载并校验官方 Node.js（darwin-arm64），装进 数据文件夹/tools；不动系统、不要密码、不覆盖你原有的 Node
+install_node() {
+  local base off sums line sum file ver tmp got
+  off="https://nodejs.org/dist"
+  if [ "$USE_MIRROR" = 1 ]; then base="https://cdn.npmmirror.com/binaries/node"; else base="$off"; fi
+  say "  查 Node.js ${NODE_LINE} 的最新版：${base}/latest-v${NODE_LINE}.x/"
+  sums="$(curl -fsSL --connect-timeout 20 --max-time 60 "${base}/latest-v${NODE_LINE}.x/SHASUMS256.txt" 2>/dev/null || true)"
+  line="$(printf '%s\n' "$sums" | grep -E "  node-v${NODE_LINE}\.[0-9]+\.[0-9]+-darwin-arm64\.tar\.gz\$" | head -1)"
+  [ -n "$line" ] || { warn "拿不到 Node.js 的版本列表（网络连不上 ${base}）。"; [ "$USE_MIRROR" = 1 ] || warn "在国内网络可以加 --mirror 重跑。"; return 1; }
+  sum="${line%% *}"; file="${line##* }"; ver="${file#node-}"; ver="${ver%-darwin-arm64.tar.gz}"
+  if [ "$USE_MIRROR" = 1 ]; then
+    # 镜像下载，校验值尽量用官方的；官方连不上才用镜像给的（会说明）
+    got="$(curl -fsSL --connect-timeout 10 --max-time 30 "${off}/${ver}/SHASUMS256.txt" 2>/dev/null | grep -E "  ${file}\$" | head -1 || true)"
+    if [ -n "$got" ]; then sum="${got%% *}"; say "  校验值用 nodejs.org 官方的"; else say "  连不上 nodejs.org，校验值用镜像给的"; fi
+  fi
+  tmp="$(mktemp -d)"
+  say "  下载 ${file}（约 50MB）..."
+  if ! curl -fSL --connect-timeout 20 --max-time 900 "${base}/${ver}/${file}" -o "${tmp}/${file}"; then
+    rm -rf "$tmp"; warn "下载 Node.js 失败（网络连不上或超时）。"; return 1
+  fi
+  if [ "$(shasum -a 256 "${tmp}/${file}" | awk '{print $1}')" != "$sum" ]; then
+    rm -rf "$tmp"; warn "Node.js 安装包校验不对（SHA256 对不上），没装。"; return 1
+  fi
+  say "  ✅ SHA256 校验通过"
+  mkdir -p "$TOOLS_DIR"
+  rm -rf "${TOOLS_DIR}/node-${ver}-darwin-arm64"
+  tar -xzf "${tmp}/${file}" -C "$TOOLS_DIR" || { rm -rf "$tmp"; warn "解压 Node.js 失败。"; return 1; }
+  rm -rf "$tmp"
+  ln -sfn "node-${ver}-darwin-arm64" "$NODE_HOME"
+  [ "$(node_major "${NODE_HOME}/bin/node")" -ge "$NODE_LINE" ] || { warn "装好的 Node.js 跑不起来。"; return 1; }
+  note_helped node:tools
+  say "  ✅ Node.js ${ver} 装好了：${NODE_HOME}（只给本插件帮装的 AI 工具用，没改 PATH）"
+}
+# 要用 npm 装某个包前调用：本机 node/npm 够新就直接用（不装、不提示）；不够就说明并问要不要帮装
+# 成功时设好 NPM_CMD / NPM_PREFIX / OWN_NODE
+ensure_npm() {  # ensure_npm <最低主版本> <给谁装>
+  local min="$1" who="$2" have=0 a
+  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+    have="$(node_major node)"
+    if [ "$have" -ge "$min" ]; then NPM_CMD=npm; NPM_PREFIX="${HOME}/.local"; OWN_NODE=0; return 0; fi
+  fi
+  if [ -x "${NODE_HOME}/bin/node" ] && [ "$(node_major "${NODE_HOME}/bin/node")" -ge "$min" ]; then
+    NPM_CMD="${NODE_HOME}/bin/npm"; NPM_PREFIX="$NPM_TOOLS"; OWN_NODE=1; return 0
+  fi
+  if [ "$have" = 0 ]; then say "  用 npm 装 ${who} 要 Node.js ${min} 或更新，这台电脑没有 Node.js。"
+  else say "  用 npm 装 ${who} 要 Node.js ${min} 或更新，这台电脑的是 $(node -v 2>/dev/null)，太旧了。"; fi
+  if [ "$ASSUME_YES" = 1 ]; then
+    warn "--yes 模式不帮装 Node.js。要的话去掉 --yes 重跑，或自己装好 Node.js ${min}+（https://nodejs.org ）。"
+    return 1
+  fi
+  say "  可以帮你装一份官方 Node.js ${NODE_LINE}：放在 ${TOOLS_DIR}，不动系统、不要管理员密码、不影响你原有的 Node。"
+  a="$(ask "要帮你装 Node.js 吗？[Y/n]" y)"
+  case "$a" in y|Y|yes) ;; *) say "  不装 Node.js。"; return 1 ;; esac
+  install_node || return 1
+  NPM_CMD="${NODE_HOME}/bin/npm"; NPM_PREFIX="$NPM_TOOLS"; OWN_NODE=1
+}
+# 用帮装的 Node 装的命令：在 ~/.local/bin 放一个小启动脚本，直接用那份 Node 跑它；不改 PATH，你自己的 node 照旧
+make_tool_wrapper() {  # make_tool_wrapper <命令名>
+  local name="$1" target="${NPM_TOOLS}/bin/${1}" dst="${BIN_DST}/${1}"
+  [ -e "$target" ] || return 1
+  if [ -e "$dst" ] || [ -L "$dst" ]; then warn "${dst} 已经有了，没覆盖。"; return 1; fi
+  mkdir -p "$BIN_DST"
+  python3 - "$dst" "$target" "${NODE_HOME}/bin/node" <<'PY'
+import os, shlex, sys
+dst, target, node = sys.argv[1:4]
+real = os.path.realpath(target)
+try:
+    first = open(real, "rb").readline().decode("utf-8", "replace")
+except Exception:
+    first = ""
+run = f"exec {shlex.quote(node)} {shlex.quote(target)} \"$@\"" if (first.startswith("#!") and "node" in first) else f"exec {shlex.quote(target)} \"$@\""
+with open(dst, "w", encoding="utf-8") as f:
+    f.write("#!/bin/sh\n# Hualun QQ2007 帮装：用数据文件夹里的 Node.js 跑这个命令（不改 PATH，不影响你自己的 node）\n"
+            f"{run}\n")
+os.chmod(dst, 0o755)
+PY
 }
 
 # ---------- DeepSeek 接入用的函数 ----------
@@ -186,7 +381,7 @@ PY
 
 # ---------- 帮装软件（Herdr、AI 工具）用的函数 ----------
 NPM_MIRROR="https://registry.npmmirror.com"
-HELPED_FILE="${DATA}/.herdr-qq-helped"   # 记下帮装了什么，卸载时提示怎么删（卸载本身不删这些软件）
+# HELPED_FILE（数据文件夹/.herdr-qq-helped）记下帮装了什么，卸载时提示怎么删（卸载本身不删这些软件）
 NEXT_STEPS=""                              # 帮装完每家下一步怎么登录，最后一起打印
 note_helped() {  # note_helped <名字:装法>
   mkdir -p "$DATA"
@@ -214,67 +409,78 @@ run_official_script() {  # run_official_script <名字> <网址> <sh|bash>
   [ "$rc" = 0 ] || warn "${name} 的官方安装脚本出错了（返回码 ${rc}）。"
   return "$rc"
 }
-# 用 npm 装到 ~/.local（不用管理员密码）；下载失败时问要不要换国内镜像重试，不偷偷换源
-npm_install_user() {  # npm_install_user <包名>
-  local pkg="$1" a
-  if [ "$USE_MIRROR" = 1 ]; then
-    say "  用 npm 装官方的 ${pkg}（--mirror：走国内镜像 ${NPM_MIRROR}，装到 ~/.local，不需要管理员密码；下面是安装过程）..."
-    npm install -g --prefix "${HOME}/.local" "$pkg" --registry="$NPM_MIRROR"
-    return
+# 用 npm 装一个包（不用管理员密码）：本机 Node 够新就装到 ~/.local；用帮装的 Node 就装到 数据文件夹/tools/npm-global，
+# 再在 ~/.local/bin 放启动脚本。下载失败时问要不要换国内镜像重试，不偷偷换源
+npm_install_user() {  # npm_install_user <包名> <最低 Node 主版本> <命令名>
+  local pkg="$1" min="$2" cmd="$3" a rc=0 reg=()
+  ensure_npm "$min" "$pkg" || return 1
+  [ "$USE_MIRROR" = 1 ] && reg=(--registry="$NPM_MIRROR")
+  _npm() {  # 用帮装的 Node 时，npm 自己也要用那份 node 跑（它的开头是 #!/usr/bin/env node），只在这条命令里生效
+    if [ "$OWN_NODE" = 1 ]; then PATH="${NODE_HOME}/bin:${PATH}" "$NPM_CMD" "$@"; else "$NPM_CMD" "$@"; fi
+  }
+  say "  用 npm 装官方的 ${pkg}（装到 $(printf '%s' "$NPM_PREFIX" | sed "s#^${HOME}#~#")，不需要管理员密码$([ "$USE_MIRROR" = 1 ] && printf '；--mirror：走国内镜像 %s' "$NPM_MIRROR")；下面是安装过程）..."
+  _npm install -g --prefix "$NPM_PREFIX" "$pkg" ${reg[@]+"${reg[@]}"} || rc=$?
+  if [ "$rc" != 0 ] && [ "$USE_MIRROR" = 0 ]; then
+    warn "npm 装 ${pkg} 失败（多半是连不上 npm 官方源或超时）。"
+    a="$(ask "要改用国内镜像 ${NPM_MIRROR} 重试吗？[y/N]" n)"
+    case "$a" in y|Y|yes) ;; *) return 1 ;; esac
+    say "  改用国内镜像重试（只这一次，不改你的 npm 设置）..."
+    rc=0; _npm install -g --prefix "$NPM_PREFIX" "$pkg" --registry="$NPM_MIRROR" || rc=$?
   fi
-  say "  用 npm 装官方的 ${pkg}（装到 ~/.local，不需要管理员密码；下面是安装过程）..."
-  if npm install -g --prefix "${HOME}/.local" "$pkg"; then return 0; fi
-  warn "npm 装 ${pkg} 失败（多半是连不上 npm 官方源或超时）。"
-  a="$(ask "要改用国内镜像 ${NPM_MIRROR} 重试吗？[y/N]" n)"
-  case "$a" in y|Y|yes) ;; *) return 1 ;; esac
-  say "  改用国内镜像重试（只这一次，不改你的 npm 设置）..."
-  npm install -g --prefix "${HOME}/.local" "$pkg" --registry="$NPM_MIRROR"
+  [ "$rc" = 0 ] || return 1
+  if [ "$OWN_NODE" = 1 ]; then make_tool_wrapper "$cmd" || return 1; fi
+  return 0
 }
+# 记下这次 npm 是怎么装的（卸载时说怎么删）
+npm_how() { if [ "$OWN_NODE" = 1 ]; then echo npm-tools; else echo npm; fi; }
 
-# 装 Claude Code：先试用户级 npm（不用管理员密码），不行再试官方安装脚本
+# 装 Claude Code：优先官方原生安装器（不需要 Node）；不行再用 npm（要 Node.js 22+）。
+# --mirror 时反过来：先走 npm 国内镜像（原生安装器要连 claude.ai，国内常连不上）
 # 来源：https://code.claude.com/docs/en/setup
 install_claude_code() {
   if command -v claude >/dev/null 2>&1; then say "  已经有 claude 命令，跳过安装。"; return 0; fi
-  say "正在安装 Claude Code（装到 ~/.local，不需要管理员密码）..."
-  if command -v npm >/dev/null 2>&1 && npm_install_user @anthropic-ai/claude-code; then
-    use_local_bin
-    command -v claude >/dev/null 2>&1 && note_helped claude:npm
-  fi
-  use_local_bin
-  if ! command -v claude >/dev/null 2>&1; then
-    say "  改用 Anthropic 官方安装脚本 https://claude.ai/install.sh ..."
+  say "正在安装 Claude Code（装到你的用户目录，不需要管理员密码）..."
+  _cc_native() {
+    say "  用 Anthropic 官方安装器 https://claude.ai/install.sh（不需要 Node.js）..."
     run_official_script "Claude Code" https://claude.ai/install.sh bash || true
-    use_local_bin
-    command -v claude >/dev/null 2>&1 && note_helped claude:native
-  fi
+    use_local_bin; command -v claude >/dev/null 2>&1 && note_helped claude:native
+  }
+  _cc_npm() {
+    npm_install_user @anthropic-ai/claude-code 22 claude || true
+    use_local_bin; command -v claude >/dev/null 2>&1 && note_helped "claude:$(npm_how)"
+  }
+  if [ "$USE_MIRROR" = 1 ]; then _cc_npm; command -v claude >/dev/null 2>&1 || _cc_native
+  else _cc_native; command -v claude >/dev/null 2>&1 || _cc_npm; fi
   if command -v claude >/dev/null 2>&1; then
     say "  ✅ Claude Code 装好了"
     return 0
   fi
   warn "Claude Code 没装上。可以自己装（见 https://code.claude.com/docs/en/setup ），装好后再运行本脚本。"
-  warn "在国内网络可以用 npm 镜像装（没有 npm 先装 Node.js：https://nodejs.org ）：npm install -g --prefix ~/.local @anthropic-ai/claude-code --registry=${NPM_MIRROR}"
+  warn "在国内网络可以加 --mirror 重跑（走 npm 国内镜像，没有 Node.js 会问你要不要帮装）。"
   return 1
 }
 
-# 装 Codex（OpenAI）：有 npm 先用 npm（能换国内镜像），不行再用官方安装脚本（装到 ~/.local/bin）
+# 装 Codex（OpenAI）：优先官方原生安装器（装到 ~/.local/bin，不需要 Node）；不行再用 npm（要 Node.js 16+）。--mirror 时先走 npm 镜像
 # 来源：https://github.com/openai/codex
 install_codex() {
   if command -v codex >/dev/null 2>&1; then say "  已经有 codex 命令，跳过安装。"; return 0; fi
   say "正在安装 Codex..."
-  if command -v npm >/dev/null 2>&1 && npm_install_user @openai/codex; then
-    use_local_bin; command -v codex >/dev/null 2>&1 && note_helped codex:npm
-  fi
-  use_local_bin
-  if ! command -v codex >/dev/null 2>&1; then
+  _cx_native() {
     run_official_script Codex https://chatgpt.com/codex/install.sh sh || true
     use_local_bin; command -v codex >/dev/null 2>&1 && note_helped codex:native
-  fi
+  }
+  _cx_npm() {
+    npm_install_user @openai/codex 16 codex || true
+    use_local_bin; command -v codex >/dev/null 2>&1 && note_helped "codex:$(npm_how)"
+  }
+  if [ "$USE_MIRROR" = 1 ]; then _cx_npm; command -v codex >/dev/null 2>&1 || _cx_native
+  else _cx_native; command -v codex >/dev/null 2>&1 || _cx_npm; fi
   if command -v codex >/dev/null 2>&1; then
     say "  ✅ Codex 装好了"
     add_next "Codex：终端里运行 codex，选「Sign in with ChatGPT」用 ChatGPT 账号登录（Plus 及以上）。"
     return 0
   fi
-  warn "Codex 没装上。手动装法见 https://github.com/openai/codex （国内网络可装 Node.js 后用 npm install -g --prefix ~/.local @openai/codex --registry=${NPM_MIRROR}）"
+  warn "Codex 没装上。手动装法见 https://github.com/openai/codex （国内网络可以加 --mirror 重跑）"
   return 1
 }
 
@@ -294,30 +500,7 @@ install_agy() {
   warn "agy 没装上。它没有可靠的国内镜像：换一个能连上 Google 的网络再重跑，或照 https://antigravity.google/docs/install?tab=cli 手动装。"
   return 1
 }
-
-# 装 Ollama（本地模型）：官方脚本，装到 /Applications/Ollama.app；
-# 建 /usr/local/bin/ollama 命令时这个目录不可写会要开机密码（官方脚本自己用 sudo）
-# 来源：https://ollama.com/download/mac
-install_ollama() {
-  if command -v ollama >/dev/null 2>&1; then say "  已经有 ollama 命令，跳过安装。"; return 0; fi
-  say "准备安装 Ollama：用官方脚本装到 /Applications/Ollama.app。"
-  say "  ⚠️ 建 ollama 命令时可能要你输开机密码；不想输就去 https://ollama.com/download/mac 下载 dmg 自己装，装好再重跑本脚本。"
-  if [ "$ASSUME_YES" = 0 ] && [ -z "$INSTALL_AGENTS" ]; then
-    local a; a="$(ask '继续用官方脚本装 Ollama 吗？[Y/n]' y)"
-    case "$a" in y|Y|yes) ;; *) say "  跳过 Ollama。"; return 1 ;; esac
-  fi
-  say "正在安装 Ollama..."
-  run_official_script Ollama https://ollama.com/install.sh sh || true
-  hash -r 2>/dev/null || true
-  if command -v ollama >/dev/null 2>&1; then
-    note_helped ollama:native
-    say "  ✅ Ollama 装好了"
-    add_next "Ollama：先下一个模型，比如 ollama pull qwen3（几 GB），再重新运行本脚本把它接上。"
-    return 0
-  fi
-  warn "Ollama 没装上。可以手动下载 https://ollama.com/download/Ollama.dmg 安装（国内下载慢就多试几次，或换个网络）。"
-  return 1
-}
+# Ollama 不在帮装菜单里：已装好、有模型的照样自动接入（见 detect_agents）
 
 # 用给定 key 真发一条消息，通不通以返回码为准（macOS 没有 GNU timeout，用看门狗进程兜底）
 verify_deepseek() {
@@ -503,6 +686,9 @@ backup_path() {  # backup_path <源路径> <备份里的相对目录>
 if [ "$(uname -m)" != arm64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" != 1 ]; then
   die "这台 Mac 是 Intel 芯片（$(uname -m)）。Herdr 的 macOS 版只支持 Apple 芯片（M1 及以后，见 https://herdr.dev ），所以本插件也装不了。"
 fi
+command -v python3 >/dev/null 2>&1 || die "找不到 python3（插件的命令行工具需要它），可运行 xcode-select --install 安装。"
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' \
+  || die "python3 版本太旧（需要 3.9 或更新），当前：$(python3 -V 2>&1)"
 HERDR_INSTALL_URL="https://releases.herdr.dev/app/install.sh"
 # hc 是 Herdr 自带的命令，装在 ~/.local/bin；这个目录不在 PATH 里也能继续，最后会提示怎么加
 has_hc() { command -v hc >/dev/null 2>&1 || [ -x "${BIN_DST}/hc" ]; }
@@ -548,7 +734,10 @@ ensure_herdr() {
   done
   say "  ✅ Herdr 已就绪"
 }
+choose_data_dir
+set_data_paths
 if [ ! -d "$HERDR_DIR" ] || ! has_hc; then ensure_herdr; fi
+write_pointer
 # 界面汉化插件（zh-*）是照 Herdr 0.1.18 自带插件改的；版本不一样不拦，只提醒
 HERDR_TESTED="0.1.18"
 _ha="$(command -v herdr-app 2>/dev/null || true)"; [ -n "$_ha" ] || { [ -x "${BIN_DST}/herdr-app" ] && _ha="${BIN_DST}/herdr-app"; }
@@ -556,9 +745,6 @@ HERDR_VER="$([ -n "$_ha" ] && "$_ha" --version 2>/dev/null | awk '{print $NF}' |
 if [ -n "$HERDR_VER" ] && [ "$HERDR_VER" != "$HERDR_TESTED" ]; then
   warn "你的 Herdr 是 ${HERDR_VER}，本插件是照 ${HERDR_TESTED} 做的：大部分功能照常，个别汉化过的标签栏、面板可能对不上或显示英文。遇到了请回报 Issue。"
 fi
-command -v python3 >/dev/null 2>&1 || die "找不到 python3（插件的命令行工具需要它），可运行 xcode-select --install 安装。"
-python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' \
-  || die "python3 版本太旧（需要 3.9 或更新），当前：$(python3 -V 2>&1)"
 command -v ffmpeg >/dev/null 2>&1 || say "（提示：没装 ffmpeg，聊天窗里的视频不会显示缩略图，其他功能不受影响）"
 [ -d "/Applications/Google Chrome.app" ] || say "（提示：没装 Google Chrome，抽屉里的网页预览和贴边小窗用不了，其他功能不受影响）"
 if ! command -v zstd >/dev/null 2>&1 \
@@ -615,7 +801,7 @@ if [ -n "$INSTALL_AGENTS" ]; then
   AGENT_PICK=" ${INSTALL_AGENTS} "
   MENU_DONE=1
 elif [ "$ASSUME_YES" = 0 ]; then
-  # 编号固定：1 Claude Code  2 DeepSeek  3 Gemini  4 Codex  5 Ollama；只列没装的
+  # 编号固定：1 Claude Code  2 DeepSeek  3 Gemini  4 Codex；只列没装的（Ollama 不帮装，自己装好有模型就自动接入）
   MENU_IDS=""
   say ""
   say "== 想再装哪些 AI 工具？（可多选，直接回车跳过）=="
@@ -636,21 +822,17 @@ elif [ "$ASSUME_YES" = 0 ]; then
     say "  4) Codex —— OpenAI 出的，用 ChatGPT 账号登录"
     MENU_IDS="${MENU_IDS} 4"
   fi
-  if ! command -v ollama >/dev/null 2>&1; then
-    say "  5) Ollama —— 在本机跑开源模型，不花钱，但要下几 GB 模型，人设、聊天记录这几块功能用不了"
-    MENU_IDS="${MENU_IDS} 5"
-  fi
   if [ -n "$MENU_IDS" ]; then
     MENU_DONE=1
     a="$(ask "输入编号（多个用空格或逗号隔开，直接回车跳过）：" "")"
     for n in $(printf '%s' "$a" | sed 's/，/ /g; s/,/ /g'); do
       case " ${MENU_IDS} " in *" ${n} "*) ;; *) warn "没有 ${n} 这个选项，忽略。"; continue ;; esac
       case "$n" in 1) AGENT_PICK="${AGENT_PICK} claude" ;; 2) AGENT_PICK="${AGENT_PICK} deepseek" ;;
-                   3) AGENT_PICK="${AGENT_PICK} gemini" ;; 4) AGENT_PICK="${AGENT_PICK} codex" ;; 5) AGENT_PICK="${AGENT_PICK} ollama" ;; esac
+                   3) AGENT_PICK="${AGENT_PICK} gemini" ;; 4) AGENT_PICK="${AGENT_PICK} codex" ;; esac
     done
     [ -n "$AGENT_PICK" ] || say "  跳过，不帮装。"
   else
-    say "  五家都装了，不用再装。"
+    say "  四家都装了，不用再装。"
   fi
 fi
 DS_DONE=0
@@ -676,7 +858,6 @@ if [ -n "$AGENT_PICK" ]; then
   fi
   want_agent gemini && { install_agy || true; }
   want_agent codex && { install_codex || true; }
-  want_agent ollama && { install_ollama || true; }
   say ""
   say "== 装完再查一遍 =="
   detect_agents
@@ -760,7 +941,7 @@ write_data() {
   local dst="$1"; shift
   local name; name="$(basename "$dst")"
   if [ -e "$dst" ]; then
-    backup_path "$dst" "herdr-quota/$(dirname "${dst#"$DATA"/}")"
+    backup_path "$dst" "data/$(dirname "${dst#"$DATA"/}")"
     if [ "$force" = 0 ]; then
       local a; a="$(ask "已有 ${name}（已备份到 ${BACKUP}），要用新生成的覆盖吗？[y/N]" n)"
       case "$a" in
@@ -811,6 +992,10 @@ print(json.dumps(fill(json.load(open(sys.argv[1], encoding="utf-8"))), ensure_as
 PY
 }
 
+fill_data() {  # 模板里的 __DATA__ 换成数据文件夹的实际路径
+  DATADIR="$DATA" python3 -c 'import os,sys; sys.stdout.write(open(sys.argv[1], encoding="utf-8").read().replace("__DATA__", os.environ["DATADIR"]))' "$1"
+}
+
 gen_profile() {
   CALL="$CALL_NAME" python3 -c 'import json,os;print(json.dumps({"callName":os.environ["CALL"]},ensure_ascii=False))'
 }
@@ -839,7 +1024,7 @@ say "== 生成配置（已有的不覆盖）=="
 write_data "${DATA}/models.json" gen_models
 write_data "${DATA}/friends.json" gen_friends
 write_data "${DATA}/bots/记忆规矩.md" cat "${REPO}/templates/记忆规矩.md"
-write_data "${DATA}/teams/班子记忆规矩.md" cat "${REPO}/templates/班子记忆规矩.md"
+write_data "${DATA}/teams/班子记忆规矩.md" fill_data "${REPO}/templates/班子记忆规矩.md"
 [ -e "${DATA}/quick-commands.json" ] || { cp "${REPO}/templates/quick-commands.json" "${DATA}/quick-commands.json"; say "  写好 ${DATA}/quick-commands.json"; }
 
 # ---------- 4. 安装记录（先写，装到一半中断也不会把我们自己的版本当成「原版」） ----------
@@ -911,7 +1096,7 @@ for src in "${REPO}"/bin/*; do
   say "  命令 ${name}"
 done
 
-# Skill：装到 Claude Code 的 skills 目录（总控、子对话、Gemini 子对话、QQ 好友管理），__CALLNAME__ / __HOME__ 安装时替换
+# Skill：装到 Claude Code 的 skills 目录（总控、子对话、Gemini 子对话、QQ 好友管理），__CALLNAME__ / __HOME__ / __DATA__（数据文件夹）安装时替换
 # 已有的同名 Skill 目录是软链接（用户自己接的版本）就不碰，免得写穿到别处
 SKILL_NAMES="hualun-dispatcher herdr-subchat herdr-gemini hualun-qq-friends"
 say ""
@@ -929,7 +1114,7 @@ for sk in $SKILL_NAMES; do
     mkdir -p "$(dirname "$dst")"
     sub="skills/${sk}"; [ "$(dirname "$rel")" = . ] || sub="${sub}/$(dirname "$rel")"
     if [ -e "$dst" ] || [ -L "$dst" ]; then backup_before_replace "$dst" "$sub"; rm -f "$dst"; fi
-    CALL="$CALL_NAME" HOMEDIR="$HOME" python3 - "$src" "$dst" <<'PY2'
+    CALL="$CALL_NAME" HOMEDIR="$HOME" DATADIR="$DATA" python3 - "$src" "$dst" <<'PY2'
 import os, shutil, sys
 src, dst = sys.argv[1:3]
 try:
@@ -937,7 +1122,7 @@ try:
 except UnicodeDecodeError:
     shutil.copy2(src, dst); sys.exit(0)
 with open(dst, "w", encoding="utf-8") as f:
-    f.write(text.replace("__CALLNAME__", os.environ["CALL"]).replace("__HOME__", os.environ["HOMEDIR"]).replace("__DISPATCH_DIR__", "~/项目总控/"))
+    f.write(text.replace("__CALLNAME__", os.environ["CALL"]).replace("__HOME__", os.environ["HOMEDIR"]).replace("__DATA__", os.environ["DATADIR"]).replace("__DISPATCH_DIR__", "~/项目总控/"))
 shutil.copymode(src, dst)
 PY2
     record "$dst"
@@ -1178,6 +1363,9 @@ if [ "$ORIG_BACKUP" = "$BACKUP" ] && [ ! -d "${BACKUP}/mods" ] && [ ! -d "${BACK
 fi
 OLD_LINES=""
 write_manifest "$ORIG_BACKUP"
+say ""
+say "== 安装清单 =="
+python3 "${REPO}/scripts/install_manifest.py" write "$DATA" "$REPO" "$POINTER" || warn "安装清单没写成，不影响使用。"
 
 PATH_OK=1
 case ":${PATH}:" in
@@ -1203,4 +1391,5 @@ if [ -n "$NEXT_STEPS" ]; then
   say "  ${step}. 帮你装好的 AI 工具，登录或填 Key 要你自己来："
   printf '%s' "$NEXT_STEPS"
 fi
-say "卸载：${REPO}/uninstall.sh（会保留 ${DATA} 里你的数据；帮你装的 Herdr 和 AI 工具不会删）"
+say "装了什么、放在哪、怎么删：${DATA}/安装清单.md"
+say "卸载：${REPO}/uninstall.sh（会保留 ${DATA} 里你的数据；帮你装的 Herdr、AI 工具和 Node.js 不会删）"

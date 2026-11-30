@@ -9,7 +9,7 @@
 - 没合并、超过 1 天没动、也没有对话在里面干活（含休眠区）的：不删，列出来提醒用户。
 - 有对话在里面干活的：不管放了多久都不打扰。
 
-扫哪里：~/.claude/herdr-quota/profile.json 里的 "worktreeRoots"（目录列表）；没填就扫
+扫哪里：<数据文件夹>/profile.json 里的 "worktreeRoots"（目录列表）；没填就扫
 ~/Documents、~/Projects、~/code、~/dev、~/src、~/workspace、~/GitHub 里存在的那些，各往下 3 层。
 
 用法：herdr-worktree-check [--dry-run] [--root 目录 ...]
@@ -22,13 +22,29 @@ import subprocess
 import sys
 import time
 
+
+def _hq_data():
+    """Hualun QQ2007 的数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。"""
+    import json as _j, os as _o
+    try:
+        with open(_o.path.expanduser("~/.config/herdr-app/hualun-qq2007.json"), encoding="utf-8") as fh:
+            d = _j.load(fh).get("dataDir")
+        if isinstance(d, str) and d.startswith("/"):
+            return d.rstrip("/") or "/"
+    except Exception:
+        pass
+    return _o.path.expanduser("~/.claude/herdr-quota")
+
+
+HQ_DATA = _hq_data()
+
 HOME = os.path.expanduser("~")
 DEFAULT_ROOTS = [f"{HOME}/{d}" for d in ("Documents", "Projects", "projects", "code", "Code", "dev", "src", "workspace", "GitHub", "github")]
 
 
 def roots_from_profile():
     try:
-        v = json.load(open(f"{HOME}/.claude/herdr-quota/profile.json")).get("worktreeRoots")
+        v = json.load(open(f"{HQ_DATA}/profile.json")).get("worktreeRoots")
         if isinstance(v, list) and v:
             return [os.path.expanduser(str(x)) for x in v]
     except Exception:
@@ -78,7 +94,7 @@ def busy_dirs():
     except Exception:
         pass
     try:
-        for z in json.load(open(f"{HOME}/.claude/herdr-quota/sleep.json")):
+        for z in json.load(open(f"{HQ_DATA}/sleep.json")):
             if z.get("cwd"):
                 dirs.append(z["cwd"])
     except Exception:

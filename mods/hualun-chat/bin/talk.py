@@ -8,10 +8,26 @@ from datetime import datetime
 from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
-def _call_name():
-    # 用户称呼：~/.claude/herdr-quota/profile.json 的 callName，没填默认「你」
+
+def _hq_data():
+    """Hualun QQ2007 的数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。"""
+    import json as _j, os as _o
     try:
-        with open(os.path.expanduser("~/.claude/herdr-quota/profile.json"), encoding="utf-8") as fh:
+        with open(_o.path.expanduser("~/.config/herdr-app/hualun-qq2007.json"), encoding="utf-8") as fh:
+            d = _j.load(fh).get("dataDir")
+        if isinstance(d, str) and d.startswith("/"):
+            return d.rstrip("/") or "/"
+    except Exception:
+        pass
+    return _o.path.expanduser("~/.claude/herdr-quota")
+
+
+HQ_DATA = _hq_data()
+
+def _call_name():
+    # 用户称呼：<数据文件夹>/profile.json 的 callName，没填默认「你」
+    try:
+        with open(os.path.join(HQ_DATA, "profile.json"), encoding="utf-8") as fh:
             v = str(json.load(fh).get("callName") or "").strip()
             return v or "你"
     except Exception:
@@ -148,7 +164,7 @@ def relay_nick(attr):
         pass
     if not name:
         try:
-            fr = json.load(open(os.path.expanduser("~/.claude/herdr-quota/friends.json"), encoding="utf-8"))
+            fr = json.load(open(os.path.join(HQ_DATA, "friends.json"), encoding="utf-8"))
             fr = fr if isinstance(fr, list) else fr.get("friends", [])
             name = next((f.get("name", "") for f in fr if bid.startswith(f.get("id", "\0") + "_") or bid == f.get("id")), "")
         except Exception:

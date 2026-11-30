@@ -4,12 +4,20 @@
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle, TextView } from "gpui-base";
 import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile } from "herdr";
+// 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
+// DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
+let DATA = `${home()}/.claude/herdr-quota`;
+const DATA_READY = readTextFile(`${home()}/.config/herdr-app/hualun-qq2007.json`).then((x) => {
+  try { const d = JSON.parse(x || "{}").dataDir; if (typeof d === "string" && d.startsWith("/")) DATA = d.replace(/\/+$/, "") || "/"; } catch {}
+  return DATA;
+}).catch(() => DATA);
+const dread = (rel) => DATA_READY.then((d) => readTextFile(`${d}/${rel}`));
 
-// 用户称呼：读 ~/.claude/herdr-quota/profile.json 的 callName，没填默认「你」。CALL 给界面用，PCALL 给发给 AI 的提示词用（默认「用户」，避免「跟你说话」指错人）。
+// 用户称呼：读 <数据文件夹>/profile.json 的 callName，没填默认「你」。CALL 给界面用，PCALL 给发给 AI 的提示词用（默认「用户」，避免「跟你说话」指错人）。
 let CALL = "你";
 let PCALL = "用户";
 try {
-  readTextFile(`${home()}/.claude/herdr-quota/profile.json`).then((x) => {
+  dread(`profile.json`).then((x) => {
     const v = String(JSON.parse(x).callName || "").trim();
     if (v) { CALL = v; PCALL = v; }
   }).catch(() => {});
@@ -206,7 +214,7 @@ export default class Chat extends View {
     this.input.on("submit", (_e, cx) => this.send(cx));
     this.input.on("paste_other", (_e, cx) => this.pastePic(cx));
     // 贴过的图和缩略图超过 7 天的移进废纸篓（开着时每 6 小时查一次）。
-    const clean = () => exec("/bin/sh", ["-c", 'for d in "$HOME/.claude/herdr-quota/paste" "$HOME/.config/herdr-app/mods/hualun-chat/paste" "$HOME/.config/herdr-app/mods/hualun-chat/thumbs"; do [ -d "$d" ] && find "$d" -type f -mtime +7 -exec sh -c \'if [ -x /usr/bin/trash ]; then /usr/bin/trash "$@"; else mkdir -p "$HOME/.Trash" && mv -f "$@" "$HOME/.Trash/"; fi\' _ {} +; done; true']).catch(() => {});
+    const clean = () => exec("/bin/sh", ["-c", 'for d in "$1/paste" "$HOME/.config/herdr-app/mods/hualun-chat/paste" "$HOME/.config/herdr-app/mods/hualun-chat/thumbs"; do [ -d "$d" ] && find "$d" -type f -mtime +7 -exec sh -c \'if [ -x /usr/bin/trash ]; then /usr/bin/trash "$@"; else mkdir -p "$HOME/.Trash" && mv -f "$@" "$HOME/.Trash/"; fi\' _ {} +; done; true', "sh", DATA]).catch(() => {});
     clean();
     cx.timer.every(6 * 3600e3, () => clean());
     this.load(cx, true);
@@ -235,7 +243,7 @@ export default class Chat extends View {
   }
 
   // 上下文占比（给底部额度栏 hualun-quota 显示）：Claude Code 每次刷新状态栏，herdr-statusline 会把数据写进
-  // ~/.claude/herdr-quota/sessions/<会话号>.json，这里按对话的会话号去读，10 秒读一次。
+  // <数据文件夹>/sessions/<会话号>.json，这里按对话的会话号去读，10 秒读一次。
   // 先按对话程序的进程号读 ctx/pid-<进程号>.json（herdr-statusline 写的，Gemini 也有）；没有再按会话号读：
   // 会话号先看终端标签 revive.session（herdr-session-label 或 Revive 插件贴的），没有就按前台进程号查 ~/.claude/sessions/<进程号>.json。
   ctxOf(addr, cx) {
@@ -249,10 +257,10 @@ export default class Chat extends View {
       (async () => {
         let sid = k.labels?.["revive.session"];
         if (!sid && pid) sid = await readTextFile(`${home()}/.claude/sessions/${pid}.json`).then((x) => JSON.parse(x)?.sessionId).catch(() => null);
-        let pct = pid ? await readTextFile(`${home()}/.claude/herdr-quota/ctx/pid-${pid}.json`)
+        let pct = pid ? await dread(`ctx/pid-${pid}.json`)
           .then((x) => { const v = JSON.parse(x)?.pct; return typeof v === "number" ? Math.round(v) : null; }).catch(() => null) : null;
         if (pct == null && sid && /^[A-Za-z0-9-]+$/.test(sid)) {
-          pct = await readTextFile(`${home()}/.claude/herdr-quota/sessions/${sid}.json`)
+          pct = await dread(`sessions/${sid}.json`)
             .then((x) => { const v = JSON.parse(x)?.context_window?.used_percentage; return typeof v === "number" ? Math.round(v) : null; }).catch(() => null);
         }
         if (pct !== c?.pct) { this.ctxCache.set(key, { at: Date.now(), pct }); cx.notify(); }
@@ -452,7 +460,7 @@ export default class Chat extends View {
         this.groupMode = detectedMode;
         // 顺手读取群主的任务清单（来自 hualun-agents/bin/scan.py 写的 hualun-desk.json）显示在群顶部「📌 群任务清单」
         try {
-          const dtxt = await readTextFile(`${home()}/.claude/herdr-quota/hualun-desk.json`).catch(() => "");
+          const dtxt = await dread(`hualun-desk.json`).catch(() => "");
           const desk = dtxt ? JSON.parse(dtxt) : null;
           const sess = (desk?.sessions ?? []).find((x) => x.terminal === grp.parent);
           this.groupPlans = sess?.plans ?? [];
@@ -489,7 +497,7 @@ export default class Chat extends View {
     });
   }
 
-  // 快捷命令：~/.claude/herdr-quota/quick-commands.json 里的 [{ id, name, cmd, cwd, once }]，点一下用 hc 后台开终端跑，不经过 AI；once 的直接跑完弹出结果。
+  // 快捷命令：<数据文件夹>/quick-commands.json 里的 [{ id, name, cmd, cwd, once }]，点一下用 hc 后台开终端跑，不经过 AI；once 的直接跑完弹出结果。
   quickName(q, i) { return `quick-${String(q.id || `q${i}`).toLowerCase().replace(/[^a-z0-9_-]+/g, "-")}`.slice(0, 32); }
   toggleQuick(cx) {
     this.quickOpen = !this.quickOpen;
@@ -499,7 +507,7 @@ export default class Chat extends View {
   }
   async loadQuick() {
     try {
-      const raw = await readTextFile(`${home()}/.claude/herdr-quota/quick-commands.json`).catch(() => null);
+      const raw = await dread(`quick-commands.json`).catch(() => null);
       const list = raw ? JSON.parse(raw) : [];
       this.quickList = Array.isArray(list) ? list.filter((q) => q && q.name && q.cmd) : [];
     } catch { this.quickList = []; notify({ title: "快捷命令清单格式不对", level: "warning" }); }
@@ -1029,7 +1037,7 @@ export default class Chat extends View {
   // 读好友名单（一分钟内用缓存），按昵称 / 标签页名 / 标题找这个对话是哪个 Bot
   async botNameOf(g) {
     if (!this.friendsAt || Date.now() - this.friendsAt > 60000) {
-      try { this.friendList = JSON.parse(await readTextFile(`${home()}/.claude/herdr-quota/friends.json`)).friends ?? []; } catch { this.friendList = this.friendList ?? []; }
+      try { this.friendList = JSON.parse(await dread(`friends.json`)).friends ?? []; } catch { this.friendList = this.friendList ?? []; }
       this.friendsAt = Date.now();
     }
     const tab = spaces().flatMap((x) => x.tabs).find((tb) => tb.id === g.labels?.["herdr.tab"]);

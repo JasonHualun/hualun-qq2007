@@ -1,4 +1,4 @@
-"""给 hualun-agents / hualun-chat 汇总侧栏要用的数据，写到 ~/.claude/herdr-quota/hualun-desk.json（单独一个文件名，不和别的插件的 desk.json 抢）。
+"""给 hualun-agents / hualun-chat 汇总侧栏要用的数据，写到 <数据文件夹>/hualun-desk.json（单独一个文件名，不和别的插件的 desk.json 抢）。
 
 hualun-agents 每 20 秒跑一次。只读本机已有的文件，缺哪样就少显示哪样，不报错：
 - projects：最近用过的项目文件夹（新对话里的「最近项目」）。来源：Herdr 里开着的终端的文件夹，
@@ -7,7 +7,7 @@ hualun-agents 每 20 秒跑一次。只读本机已有的文件，缺哪样就�
   来源：hc 列出的终端 → 前台进程号 → ~/.claude/sessions/<pid>.json 里的会话号；
   进度条来自 plan-progress 插件的存档（没装这个插件就没有进度条）。
 - today：今天按 API 价折算的花费（底部额度栏显示）。来源：Claude Code 状态栏命令 herdr-statusline 写的
-  ~/.claude/herdr-quota/sessions/<会话号>.json 里的累计花费；没接状态栏就是 0，额度栏不显示。
+  <数据文件夹>/sessions/<会话号>.json 里的累计花费；没接状态栏就是 0，额度栏不显示。
   算法：每个对话当前累计花费 − 今天第一次看到它时的累计花费（今天才出现的从 0 算）。
 """
 import glob
@@ -18,8 +18,24 @@ import subprocess
 import time
 from datetime import datetime
 
+
+def _hq_data():
+    """Hualun QQ2007 的数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。"""
+    import json as _j, os as _o
+    try:
+        with open(_o.path.expanduser("~/.config/herdr-app/hualun-qq2007.json"), encoding="utf-8") as fh:
+            d = _j.load(fh).get("dataDir")
+        if isinstance(d, str) and d.startswith("/"):
+            return d.rstrip("/") or "/"
+    except Exception:
+        pass
+    return _o.path.expanduser("~/.claude/herdr-quota")
+
+
+HQ_DATA = _hq_data()
+
 HOME = os.path.expanduser("~")
-DIR = os.path.join(HOME, ".claude", "herdr-quota")
+DIR = HQ_DATA
 OUT = os.path.join(DIR, "hualun-desk.json")
 HC = shutil.which("hc") or os.path.join(HOME, ".local", "bin", "hc")
 now = time.time()

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hualun QQ2007 插件卸载：移除装上去的插件（含汉化版 zh-* 和 toast-edited）、命令、布局、主题、快捷键、Skill（总控、子对话、Gemini 子对话、QQ 好友管理）、
-# 接进 Claude Code 的状态栏、会话钩子和进度条插件 plan-progress、放开的 Agent 权限和自动信任的文件夹、rc 文件里的「重启后自动接回」那段、API 网关配置，保留 ~/.claude/herdr-quota 里的数据
+# 接进 Claude Code 的状态栏、会话钩子和进度条插件 plan-progress、放开的 Agent 权限和自动信任的文件夹、rc 文件里的「重启后自动接回」那段、API 网关配置和数据文件夹指针，保留数据文件夹（新装默认 ~/hualun-qq2007，老用户 ~/.claude/herdr-quota）里的数据
 # 用法：./uninstall.sh [--yes] [--restore]
 #   --yes      不提问（默认不恢复旧版本）
 #   --restore  卸载后从「第一次安装前」的备份恢复原来的同名插件/命令/布局/主题/Skill
@@ -20,7 +20,19 @@ SKILLS_ROOT="${HOME}/.claude/skills"
 PLUGIN_DST="${HOME}/.claude/mods/plan-progress"   # 自带的进度条插件装在这
 SKILL_NAMES="hualun-dispatcher herdr-subchat herdr-gemini hualun-qq-friends"
 CC_SETTINGS="${HOME}/.claude/settings.json"
-DATA="${HOME}/.claude/herdr-quota"
+# 数据文件夹：先看指针（~/.config/herdr-app/hualun-qq2007.json 的 dataDir），没有就用旧位置
+POINTER="${HERDR_DIR}/hualun-qq2007.json"
+DATA="$(python3 - "$POINTER" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8")).get("dataDir")
+    if isinstance(d, str) and d.startswith("/") and "\n" not in d:
+        print(d.rstrip("/") or "/")
+except Exception:
+    pass
+PY
+)"
+[ -n "$DATA" ] || DATA="${HOME}/.claude/herdr-quota"
 MANIFEST="${DATA}/.herdr-qq-installed"
 KEYS_ADDED="${DATA}/.herdr-qq-keys-added.json"
 REMOVED="${HOME}/.herdr-qq-backup/${TS}-uninstalled"
@@ -315,22 +327,22 @@ HELPED_FILE="${DATA}/.herdr-qq-helped"
 if [ -s "$HELPED_FILE" ]; then
   say ""
   say "== 这些是安装时帮你装的，没有删（已经是你自己的软件了）。要删的话这样删 =="
-  while IFS= read -r h; do
-    case "$h" in
-      herdr)          say "  · Herdr：退出 Herdr，把 ~/Applications/Herdr.app 拖进废纸篓，再删 ~/.local/bin 里的 herdr-app、herdr-core、hc；设置在 ~/.config/herdr-app" ;;
-      claude:npm)     say "  · Claude Code：npm uninstall -g --prefix ~/.local @anthropic-ai/claude-code（设置和聊天记录在 ~/.claude、~/.claude.json）" ;;
-      claude:native)  say "  · Claude Code：rm -f ~/.local/bin/claude && rm -rf ~/.local/share/claude（设置和聊天记录在 ~/.claude、~/.claude.json）" ;;
-      codex:npm)      say "  · Codex：npm uninstall -g --prefix ~/.local @openai/codex（设置在 ~/.codex）" ;;
-      codex:native)   say "  · Codex：rm -f ~/.local/bin/codex，再删 ~/.codex/packages（整个 ~/.codex 是它的设置和记录）" ;;
-      agy:native)     say "  · Gemini（agy）：rm -f ~/.local/bin/agy（设置在 ~/.gemini/antigravity-cli）" ;;
-      ollama:native)  say "  · Ollama：退出 Ollama，把 /Applications/Ollama.app 拖进废纸篓，删 /usr/local/bin/ollama（可能要开机密码）；下载的模型在 ~/.ollama" ;;
-      *)              say "  · ${h}" ;;
-    esac
-  done < "$HELPED_FILE"
+  python3 "${REPO}/scripts/install_manifest.py" helped "$DATA" || cat "$HELPED_FILE"
   rm -f "$HELPED_FILE"
 fi
 
+# ---------- 6. 指针文件和安装清单：挪进备份（数据文件夹本身留着） ----------
+if [ -f "$POINTER" ]; then
+  mkdir -p "${REMOVED}/herdr-app"
+  mv "$POINTER" "${REMOVED}/herdr-app/" && say "  移除数据文件夹指针 ${POINTER}"
+fi
+if [ -f "${DATA}/安装清单.md" ]; then
+  mkdir -p "${REMOVED}/data"
+  mv "${DATA}/安装清单.md" "${REMOVED}/data/"
+fi
+
 say ""
-say "✅ 卸载完成。你的数据（好友、模型、记忆本）还在 ${DATA}，没动。"
+say "✅ 卸载完成。你的数据（好友、模型、记忆本）还在 ${DATA}，没动；彻底不要了再自己删。"
+[ ! -d "${DATA}/tools" ] || say "帮你装的 Node.js 和用它装的 AI 工具在 ${DATA}/tools，也没删（删法见上面）。"
 [ -d "$REMOVED" ] && say "移除的文件在 ${REMOVED}，确认不要了可以自己删掉。"
 say "完全退出并重新打开 Herdr 生效。"

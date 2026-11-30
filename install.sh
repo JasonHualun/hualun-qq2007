@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Hualun QQ2007 插件一键安装（仅 Apple 芯片的 Mac；没装 Herdr 会问你要不要帮装官方最新版）
-# 用法：./install.sh [--yes] [--install-agents 列表] [--call-name 名字] [--deepseek | --no-deepseek] [--deepseek-key-file 文件] [--gateway 网关地址 [--gateway-name 名字]] [--no-open-permissions]
+# 用法：./install.sh [--yes] [--install-agents 列表] [--mirror] [--call-name 名字] [--deepseek | --no-deepseek] [--deepseek-key-file 文件] [--gateway 网关地址 [--gateway-name 名字]] [--no-open-permissions]
 #   --yes              不提问，全部按默认（已有配置一律保留、不覆盖；没装 Herdr 直接帮装；不弹 AI 工具菜单、不帮装）
 #   --install-agents   不弹菜单，直接帮装这几家（逗号隔开）：claude,deepseek,gemini,codex,ollama
+#   --mirror           帮装 AI 工具时 npm 直接走国内镜像 registry.npmmirror.com（--yes 时也生效）
 #   --call-name        想被 AI 怎么称呼，默认「你」；已装过时用它可以直接改称呼
 #   --deepseek         接入 DeepSeek（本机没装 Claude Code 会先帮你装）
 #   --no-deepseek      不接 DeepSeek，也不问
@@ -43,6 +44,7 @@ GW_LABEL=""
 GW_URL="$DS_URL"   # 要接的网关地址：默认 DeepSeek，--gateway 换成别的
 OPEN_PERMS=ask    # ask | no
 INSTALL_AGENTS="" # --install-agents 给的列表（空格隔开）
+USE_MIRROR=0      # --mirror：npm 直接走国内镜像（--yes 时也生效）
 while [ $# -gt 0 ]; do
   case "$1" in
     -y|--yes) ASSUME_YES=1 ;;
@@ -72,7 +74,8 @@ while [ $# -gt 0 ]; do
         case "$_a" in claude|deepseek|gemini|codex|ollama) ;; *) echo "--install-agents 不认识：${_a}（只能是 claude,deepseek,gemini,codex,ollama）" >&2; exit 2 ;; esac
       done
       [ -n "$INSTALL_AGENTS" ] || { echo "--install-agents 后面的列表是空的" >&2; exit 2; } ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    --mirror) USE_MIRROR=1 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) echo "不认识的参数：${1}" >&2; exit 2 ;;
   esac
   shift
@@ -89,12 +92,21 @@ say()  { printf '%s\n' "$*"; }
 warn() { printf '⚠️  %s\n' "$*" >&2; }
 die()  { printf '❌ %s\n' "$*" >&2; exit 1; }
 
+# 读一行回答：/dev/tty 能打开就从它读（curl | bash 时标准输入是管道，也能问到键盘），否则退回标准输入。
+# HERDR_QQ_TEST_STDIN=1 仅测试用：强制从标准输入读，方便把回答喂进去
+read_answer() {
+  if [ "${HERDR_QQ_TEST_STDIN:-0}" != 1 ] && ( : < /dev/tty ) 2>/dev/null; then
+    IFS= read -r REPLY < /dev/tty
+  else
+    IFS= read -r REPLY
+  fi
+}
 # 提问：ask "问题" 默认值 → 输出回答；--yes 或读不到输入时用默认值
 ask() {
   local q="$1" def="$2" ans=""
   if [ "$ASSUME_YES" = 1 ]; then printf '%s' "$def"; return; fi
   printf '%s ' "$q" >&2
-  if ! IFS= read -r ans; then ans=""; fi
+  if read_answer; then ans="$REPLY"; else ans=""; fi
   [ -n "$ans" ] || ans="$def"
   printf '%s' "$ans"
 }
@@ -205,6 +217,11 @@ run_official_script() {  # run_official_script <名字> <网址> <sh|bash>
 # 用 npm 装到 ~/.local（不用管理员密码）；下载失败时问要不要换国内镜像重试，不偷偷换源
 npm_install_user() {  # npm_install_user <包名>
   local pkg="$1" a
+  if [ "$USE_MIRROR" = 1 ]; then
+    say "  用 npm 装官方的 ${pkg}（--mirror：走国内镜像 ${NPM_MIRROR}，装到 ~/.local，不需要管理员密码；下面是安装过程）..."
+    npm install -g --prefix "${HOME}/.local" "$pkg" --registry="$NPM_MIRROR"
+    return
+  fi
   say "  用 npm 装官方的 ${pkg}（装到 ~/.local，不需要管理员密码；下面是安装过程）..."
   if npm install -g --prefix "${HOME}/.local" "$pkg"; then return 0; fi
   warn "npm 装 ${pkg} 失败（多半是连不上 npm 官方源或超时）。"
@@ -283,7 +300,13 @@ install_agy() {
 # 来源：https://ollama.com/download/mac
 install_ollama() {
   if command -v ollama >/dev/null 2>&1; then say "  已经有 ollama 命令，跳过安装。"; return 0; fi
-  say "正在安装 Ollama（装到 /Applications/Ollama.app；建 ollama 命令时可能要你输入开机密码）..."
+  say "准备安装 Ollama：用官方脚本装到 /Applications/Ollama.app。"
+  say "  ⚠️ 建 ollama 命令时可能要你输开机密码；不想输就去 https://ollama.com/download/mac 下载 dmg 自己装，装好再重跑本脚本。"
+  if [ "$ASSUME_YES" = 0 ] && [ -z "$INSTALL_AGENTS" ]; then
+    local a; a="$(ask '继续用官方脚本装 Ollama 吗？[Y/n]' y)"
+    case "$a" in y|Y|yes) ;; *) say "  跳过 Ollama。"; return 1 ;; esac
+  fi
+  say "正在安装 Ollama..."
   run_official_script Ollama https://ollama.com/install.sh sh || true
   hash -r 2>/dev/null || true
   if command -v ollama >/dev/null 2>&1; then
@@ -382,10 +405,33 @@ PY
 }
 
 # 完整流程：要不要装 → 要 key → 验证 → 写配置
+# DS_TARGET=keyfile：并存模式（deepseek-code），Key 写进 ~/.claude-deepseek/deepseek-key，claude 本身不改；
+# 默认 settings：Key 写进 ~/.claude/settings.json，claude 整个走 DeepSeek
+DS_TARGET=settings
+write_deepseek_keyfile() {
+  local key="$1" kf="${HOME}/.claude-deepseek/deepseek-key"
+  mkdir -p "${HOME}/.claude-deepseek"
+  if [ -f "$kf" ]; then _bk="${kf}.bak-$(date +%Y%m%d-%H%M%S)"; cp "$kf" "$_bk" && chmod 600 "$_bk"; fi
+  # Key 从环境变量传给 python，不进命令行参数；临时文件一建出来就是 600
+  DSK="$key" python3 - "$kf" <<'PY' || return 1
+import os, sys
+p = os.path.realpath(sys.argv[1]); tmp = p + ".tmp"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(os.environ["DSK"] + "\n")
+os.replace(tmp, p)
+PY
+  chmod 600 "$kf" 2>/dev/null || true
+  # 记下是安装脚本写的，卸载时挪走
+  mkdir -p "$DATA" && : > "${DATA}/.herdr-qq-dskey"
+}
 setup_deepseek() {
   local f="${CC_DIR}/settings.json" key="" tries=0 out="" rc=0 cur a
+  [ "$DS_TARGET" = keyfile ] && f="${HOME}/.claude-deepseek/deepseek-key"
   cur="$(existing_base_url)"
-  if [ -n "$cur" ] && [ "$cur" != "$GW_URL" ]; then
+  if [ "$DS_TARGET" = keyfile ]; then
+    say "  并存模式：claude 照旧用 Claude 账号，另加一家 DeepSeek（用 deepseek-code 启动）。"
+  elif [ -n "$cur" ] && [ "$cur" != "$GW_URL" ]; then
     a="$(ask "已有的 ${f} 里配了别的网关（${cur}），要改成 ${GW_NAME} 吗？[y/N]" n)"
     case "$a" in
       y|Y|yes) GW_REPLACED=1 ;;
@@ -434,6 +480,11 @@ setup_deepseek() {
   fi
   say "  ✅ 通了：$(printf '%s' "$out" | head -1)"
 
+  if [ "$DS_TARGET" = keyfile ]; then
+    write_deepseek_keyfile "$key" || { warn "写 ${f} 失败。"; return 1; }
+    say "  ✅ Key 已写进 ${f}（权限 600，只有你自己能读）；claude 没改，照旧走 Claude 账号"
+    return 0
+  fi
   write_deepseek_settings "$key" || { warn "写 ${f} 失败（文件可能是坏的），没改动它。"; return 1; }
   say "  ✅ Key 已写进 ${f}（权限 600，只有你自己能读）"
   say "  想换 Key：重新运行本脚本加 --deepseek（别的网关加 --gateway 地址）；想撤掉：删掉这个文件 env 里的 ANTHROPIC_AUTH_TOKEN 和 ANTHROPIC_BASE_URL"
@@ -611,14 +662,12 @@ if [ -n "$AGENT_PICK" ]; then
     install_claude_code || true
   fi
   if want_agent deepseek; then
-    if want_agent claude; then
-      warn "Claude Code 和 DeepSeek 都选了：接上 DeepSeek 后 claude 命令会走 DeepSeek。想两个并存，见 docs/INSTALL.md 的 deepseek-code。"
+    # 同时勾了 Claude Code（或 claude 已登录订阅）：并存模式，claude 保持走 Claude 账号
+    if [ "$GW_URL" = "$DS_URL" ] && { want_agent claude || claude_has_subscription; }; then DS_TARGET=keyfile; fi
+    if setup_deepseek; then
+      [ "$DS_TARGET" = keyfile ] || DS_DONE=1
     fi
-    if claude_has_subscription; then
-      warn "这台机器的 claude 已经登录了 Claude 订阅，不把它改成 DeepSeek。想并存，见 docs/INSTALL.md 的 deepseek-code。"
-    elif setup_deepseek; then
-      DS_DONE=1
-    fi
+    DS_TARGET=settings
     DS_MODE=no   # 这次已经试过接 DeepSeek（成没成都算），后面不再问、不再重试
   fi
   # 新装的 Claude Code 没接上 DeepSeek，就要用户自己登录 Claude 账号

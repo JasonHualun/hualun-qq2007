@@ -80,7 +80,8 @@ cd hualun-qq2007
 
 - 没装 Herdr：问你要不要装，同意就用官方命令装最新版、自动打开一次（`--yes` 时直接装）
 - 查你电脑上有哪些 Agent，没装的列成菜单让你勾（可多选，回车跳过）；下载失败时问你要不要改用国内镜像重试，不会自己偷偷换源
-- `--yes` 时不弹菜单、不帮装 AI 工具；脚本化部署用 `--install-agents claude,deepseek,gemini,codex,ollama` 指定要装的
+- `--yes` 时不弹菜单、不帮装 AI 工具；脚本化部署用 `--install-agents claude,deepseek,gemini,codex,ollama` 指定要装的，加 `--mirror` 直接走国内 npm 镜像
+- Claude Code 和 DeepSeek 都勾：Claude 照常用你的账号，DeepSeek 另作一家（`deepseek-code`）
 - 卸载不会删帮你装的 Herdr 和 AI 工具（已经是你的软件了），只在最后告诉你怎么删
 
 ## 版本和反馈

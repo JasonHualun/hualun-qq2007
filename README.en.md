@@ -65,6 +65,7 @@ Useful flags:
 | `--deepseek` / `--no-deepseek` | Connect / don't connect Claude Code to the DeepSeek API |
 | `--gateway URL` | Use another Anthropic-compatible API gateway instead of DeepSeek |
 | `--yes` | Don't ask, use the defaults (installs Herdr if missing; no agent menu) |
+| `--mirror` | Install agents through the npm mirror in China (`registry.npmmirror.com`), also with `--yes` |
 | `--install-agents LIST` | Install these agents without the menu, comma-separated: `claude,deepseek,gemini,codex,ollama` |
 | `--no-open-permissions` | Keep the agents asking before they act (by default the installer opens permissions) |
 

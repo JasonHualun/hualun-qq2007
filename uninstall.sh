@@ -300,6 +300,16 @@ elif [ "$RESTORE" = 1 ]; then
   say "  没有安装前的备份可恢复"
 fi
 
+# ---------- 4.5 安装脚本写的 deepseek-code Key（并存模式）：挪进备份，不直接删 ----------
+if [ -f "${DATA}/.herdr-qq-dskey" ]; then
+  if [ -f "${HOME}/.claude-deepseek/deepseek-key" ]; then
+    mkdir -p "${REMOVED}/claude-deepseek"
+    mv "${HOME}/.claude-deepseek/deepseek-key" "${REMOVED}/claude-deepseek/" && chmod 600 "${REMOVED}/claude-deepseek/deepseek-key"
+    say "  撤掉安装时写的 DeepSeek Key（~/.claude-deepseek/deepseek-key，挪到 ${REMOVED}/claude-deepseek/，权限 600）"
+  fi
+  rm -f "${DATA}/.herdr-qq-dskey"
+fi
+
 # ---------- 5. 安装时帮装的软件：不删（已经是你的软件了），只告诉你怎么删 ----------
 HELPED_FILE="${DATA}/.herdr-qq-helped"
 if [ -s "$HELPED_FILE" ]; then

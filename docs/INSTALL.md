@@ -43,7 +43,10 @@
 
 - Claude 能不能用由你自己判断，脚本不探测你在哪个地区。
 - 登录、填 Key 都由你自己来：装完脚本会把每家下一步怎么登录列在最后（DeepSeek 直接问你要 Key）。
-- 下载失败（网络不通或超时）时：npm 装的会问你「要改用国内镜像 https://registry.npmmirror.com 重试吗」，你同意才换，只换这一次，不改你的 npm 设置；Gemini、Ollama 没有可靠的国内镜像，会告诉你失败原因和手动装法。
+- 下载失败（网络不通或超时）时：npm 装的会问你「要改用国内镜像 https://registry.npmmirror.com 重试吗」，你同意才换，只换这一次，不改你的 npm 设置；Gemini、Ollama 没有可靠的国内镜像，会告诉你失败原因和手动装法。加 `--mirror` 就一开始直接走国内镜像（`--yes` 时也生效）。
+- **同时勾了 Claude Code 和 DeepSeek**（或者 claude 已经登录了 Claude 订阅）：用并存模式，Key 校验通过后写进 `~/.claude-deepseek/deepseek-key`（权限 600），`claude` 保持原样走 Claude 账号，另加一家「DeepSeek」用 `deepseek-code` 启动（见下面「同时用 Claude 订阅和 DeepSeek」）。只勾 DeepSeek 的，`claude` 整个走 DeepSeek。
+- Ollama 装之前会提示「可能要输开机密码，不想输就去 https://ollama.com/download/mac 下载 dmg 自己装」并让你确认（`--yes`、`--install-agents` 时只提示不问）。
+- 所有提问都从键盘（`/dev/tty`）读，所以 `curl … | bash` 这样跑也能回答；没有终端时才读标准输入。
 - `--yes` 时不弹菜单、不帮装；脚本化部署用 `--install-agents claude,deepseek,gemini,codex,ollama` 指定要装哪几家（DeepSeek 还要配 `--deepseek-key-file`）。
 - 帮你装了什么记在 `~/.claude/herdr-quota/.herdr-qq-helped`，卸载时不删这些软件，只告诉你怎么删。
 
@@ -92,6 +95,7 @@ cd hualun-qq2007
 |---|---|
 | `--yes` | 不提问，全按默认（已有配置一律保留；没装 Herdr 直接帮装；不弹 AI 工具菜单、不帮装） |
 | `--install-agents 列表` | 不弹菜单，直接帮装这几家，逗号隔开：`claude,deepseek,gemini,codex,ollama` |
+| `--mirror` | 帮装 AI 工具时 npm 直接走国内镜像 `https://registry.npmmirror.com`（`--yes` 时也生效）；不加时 `--yes` 下不换源 |
 | `--call-name 名字` | 直接指定称呼；已经装过时，用它重新运行就能改称呼（旧的 `profile.json` 先备份）。示例 Bot 人设里的称呼是第一次安装时写进去的，不会跟着改 |
 | `--deepseek` | 接入 DeepSeek（本机没装 Claude Code 会先帮你装） |
 | `--no-deepseek` | 不接 DeepSeek，也不问 |
@@ -308,6 +312,7 @@ Herdr 开的对话终端都是「保活」的（`hc` 的 keep）：电脑或 Her
 - 放开的 Agent 权限、自动标过信任的文件夹撤回（只撤安装脚本改的，见上面「放开 Agent 权限」）。
 - 安装脚本写进 `~/.claude/settings.json` 的 DeepSeek 配置撤掉（只删 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN` 两项；你自己配的别的网关不碰），原文件备份到 `~/.herdr-qq-backup/<时间>-uninstalled/claude/`。
 - 你的数据 `~/.claude/herdr-quota/`（好友、模型、称呼、记忆本）保留不动；彻底不要了再手动删掉。
+- 安装脚本以并存模式写的 `~/.claude-deepseek/deepseek-key` 挪到 `~/.herdr-qq-backup/<时间>-uninstalled/claude-deepseek/`（权限 600）；你自己放的不碰。
 - 安装时帮你装的 Herdr 和 AI 工具（Claude Code、Gemini、Codex、Ollama）不会卸，已经是你自己的软件了。卸载最后会按安装时记的（`~/.claude/herdr-quota/.herdr-qq-helped`）列出「这些是安装时帮你装的，要删的话这样删」，照着做就行。
 - 卸载后完全退出并重新打开 Herdr。
 

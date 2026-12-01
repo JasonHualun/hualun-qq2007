@@ -24,7 +24,8 @@ function zhCore(raw) {
   if (/trust (this|the) (folder|project|workspace)/.test(l) && /^yes|^trust/.test(l)) return "信任这个文件夹";
   if (/^no,?\s*(exit|quit)/.test(l)) return "不信任，退出";
   if (/switch to auto mode/.test(l)) return "允许，并切到自动模式";
-  if (/tell claude what to do|type something|other/.test(l)) return "改口 / 自己说";
+  // Gemini（agy）的「Write-in…」= 自己填，同 Claude 的 Type something
+  if (/tell claude what to do|type something|other|^write[- ]?in\b/.test(l)) return "改口 / 自己说";
   if (/^submit( answers| all| selection)?$/.test(l)) return "提交";
   if (/^chat about this/.test(l)) return "聊聊这个（先不选）";
   if (/^next( question)?$/.test(l)) return "下一题";
@@ -99,7 +100,8 @@ export default class Decide extends View {
         .cursor_pointer().text_size(11.5).text_color(qq ? skc("#14365a") : t.foreground)
         .tooltip((c.detail || c.summary || "点击查看完整内容") + "\n\n（点击查看完整终端）")
         .on_click(() => run("terminal.peek", { terminal: c.addr }))
-        .child(c.summary || "点击查看详情后再拍板"));
+        // Gemini 题头带「Question 1/2: 」：只有一题就去掉，多题翻成「第 1/2 题：」
+        .child(String(c.summary || "点击查看详情后再拍板").replace(/^question\s+(\d+)\s*\/\s*(\d+)\s*[:：]\s*/i, (_m, i, n) => n === "1" ? "" : `第 ${i}/${n} 题：`)));
     const btns = h_flex().relative().w_full().flex_wrap().gap(6)
       .children(c.items.map((x) => {
         // 接了 API 网关（DeepSeek、中转站等）的对话里，「切到自动模式」选了就会卡住（安全检查只认 Anthropic 官方接口），标出来

@@ -5,6 +5,8 @@
 ## 未发布
 
 - 加：侧栏卡片第二行显示这个对话在聊什么（Claude Code、Gemini 支持；别家 Agent 把话题写进终端标题也能显示）
+- 修：Gemini、DeepSeek 对话底栏不显示上下文占比（界面拿不到进程号，找不到它们的上下文文件）
+- 修：Gemini 拍板卡的「Write-in…」「Question 1/1」不再露英文
 - 修：从另一个对话转发开的 Gemini、Codex 好友，聊天窗显示「还没有聊天记录」（藏人设时把 AI 的第一条回复一起丢了）
 - 加：每日本机备份（好友名单、记忆本、人设等，默认 `~/Backups/hualun-qq2007`，留 30 份，不上传）
 - 加：个人设置 `数据文件夹/personal.json`（备份位置、子代理默认模型、抽屉小窗调试端口、本地模型启动命令），样例见 `templates/personal.example.json`

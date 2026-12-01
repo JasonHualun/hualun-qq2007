@@ -308,9 +308,11 @@ export default class Chat extends View {
     if (!c || Date.now() - c.at > 10000) {
       this.ctxCache.set(key, { at: Date.now(), pct: c?.pct ?? null });
       (async () => {
+        // 界面给的终端信息里没有进程号（Gemini、DeepSeek 靠进程号找上下文文件），拿不到就问一次 hc get
+        const fp = pid || await exec("hc", ["get", addr, "--json"]).then((r) => JSON.parse(r.stdout)?.foreground?.pid).catch(() => null);
         let sid = k.labels?.["revive.session"];
-        if (!sid && pid) sid = await readTextFile(`${home()}/.claude/sessions/${pid}.json`).then((x) => JSON.parse(x)?.sessionId).catch(() => null);
-        let pct = pid ? await dread(`ctx/pid-${pid}.json`)
+        if (!sid && fp) sid = await readTextFile(`${home()}/.claude/sessions/${fp}.json`).then((x) => JSON.parse(x)?.sessionId).catch(() => null);
+        let pct = fp ? await dread(`ctx/pid-${fp}.json`)
           .then((x) => { const v = JSON.parse(x)?.pct; return typeof v === "number" ? Math.round(v) : null; }).catch(() => null) : null;
         if (pct == null && sid && /^[A-Za-z0-9-]+$/.test(sid)) {
           pct = await dread(`sessions/${sid}.json`)

@@ -557,7 +557,7 @@ function progIcon(x, size, color) {
 function openMeDialog(first) {
   const old = shared("hualun.friendOverlay");
   if (old) closeOverlay(old);
-  const id = openOverlay({ mod: "hualun-friend", kind: "dialog", key: "hualun-friend", width: 440, height: 0.85, props: { meCard: true, first, callName: CALL === "你" ? "" : CALL } });
+  const id = openOverlay({ mod: "hualun-friend", kind: "dialog", key: "hualun-friend", width: 440, height: 0.85, props: { meCard: true, first, me: ME, callName: CALL === "你" ? "" : CALL } });
   if (id) setShared("hualun.friendOverlay", id);
 }
 

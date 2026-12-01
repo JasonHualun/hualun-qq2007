@@ -259,8 +259,11 @@ export default class FriendDialog extends View {
     this.tagIn.on("submit", (_e, cx) => this.addTag(cx));
     this.qzUrlIn = InputState.new({ placeholder: "QQ 空间网址（可空，https:// 开头）" });
     this.qzLabelIn = InputState.new({ placeholder: "按钮上的字（可空，默认「★ 我的 QQ 空间」）" });
-    if (f.name) this.nameIn.set_value(f.name);
-    dread("me.json").then((raw) => {
+    // 主界面打开时把已读好的 me.json 直接带过来（props.me），窗口一打开就填好；没带才自己读
+    const pm = p.me && typeof p.me === "object" && !Array.isArray(p.me) ? p.me : null;
+    if (pm) this.meOld = { ...pm };
+    this.fillMe(meToForm(this.meOld, p.callName || ""));
+    if (!pm) dread("me.json").then((raw) => {
       if (raw && raw.trim()) {
         try { const j = JSON.parse(raw); if (j && typeof j === "object" && !Array.isArray(j)) this.meOld = j; } catch { this.meBroken = true; }
       }

@@ -321,7 +321,7 @@ export default class Chat extends View {
         if (pct !== c?.pct) { this.ctxCache.set(key, { at: Date.now(), pct }); cx.notify(); }
       })();
     }
-    return c?.pct ?? null;
+    return c?.pct ?? this.codexCtx?.get(addr) ?? null;
   }
 
   saveDraft(addr = this.draftAddr || this.addr) {
@@ -440,6 +440,8 @@ export default class Chat extends View {
         const data = JSON.parse(r.stdout);
         const { stamp, msgs } = data;
         this.activity = data.activity || "思考回复";
+        // Codex 没有状态栏钩子，上下文占比由 talk.py 从它的会话记录里算出来
+        if (typeof data.ctx === "number") (this.codexCtx ??= new Map()).set(addr, data.ctx);
         if (data.title) {
           this.title = data.title;
           const prev = shared("hualun.chatTitles") || {};

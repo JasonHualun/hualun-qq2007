@@ -607,10 +607,18 @@ def run_codex(pid, cwd, created_ms=0):
         return {"stamp": "", "msgs": [], "activity": "", "noread": True}
     rounds = []
     last_tool = ""
+    ctx = None  # 上下文占比：最近一次 token_count 事件里「这一轮用了多少 / 上限多大」
     for line in raw.splitlines():
         try:
             e = json.loads(line)
         except Exception:
+            continue
+        if e.get("type") == "event_msg" and (e.get("payload") or {}).get("type") == "token_count":
+            info = (e.get("payload") or {}).get("info") or {}
+            used = (info.get("last_token_usage") or {}).get("total_tokens")
+            win = info.get("model_context_window")
+            if isinstance(used, (int, float)) and isinstance(win, (int, float)) and win > 0:
+                ctx = max(0, min(100, round(used * 100 / win)))
             continue
         if e.get("type") != "response_item":
             continue
@@ -654,7 +662,7 @@ def run_codex(pid, cwd, created_ms=0):
         if ai["text"] or ai["tools"]:
             ai["text"] = "\n\n".join(ai["text"])
             msgs.append(ai)
-    return {"stamp": str(os.path.getmtime(f)), "msgs": attach_media(msgs), "activity": tool_label(last_tool)}
+    return {"stamp": str(os.path.getmtime(f)), "msgs": attach_media(msgs), "activity": tool_label(last_tool), "ctx": ctx}
 
 GROUP_COLORS = ["#0b5cb8", "#7c3aed", "#b45309", "#0f766e", "#be185d", "#4338ca"]
 

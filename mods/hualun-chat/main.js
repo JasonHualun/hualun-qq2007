@@ -1059,8 +1059,8 @@ export default class Chat extends View {
                 const gr = await exec("hc", ["get", item.addr, "--json"]);
                 const g = JSON.parse(gr.stdout);
                 // 只在 idle（字贴进去了但回车被吞）时补敲；等拍板时按回车会替用户选了弹窗默认项。
-                // 停在报错上（没有弹窗）也补一下：回车被吞时它状态不会变，空输入框按回车不会多发东西
-                if (stateOf(g) === "idle" || (wasError && erroredOf(g) && g.status_ms === baseStatusMs)) await exec("hc", ["keys", item.addr, "enter"]);
+                // 停在报错上时不补：空回车会把 error 刷成 idle，下面的看门狗就分不清它是「又报错了」还是在正常干活
+                if (stateOf(g) === "idle") await exec("hc", ["keys", item.addr, "enter"]);
               } catch {}
             });
           });

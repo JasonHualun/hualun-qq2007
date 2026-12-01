@@ -1196,7 +1196,7 @@ PY3
     record "$dst"
     say "  Skill ${dst}"
   fi
-  add_next "Flow 出图出视频（hualun-flow）：自己装 Ego 浏览器（https://lite.ego.app/ ），在 Ego 里登录 Google 账号、打开 Google Flow（https://flow.google.com/ ），Flow 账号要有可用点数；国内网络要能连上 Google。"
+  add_next "Flow 出图出视频（hualun-flow）：自己装 Ego 浏览器（https://lite.ego.app/ ），在 Ego 里登录你登 Gemini 用的那个 Google 账号（有 Google AI 会员订阅的，Flow 每月约有 1000 点；没订阅的新号点数很少，不够用），再打开 Google Flow（https://flow.google.com/ ）；国内网络要能连上 Google。"
 }
 if [ -d "${REPO}/skills/hualun-flow" ] && { want_agent gemini || command -v agy >/dev/null 2>&1; }; then
   install_flow || warn "hualun-flow 没装好，其他照常。"

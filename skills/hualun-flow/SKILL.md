@@ -14,8 +14,8 @@ description: 通过 Ego 浏览器里已登录的 Google Flow 网页生成图片�
 1. 先查 `command -v hualun-flow` 和 `command -v ego-browser`（或 `~/.local/bin/ego-browser`）。
    - 没有 `hualun-flow`：告诉__CALLNAME__重新运行 Hualun QQ2007 的安装脚本并勾选 Gemini（拉取 Flow 程序要能连上 GitHub）。
    - 没有 `ego-browser`：告诉__CALLNAME__去 https://lite.ego.app/ 下载安装 Ego 浏览器。Ego 是第三方应用，不替__CALLNAME__装。
-2. 还要：在 Ego 里登录 Google 账号、能打开 https://flow.google.com/ 、Flow 账号有可用点数；国内网络要能连上 Google。
-3. 命令报未登录、人机验证或使用权确认（输出里有 `handOff`）时：**停下，明确告诉__CALLNAME__去 Ego 里登录 Google 账号并打开 Flow（或完成验证）**，等__CALLNAME__说好了，再运行同一条命令，它会接回同一个空间。不绕路、不换浏览器、不代为勾选、不代输密码。
+2. 还要：在 Ego 里登录__CALLNAME__登 Gemini 用的那个 Google 账号（有 Google AI 会员订阅的，Flow 每月约有 1000 点；没订阅的新号点数很少，不够用），能打开 https://flow.google.com/ ；国内网络要能连上 Google。
+3. 命令报未登录、人机验证或使用权确认（输出里有 `handOff`）时：**停下，明确告诉__CALLNAME__去 Ego 里登录 Google 账号并打开 Flow（或完成验证），**用登 Gemini 的那个有会员的账号**，新号点数不够**，等__CALLNAME__说好了，再运行同一条命令，它会接回同一个空间。不绕路、不换浏览器、不代为勾选、不代输密码。
 
 ## 安全规矩
 

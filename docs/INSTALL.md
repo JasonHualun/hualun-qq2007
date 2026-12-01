@@ -92,7 +92,7 @@ cd hualun-qq2007
    - `herdr-gemini`：开 Gemini（agy）子对话，派活给 Gemini、收回报。
    - `hualun-qq-friends`：建 Bot、改人设、管好友分类（带 `scripts/check_bots.py` 自查）。
    同名 Skill 目录如果是你自己接的软链接，就跳过不装。
-   - 选了 Gemini（或本机已有 `agy`）时，另装 Flow 出图出视频技能 `hualun-flow`：从 GitHub 下载 [hualun-hajimi-flow](https://github.com/JasonHualun/hualun-hajimi-flow) 的固定提交 `b84d248`（MIT）到数据文件夹的 `flow-app/`，入口命令 `~/.local/bin/hualun-flow`，队列和生成的图片视频放数据文件夹的 `flow/`，Skill 装进 agy 的全局 Skill 目录 `~/.gemini/config/skills/hualun-flow/`。下载失败只提示、不影响别的。Ego 浏览器是第三方应用，不帮装：要自己装 [Ego](https://lite.ego.app/)、在里面登录 Google 账号并打开 Google Flow，Flow 账号要有点数，国内网络要能连上 Google。
+   - 选了 Gemini（或本机已有 `agy`）时，另装 Flow 出图出视频技能 `hualun-flow`：从 GitHub 下载 [hualun-hajimi-flow](https://github.com/JasonHualun/hualun-hajimi-flow) 的固定提交 `b84d248`（MIT）到数据文件夹的 `flow-app/`，入口命令 `~/.local/bin/hualun-flow`，队列和生成的图片视频放数据文件夹的 `flow/`，Skill 装进 agy 的全局 Skill 目录 `~/.gemini/config/skills/hualun-flow/`。下载失败只提示、不影响别的。Ego 浏览器是第三方应用，不帮装：要自己装 [Ego](https://lite.ego.app/)、在里面登录 Google 账号并打开 Google Flow。最好用登 Gemini 的那个有会员订阅的账号，Flow 每月约 1000 点，新号点数很少；国内网络要能连上 Google。
    然后问你三件事（`--yes` 时都默认接；没装 Claude Code、只装了 Gemini 等的，后两件不问、直接跳过）：
    - 要不要把 Agent 接上 Herdr QQ：在 Claude Code 的 `~/.claude/settings.json` 里加状态栏命令和两个会话钩子，在 agy 的设置里加状态栏命令。为什么要接、接了什么、你已有状态栏怎么办，见下面「底部额度栏和会话钩子」。
    - 要不要装自带的进度条插件 plan-progress，见下面「群顶部「📌 群任务清单」和侧栏进度条」。

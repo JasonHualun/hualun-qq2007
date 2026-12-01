@@ -23,7 +23,7 @@ description: 在 Herdr 里开「子对话」：用 hc 开一个挂在当前对�
 3. 启动（必须 `--bg`，起一个看得懂的英文名）：
    - `--name` 只能用英文、数字、`-`、`_`；另加 `--label "qq.nick=<中文名>"`（写清这个子对话干什么，如「查证·标题素材」），界面就显示中文名，__CALLNAME__一眼看懂。
    - 有角色：`hc run --bg --json --keep --name <名字> --label "qq.nick=<中文名>" --cwd <目录> <角色名> "<任务>"`
-   - 无角色：`hc run --bg --json --keep --name <名字> --label "qq.nick=<中文名>" --cwd <目录> claude --model sonnet "<任务>"`（用户没指定就用 sonnet；难活用 opus）
+   - 无角色：`hc run --bg --json --keep --name <名字> --label "qq.nick=<中文名>" --cwd <目录> claude --model <型号> "<任务>"`（按当前本机可用模型强弱选档：常规、机械、成熟流程或无须沉淀的一次性活选常规档；难活或打算沉淀复用的探路活选最强档并写明是为沉淀标准）
    - `--keep` 必带：不带的话电脑或 Herdr 一重启，子对话就被清掉、接不回来；带了重启后会原地接上原对话。
 4. 看返回里的 `first_message.sent`；是 false 就先 `hc read <名字>` 查原因，不要盲目重发。
 5. 告诉用户：开了哪个、叫什么名字、干什么，能在左边 Agents 里当前对话下面看到。

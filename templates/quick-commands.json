@@ -1,3 +1,4 @@
 [
-  { "id": "weather", "name": "查天气", "cmd": "herdr-weather", "once": true }
+  { "id": "weather", "name": "查天气", "cmd": "herdr-weather", "once": true },
+  { "id": "qqmusic", "name": "🎵 QQ音乐", "cmd": "if [ -d \"/Applications/QQMusic.app\" ] || [ -d \"$HOME/Applications/QQMusic.app\" ]; then open -a QQMusic && if osascript -e \"tell application \\\"System Events\\\"\" -e \"tell process \\\"QQMusic\\\"\" -e \"repeat 20 times\" -e \"if exists menu bar item \\\"播放控制\\\" of menu bar 1 then exit repeat\" -e \"delay 0.25\" -e \"end repeat\" -e \"click menu item \\\"播放\\\" of menu 1 of menu bar item \\\"播放控制\\\" of menu bar 1\" -e \"end tell\" -e \"end tell\" >/dev/null 2>&1; then echo \"已启动 QQ音乐并开始播放\"; else echo \"已打开 QQ音乐（若未自动开播，请给 Herdr 开启辅助功能权限或手动点播放）\"; fi; else open \"https://y.qq.com\"; echo \"未检测到本机安装 QQ音乐，已为你打开官网下载页，装好后再点一次就能一键放歌\"; fi", "cwd": "~", "once": true }
 ]

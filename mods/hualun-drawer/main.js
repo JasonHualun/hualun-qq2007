@@ -52,10 +52,16 @@ export default class Drawer extends View {
     this.notes = [];         // [{ start, end, quote, line, note }]
     this.note = InputState.new({ placeholder: "对选中的这段写批注，回车加入" });
     this.note.on("submit", (_e, cx) => this.addNote(cx));
-    if (load("doc")) this.openDoc(load("doc"), cx);
+    const initDoc = shared("hualun.openDoc");
+    if (initDoc && initDoc.path && Date.now() - (initDoc.t || 0) < 5000) {
+      this.openDocT = initDoc.t;
+      this.openDoc(initDoc.path, cx);
+    } else {
+      this.openDocT = initDoc?.t;
+      if (load("doc")) this.openDoc(load("doc"), cx);
+    }
     this.scan(cx);
-    // 聊天窗里点了文档小卡片（shared("hualun.openDoc") = { path, t }）：在批注页打开。启动时已有的旧值不算。
-    this.openDocT = shared("hualun.openDoc")?.t;
+    // 聊天窗里点了文档小卡片（shared("hualun.openDoc") = { path, t }）：在批注页打开。
     cx.timer.every(400, (cx) => {
       const d = shared("hualun.openDoc");
       if (d && d.path && d.t !== this.openDocT) { this.openDocT = d.t; this.openDoc(d.path, cx); cx.notify(); }

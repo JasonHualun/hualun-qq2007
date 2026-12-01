@@ -2866,6 +2866,7 @@ export default class Agents extends View {
         if (/^[~/]|^[A-Za-z]:\\/.test(String(cand ?? "").replace(/^[^\p{L}\p{N}~/]+/u, "")) || s.includes("@")) return "";
         if (s === baseTask || s === task || task.includes(s)) return "";
         if (s === a.address || /^t[0-9a-z]{1,4}$/i.test(s)) return "";
+        if (/^π(\s*[-–]|$)/.test(String(cand ?? "").trim())) return "";  // Pi 的终端标题是「π - 目录名」，不是话题
         return s;
       };
       const topic = pickTopic(a.title) || pickTopic(chatTitles[a.address]) || pickTopic(this.agyTopic?.get(a.address));

@@ -39,10 +39,10 @@ MODELS_FILE = os.path.join(HQ_DATA, "models.json")
 HERDR_APP = os.path.join(HOME, ".local/bin/herdr-app")
 HC_BIN = "hc"
 
-SUPPORTED_PROVIDERS = ("claude", "gemini", "codex", "ollama", "deepseek")
+SUPPORTED_PROVIDERS = ("claude", "gemini", "codex", "pi", "ollama", "deepseek")
 # 每家 provider 实际要启动的命令（检查有没有装用）
 # deepseek：用 Claude Code 外壳跑 DeepSeek 的 deepseek-code 启动器（单独配置目录，见 docs/INSTALL.md）
-PROVIDER_CMD = {"claude": "claude", "gemini": "agy", "codex": "codex", "ollama": "ollama", "deepseek": "deepseek-code"}
+PROVIDER_CMD = {"claude": "claude", "gemini": "agy", "codex": "codex", "pi": "pi", "ollama": "ollama", "deepseek": "deepseek-code"}
 SHELL_NAMES = {"zsh", "bash", "fish", "sh", "dash", "-zsh", "-bash", "-sh", "login"}
 # ollama 模型名只许这些字符（如 qwen3:8b、library/llama3.2:latest），不许以 - 开头
 OLLAMA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -156,6 +156,26 @@ def build_launch_argv(pv, submodel=None, level=None, persona=""):
             argv += ["--model", m]
         if lv:
             argv += ["-c", f'model_reasoning_effort="{lv}"']
+        return argv
+    if pid == "pi":
+        # Pi：模型写「厂家/模型」（如 deepseek/deepseek-flash），空着用 Pi 自己设的默认；人设用 --append-system-prompt 带文件
+        argv = ["pi"]
+        if m:
+            argv += ["--model", m]
+        if lv:
+            argv += ["--thinking", lv]
+        full_prompt = "\n\n".join(x for x in (persona, HERDR_CHAT_STYLE) if x)
+        if full_prompt:
+            import hashlib
+            pdir = os.path.join(HQ_DATA, "personas")
+            os.makedirs(pdir, exist_ok=True)
+            ppath = os.path.join(pdir, hashlib.sha1(full_prompt.encode("utf-8")).hexdigest()[:16] + ".md")
+            if not os.path.exists(ppath):
+                tmp = ppath + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(full_prompt)
+                os.replace(tmp, ppath)
+            argv += ["--append-system-prompt", ppath]
         return argv
     if pid == "ollama":
         model_name = m or pv.get("defaultModel") or ""
@@ -397,7 +417,7 @@ def main():
 
     persona = build_bot_persona(bot) if bot else ""
     # 按实际解析出的 provider 判断人设走启动参数（Claude）还是首条消息（其他家）
-    is_claude = provider in ("claude", "deepseek")
+    is_claude = provider in ("claude", "deepseek", "pi")  # 这几家启动时就能带人设（Pi 用 --append-system-prompt）
     is_agy = provider == "gemini"
     argv = build_launch_argv(pv, submodel, level, persona if is_claude else "")
 

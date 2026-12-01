@@ -413,14 +413,19 @@ export default class Chat extends View {
         // DeepSeek 借 Claude Code 外壳跑，按启动命令里的 deepseek-code 认出来，别标成 Claude Code
         const isDS = (g.argv ?? []).some((x) => /(^|\/)deepseek-code$/.test(String(x)));
         // 接了 API 网关（侧栏插件按 Claude Code 设置认出来的），标网关的名字
-        this.agentLabel = isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isPi ? "Pi" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
+        // 发言人和标题先算在局部变量里，等 talk.py 拿回对话标题再一次性换上：
+        // 以前先把标题写成兜底的「Gemini (Antigravity)」、0.2 秒后才改回中文，每 3 秒刷新一次就来回跳
+        let nextLabel = isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isPi ? "Pi" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
         this.isAgy = isAgy;
         this.isCodex = isCodex;
         this.isPi = isPi;
-        this.title = g.labels?.["qq.nick"] || (sub?.addr === addr && sub?.name) || String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "") || g.name || this.agentLabel;
+        // 终端自己没给标题时（Gemini 就是这样），沿用这个对话上次显示的标题，没有才用兜底
+        const prevTitle = (!switched || this.cache.has(addr) ? this.title : "") || (shared("hualun.chatTitles") ?? {})[addr] || "";
+        const nextTitle = g.labels?.["qq.nick"] || (sub?.addr === addr && sub?.name) || String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "") || g.name || prevTitle || nextLabel;
         // 好友 Bot：发言人显示 Bot 名字，不显示 Claude Code / Gemini（按昵称、标签页名去 friends.json 对）
         const bot = await this.botNameOf(g);
-        if (bot) this.agentLabel = bot;
+        if (bot) nextLabel = bot;
+        if (myReq !== this.reqId) return;
         const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
         // 复活出来的对话：会话号写在启动命令里，或侧栏（hualun-agents）贴在终端标签 qq.session 上；交给 talk.py 认准是哪份记录
         const sessArgs = (kind) => [JSON.stringify([g.foreground?.argv ?? [], g.argv ?? []]), g.labels?.["qq.agent"] === kind ? String(g.labels?.["qq.session"] ?? "") : ""];
@@ -442,7 +447,7 @@ export default class Chat extends View {
           r = await exec("python3", [script, "pi", pid, cwd, cms, ...sessArgs("pi")]);
         } else {
           const sid = g.labels?.["revive.session"];
-          if (!sid) { this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "这个对话还没有聊天记录（支持 Claude Code / Gemini(Antigravity) / Codex / Pi 对话），点右上角「终端」看原样。"; this.publishFiles(addr, []); return; }
+          if (!sid) { this.agentLabel = nextLabel; this.title = nextTitle; this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "这个对话还没有聊天记录（支持 Claude Code / Gemini(Antigravity) / Codex / Pi 对话），点右上角「终端」看原样。"; this.publishFiles(addr, []); return; }
           r = await exec("python3", [script, "claude", sid]);
           // 复制老记录开的对话（--resume 老会话 --fork-session）：发第一句之前新记录文件还没写出来，先显示老的那份
           const argv = g.argv ?? [];
@@ -466,8 +471,9 @@ export default class Chat extends View {
             if (mm) (this.piCtx ??= new Map()).set(addr, Math.round(Number(mm[1])));
           } catch {}
         }
+        this.agentLabel = nextLabel;
+        this.title = data.title || nextTitle;
         if (data.title) {
-          this.title = data.title;
           const prev = shared("hualun.chatTitles") || {};
           if (prev[addr] !== data.title) setShared("hualun.chatTitles", { ...prev, [addr]: data.title });
         }

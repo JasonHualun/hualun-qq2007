@@ -2256,14 +2256,15 @@ export default class Agents extends View {
     this.saveArchive();
   }
 
-  // Gemini / Codex / Pi：查出会话号贴到终端标签上（qq.*），程序退了也留着，休眠、归档、复活都读它
+  // Gemini / Codex / Pi：查出会话号贴到终端标签上（qq.*），程序退了也留着，休眠、归档、复活都读它。
+  // 所有终端一次交给 talk.py sids 判断：同一文件夹开了好几个时互相排除，不会把别人的会话认成自己的。
   bindSessions() {
     if (this.binding) return;
     this.binding = true;
     (async () => {
+      const items = [];
       for (const k of terminals()) {
         if (k.state !== "live" || String(k.address).includes("/")) continue;
-        const L = k.labels ?? {};
         // 开终端的命令是这三家之一，或者 Herdr 认出它正跑着这三家（在普通 shell 里手动敲的）
         const hint = `${k.program?.key ?? ""} ${k.program?.name ?? ""} ${k.report?.app ?? ""}`;
         if (!CLI_KINDS[cliKindOf(k.argv)]?.vals && !/antigravity|\bagy\b|codex|\bpi\b/i.test(hint)) continue;
@@ -2271,20 +2272,28 @@ export default class Agents extends View {
         try { g = JSON.parse((await exec("hc", ["get", k.address, "--json"])).stdout); } catch { continue; }
         const kind = cliKindOf(g.foreground?.argv);
         if (!CLI_KINDS[kind]?.vals) continue;   // 已经退回 shell：标签留着不动
-        const pid = String(g.foreground?.pid ?? "");
-        const known = L["qq.agent"] === kind && UUID.test(L["qq.session"] ?? "") ? L["qq.session"] : "";
-        // 每轮都查：Codex、Gemini 按进程开着的文件查，对话里 /new 换了也跟得上；Pi 先找这个进程新建的会话，没有才认上次记下的
-        let sid = "";
-        try {
-          const r = await exec("python3", [TALK(), "sid", kind, pid, String(g.foreground?.cwd ?? g.cwd ?? ""), String(g.created_ms ?? 0),
-            JSON.stringify([g.foreground?.argv ?? [], g.argv ?? []]), known], { timeout: 15000 });
-          sid = String(JSON.parse(r.stdout).session ?? "");
-        } catch {}
-        if (!UUID.test(sid)) continue;   // 还没聊过（Gemini 新对话一句话没说时就没有）：下次再查
-        const flags = JSON.stringify(flagsOfTerm(kind, g));
-        const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
-        if (sid === L["qq.session"] && L["qq.agent"] === kind && L["qq.pid"] === pid && L["qq.flags"] === flags && L["qq.cwd"] === cwd) continue;
-        await exec("hc", ["label", k.address, `qq.agent=${kind}`, `qq.session=${sid}`, `qq.flags=${flags}`, `qq.cwd=${cwd}`, `qq.pid=${pid}`]).catch(() => {});
+        const L = g.labels ?? {};
+        items.push({ g, addr: k.address, kind, pid: String(g.foreground?.pid ?? ""), cwd: String(g.foreground?.cwd ?? g.cwd ?? ""), cms: g.created_ms ?? 0,
+          argv: [g.foreground?.argv ?? [], g.argv ?? []], hint: L["qq.agent"] === kind && UUID.test(L["qq.session"] ?? "") ? L["qq.session"] : "" });
+      }
+      if (!items.length) return;
+      let got = {};
+      try {
+        const r = await exec("python3", [TALK(), "sids", JSON.stringify(items.map(({ g, ...x }) => x))], { timeout: 30000 });
+        got = JSON.parse(r.stdout) ?? {};
+      } catch { return; }
+      for (const it of items) {
+        const sid = String(got[it.addr] ?? "");
+        const L = it.g.labels ?? {};
+        if (!UUID.test(sid)) {
+          // 查不出来：一般是还没聊过（Gemini 新对话一句话没说时就没有），下次再查；
+          // 但它标签上的会话号已经被别的终端更有把握地认走了，说明以前认错了，撤掉，免得休眠时接错对话
+          if (L["qq.session"] && items.some((x) => x.addr !== it.addr && got[x.addr] === L["qq.session"])) await exec("hc", ["label", it.addr, "qq.session=", "qq.pid="]).catch(() => {});
+          continue;
+        }
+        const flags = JSON.stringify(flagsOfTerm(it.kind, it.g));
+        if (sid === L["qq.session"] && L["qq.agent"] === it.kind && L["qq.pid"] === it.pid && L["qq.flags"] === flags && L["qq.cwd"] === it.cwd) continue;
+        await exec("hc", ["label", it.addr, `qq.agent=${it.kind}`, `qq.session=${sid}`, `qq.flags=${flags}`, `qq.cwd=${it.cwd}`, `qq.pid=${it.pid}`]).catch(() => {});
       }
     })().finally(() => { this.binding = false; });
   }
@@ -2352,6 +2361,8 @@ export default class Agents extends View {
       // 原地接回前确认它真停在 shell 提示符上：要是那个终端里又跑着别的程序，命令会被当成消息打进去，那就另开一个标签
       exec("hc", ["get", z.address, "--json"]).then((gr) => JSON.parse(gr.stdout)).catch(() => null).then((g) => {
         if (g && SHELLS.includes(String(g.foreground?.name ?? "").toLowerCase()) && g.status == null) {
+          // Gemini / Codex / Pi：先把要接回的会话号贴上（Pi 的进程名看不出 --session，巡检全靠这个标签认）
+          if (CLI_KINDS[z.agent]?.vals && z.session) exec("hc", ["label", z.address, `qq.agent=${z.agent}`, `qq.session=${z.session}`, `qq.flags=${JSON.stringify(z.flags ?? [])}`, `qq.cwd=${z.cwd ?? ""}`, "qq.pid="]).catch(() => {});
           exec("hc", ["send", z.address, argv.map((w) => (/^[\w./=-]+$/.test(w) ? w : `'${w.replace(/'/g, "'\\''")}'`)).join(" ")]);
           run("pane.focus", { terminal: z.address });
         } else newTab();

@@ -4,6 +4,7 @@
 #   talk.py agy <pid> <cwd> [created_ms]   读取 Antigravity 对话记录 + 标题
 #   talk.py agy-title <pid> <cwd> [created_ms]  只取 Antigravity 自动生成的对话标题
 #   talk.py agy|codex|pi <pid> <cwd> [created_ms] [argv_json] [session]  读记录；启动参数里的会话号 / 侧栏贴的会话号优先
+#   talk.py sids '<json: [{addr, kind, pid, cwd, cms, argv, hint}]>'  侧栏一次查全部终端的会话号（互相排除，不串台）
 #   talk.py sid agy|codex|pi <pid> <cwd> [created_ms] [argv_json] [session]  只查这个对话的会话号（侧栏休眠、归档、复活用）
 import json, re, sys, glob, os, sqlite3, subprocess, hashlib, shutil
 from datetime import datetime
@@ -672,7 +673,7 @@ def run_codex(pid, cwd, created_ms=0, sid=""):
 def pi_sessions_root():
     return os.environ.get("PI_CODING_AGENT_SESSION_DIR") or os.path.join(os.path.expanduser("~"), ".pi", "agent", "sessions")
 
-def find_pi_file(cwd, created_ms=0):
+def find_pi_file(cwd, created_ms=0, exclude=()):
     root = pi_sessions_root()
     if not os.path.isdir(root):
         return ""
@@ -697,6 +698,8 @@ def find_pi_file(cwd, created_ms=0):
         except Exception:
             t0 = mt
         if start and t0 < start - 120:
+            continue
+        if exclude and str(head.get("id") or "") in exclude:  # 别的终端已经认领的会话
             continue
         cands.append((t0, f))
     if not cands:
@@ -873,9 +876,9 @@ def pi_file_by_id(sid):
 
 def pi_file_of(pid, cwd, created_ms=0, sid=""):
     # Pi 不一直占着记录文件，还会改写自己的进程名（ps 里看不到 --session）：
-    # 先找这个进程启动后新建的会话（新对话）；没有就是接回的老会话，用启动参数 / 侧栏记下的会话号
+    # 先认会话号（侧栏巡检贴的标签、开终端时的 --session-id / --session，巡检保证不串台），没有再按进程启动时间猜
     start = pid_start_ms(pid)
-    return (find_pi_file(cwd, start) if start else "") or pi_file_by_id(sid) or ("" if start else find_pi_file(cwd, created_ms))
+    return pi_file_by_id(sid) or find_pi_file(cwd, start or created_ms)
 
 def session_of(kind, pid, cwd, created_ms=0, argv=None, hint=""):
     """这个对话现在的会话号；还没有（比如 Gemini 新对话一句话都没说）返回空。hint：侧栏上次记下的会话号。"""
@@ -906,6 +909,81 @@ def session_of(kind, pid, cwd, created_ms=0, argv=None, hint=""):
         m = UUID_RE.search(os.path.basename(f))
         return m.group(0) if m else ""
     return ""
+
+def _file_sid(f):
+    """会话文件对应的会话号：Codex 看 session_meta，Pi 看第一行，都没有就取文件名里的。"""
+    got = ""
+    try:
+        if "/.codex/" in f:
+            got = str(_codex_meta(f).get("id") or "")
+        else:
+            with open(f, encoding="utf-8") as fh:
+                got = str(json.loads(fh.readline() or "{}").get("id") or "")
+    except Exception:
+        got = ""
+    if UUID_RE.fullmatch(got):
+        return got
+    m = UUID_RE.search(os.path.basename(f))
+    return m.group(0) if m else ""
+
+def sessions_batch(items):
+    """侧栏一次交来所有 Gemini/Codex/Pi 终端：[{addr, kind, pid, cwd, cms, argv, hint}] → {addr: 会话号}。
+    先认「写死的」：进程开着的记录文件（agy、codex）、侧栏标签、启动参数；
+    剩下没着落的才按「进程启动后新建的会话」去猜，而且排除别的终端已经认领的，同一文件夹开好几个也不串。"""
+    out, known = {}, {}
+    for it in items:
+        kind, pid, cwd = it.get("kind"), str(it.get("pid") or ""), str(it.get("cwd") or "")
+        cms = int(it.get("cms") or 0)
+        hint = it.get("hint") if UUID_RE.fullmatch(it.get("hint") or "") else ""
+        argv_sid = argv_session(kind, it.get("argv") or [])
+        sid = ""
+        if kind == "agy":
+            sid = find_agy_cid(pid, cwd, cms) or ""
+        elif kind == "codex":
+            fs = [p for p in _open_files(pid, "/.codex/sessions/") if "rollout-" in os.path.basename(p)]
+            sid = _file_sid(fs[0]) if fs else ""
+        if not sid and kind == "pi" and hint:
+            # 标签比启动参数新（原地复活时侧栏当场贴的）；但它要是早于这个进程、而这个进程又新建了会话，说明是在同一终端里重开的新 Pi
+            hf = pi_file_by_id(hint)
+            start = pid_start_ms(pid)
+            if hf and start and os.path.getmtime(hf) * 1000 < start - 5000:
+                hint = ""
+        # 来源强弱：进程开着的文件 3 > 启动参数 2 > 标签 1（标签可能是以前猜错的）
+        rank = 3 if sid else 0
+        if not sid:
+            sid, rank = (hint, 1) if hint else (argv_sid, 2) if argv_sid else ("", 0)
+            if kind == "pi" and hint and argv_sid == hint:
+                rank = 2
+        if kind == "codex" and sid and not codex_file_by_id(sid):
+            sid = ""
+        if sid:
+            known[it.get("addr")] = (sid, rank)
+    # 同一个会话号被两个终端认领：来源强的留下，弱的重新查
+    best = {}
+    for addr, (sid, rank) in known.items():
+        if sid not in best or rank > best[sid][1]:
+            best[sid] = (addr, rank)
+    known = {addr: sid for addr, (sid, rank) in known.items() if best[sid][0] == addr}
+    taken = set(known.values())
+    for it in items:
+        addr = it.get("addr")
+        if addr in known:
+            out[addr] = known[addr]
+            continue
+        kind, pid, cwd = it.get("kind"), str(it.get("pid") or ""), str(it.get("cwd") or "")
+        start = pid_start_ms(pid) or int(it.get("cms") or 0)
+        f = ""
+        if kind == "pi":
+            f = find_pi_file(cwd, start, exclude=taken)
+        elif kind == "codex":
+            f = find_codex_file(cwd, start)
+        sid = _file_sid(f) if f else ""
+        if sid and sid not in taken:
+            out[addr] = sid
+            taken.add(sid)
+        else:
+            out[addr] = ""
+    return out
 
 GROUP_COLORS = ["#0b5cb8", "#7c3aed", "#b45309", "#0f766e", "#be185d", "#4338ca"]
 
@@ -1028,6 +1106,12 @@ def main():
         kind = args[1] if len(args) > 1 else ""
         pid, cwd, cms, argv, hint = tail(args[2:])
         res = {"session": session_of(kind, pid, cwd, cms, argv, hint) if kind in ("agy", "codex", "pi") else ""}
+    elif mode == "sids":
+        try:
+            items = json.loads(args[1]) if len(args) > 1 else []
+        except Exception:
+            items = []
+        res = sessions_batch([x for x in items if isinstance(x, dict) and x.get("kind") in ("agy", "codex", "pi")])
     elif mode == "group":
         res = run_group(args[1] if len(args) > 1 else "[]")
     else:

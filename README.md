@@ -98,6 +98,8 @@ cd hualun-qq2007
 ```bash
 python3 scripts/check_privacy.py   # 个人路径、邮箱、密钥
 python3 scripts/check_assets.py    # 每个素材都已登记来源、指纹对得上
+node scripts/check_undefined.mjs   # 插件里用了但没定义的名字（要装 TypeScript）
+node tests/mecard.test.mjs         # 资料卡火星文、随机、读写
 ```
 
 改版本号时同时改三处：`VERSION`、`CHANGELOG.md`、`mods/hualun-qqbar/help.html` 底部。

@@ -25,6 +25,13 @@ try {
 
 // 换皮肤：下面代码里写的是冰蓝配色，显示时按当前皮肤换成对应颜色（皮肤表在 hualun-agents 的 SKINS）
 const SKIN_KEY = {"#ffffff": "msgBg", "#2475c9": "primary", "#2f84d4": "barBot", "#17579d": "barBorder", "#175599": "primaryDark", "#15569c": "primaryDark", "#14365a": "btnText", "#5b7898": "headSub", "#6f8aa4": "headSub", "#79a7d4": "border", "#7aaed8": "border", "#8abae8": "border", "#4b8bc5": "btnBorder", "#e6f2ff": "navBg", "#e8f3ff": "navBg", "#e4f2fd": "navBg", "#9cc3e6": "borderSoft", "#b8d4ee": "borderSoft", "#a9cbea": "borderSoft", "#b5d4f0": "borderSoft", "#a6c9e8": "secBorder", "#0b2c52": "headText", "#f3f9ff": "headTop", "#f7fbff": "headTop", "#f6fbff": "toolTop", "#dbeeff": "btnBot", "#d4e8fa": "btnBot", "#f5faff": "btnTop", "#fbfdff": "btnTop", "#f3f8fd": "btnTop", "#174370": "navText", "#eff7fe": "chatBg", "#eef7ff": "codeBg", "#eef5fc": "secTop", "#e1f0fc": "secTop", "#cde2f5": "secBot", "#cce4f8": "secBot", "#e2f0fc": "toolBot", "#dceefc": "codeHead", "#d7ebfb": "headBot", "#0b5cb8": "aiColor"};
+// AI 消息里出现的文档路径（.md/.txt），在气泡下面显示成「📝 文件名 · 批注」小卡片，点了在右侧面板「批注」页打开（hualun-drawer 看 shared("hualun.openDoc")）。
+const DOC_RE = /(?:~|\/Users|\/Volumes|\/private|\/tmp)\/[^\n`*<>"|\[\]]*?\.(?:md|markdown|txt)(?=$|[\s`*，。、；）)：:!！?？])/gm;
+const docPaths = (t) => {
+  const out = [];
+  for (const x of String(t || "").matchAll(DOC_RE)) { let p = x[0]; if (p.startsWith("~")) p = home() + p.slice(1); if (!out.includes(p)) out.push(p); }
+  return out.slice(0, 4);
+};
 const skc = (hex) => (shared("hualun.qqPalette") ?? {})[SKIN_KEY[hex]] ?? hex;
 
 const DEFAULT_PAL = {
@@ -1283,6 +1290,12 @@ export default class Chat extends View {
                   .child(div().px(10).py(8).text_size(Math.max(11.5, this.size - 0.5)).text_color(pal.text)
                     .child(withFind(TextView.markdown(`cc-${sk}-${this.shown || "c"}-${i}-${j}`, pt.code).text_color(pal.text).selectable(true).raw_html(false), pt.code, fq, fc)))
               : ((mk) => withFind(withMarks(TextView.markdown(`cm-${sk}-${this.shown || "c"}-${i}-${j}`, mk.text).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(true).raw_html(true), mk.ranges), mk.text, fq, fc))(markU(pt.text))))))
+          .when(m.who === "ai" && docPaths(m.text).length > 0, (el) => el.child(h_flex().pl(14).pt(4).gap(6).flex_wrap()
+            .children(docPaths(m.text).map((p, j) => div().id(`doc-${this.shown || "c"}-${i}-${j}`).px(8).h(24).flex().items_center().rounded(4).cursor_pointer()
+              .border_1().border_color(skc("#7aaed8")).bg(skc("#e6f2ff")).text_size(11.5).font_semibold().text_color(skc("#175599"))
+              .hover((s) => s.bg(skc("#dbeeff"))).tooltip(`在右侧面板「批注」里打开：${p}`)
+              .on_click(() => setShared("hualun.openDoc", { path: p, t: Date.now() }))
+              .child(`📝 ${p.split("/").pop()} · 批注`)))))
           .when((m.media?.length ?? 0) > 0, (el) => el.child(h_flex().pl(14).pt(4).gap(8).flex_wrap()
             .children(m.media.map((med, j) => med.kind === "video"
               ? v_flex().id(`med-${this.shown || "c"}-${i}-${j}`).w(184).rounded(6).overflow_hidden()

@@ -54,6 +54,12 @@ export default class Drawer extends View {
     this.note.on("submit", (_e, cx) => this.addNote(cx));
     if (load("doc")) this.openDoc(load("doc"), cx);
     this.scan(cx);
+    // 聊天窗里点了文档小卡片（shared("hualun.openDoc") = { path, t }）：在批注页打开。启动时已有的旧值不算。
+    this.openDocT = shared("hualun.openDoc")?.t;
+    cx.timer.every(400, (cx) => {
+      const d = shared("hualun.openDoc");
+      if (d && d.path && d.t !== this.openDocT) { this.openDocT = d.t; this.openDoc(d.path, cx); cx.notify(); }
+    });
     cx.timer.every(15000, (cx) => this.scan(cx));
     // 小窗在不在：看有没有真的窗口，不只看程序（Mac 上点红叉关窗口，程序还会留在后台）。
     cx.timer.every(3000, (cx) => {

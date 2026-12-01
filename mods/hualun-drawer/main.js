@@ -52,6 +52,10 @@ export default class Drawer extends View {
     this.notes = [];         // [{ start, end, quote, line, note }]
     this.note = InputState.new({ placeholder: "对选中的这段写批注，回车加入" });
     this.note.on("submit", (_e, cx) => this.addNote(cx));
+    this.chatFiles = [];
+    this.chatFilesSig = "";
+    this.chatFilesVer = 0;
+    this.lastScanAddr = null;
     const initDoc = shared("hualun.openDoc");
     if (initDoc && initDoc.path && Date.now() - (initDoc.t || 0) < 5000) {
       this.openDocT = initDoc.t;
@@ -61,10 +65,14 @@ export default class Drawer extends View {
       if (load("doc")) this.openDoc(load("doc"), cx);
     }
     this.scan(cx);
-    // 聊天窗里点了文档小卡片（shared("hualun.openDoc") = { path, t }）：在批注页打开。
+    this.syncChatFiles(cx);
+    // 聊天窗里点了文档小卡片（shared("hualun.openDoc") = { path, t }）：在批注页打开；同步当前对话交付与子对话目录。
     cx.timer.every(400, (cx) => {
       const d = shared("hualun.openDoc");
       if (d && d.path && d.t !== this.openDocT) { this.openDocT = d.t; this.openDoc(d.path, cx); cx.notify(); }
+      this.syncChatFiles(cx);
+      const curAddr = this.currentTarget().addr;
+      if (curAddr && curAddr !== this.lastScanAddr) this.scan(cx);
     });
     cx.timer.every(15000, (cx) => this.scan(cx));
     // 小窗在不在：看有没有真的窗口，不只看程序（Mac 上点红叉关窗口，程序还会留在后台）。
@@ -84,9 +92,45 @@ export default class Drawer extends View {
     });
   }
 
+  currentTarget() {
+    const f = focused();
+    const inChat = findNode(layout(), "main-stack")?.active === "chat";
+    const grp = inChat ? shared("hualun.group") : null;
+    if (grp?.parent) {
+      const term = terminals().find((k) => k.address === grp.parent);
+      return { key: `grp:${grp.parent}`, addr: grp.parent, cwd: term?.cwd || f?.cwd || null };
+    }
+    const addr = (inChat ? (shared("hualun.chatTarget")?.addr || shared("hualun.chatViewAddr")) : null) || f?.agent || f?.terminal || null;
+    const term = addr ? terminals().find((k) => k.address === addr) : null;
+    return { key: addr, addr, cwd: term?.cwd || f?.cwd || null };
+  }
+
+  syncChatFiles(cx) {
+    const { key } = this.currentTarget();
+    const cf = shared("hualun.chatFiles");
+    const raw = (key && cf && cf.key === key && Array.isArray(cf.files)) ? cf.files : [];
+    const sig = `${key || ""}\0${raw.join("\0")}`;
+    if (sig === this.chatFilesSig) return;
+    this.chatFilesSig = sig;
+    if (!raw.length) { this.chatFiles = []; cx.notify(); return; }
+    const myVer = ++this.chatFilesVer;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("python3", ["-c", "import os,sys,json; print(json.dumps([p for p in sys.argv[1:] if os.path.isfile(p)]))", ...raw], { timeout: 4000 });
+        if (myVer !== this.chatFilesVer) return;
+        this.chatFiles = JSON.parse(r.stdout || "[]");
+      } catch {
+        if (myVer !== this.chatFilesVer) return;
+        this.chatFiles = raw;
+      }
+      cx.notify();
+    });
+  }
+
   // 正在看的对话的文件夹里，最近 3 小时改过的文件（新的在前，最多 20 个）。
   scan(cx) {
-    const cwd = focused()?.cwd;
+    const { addr, cwd } = this.currentTarget();
+    this.lastScanAddr = addr;
     if (!cwd) return;
     cx.spawn(async (cx) => {
       try {
@@ -293,10 +337,22 @@ export default class Drawer extends View {
   }
 
   collab(t) {
-    const f = focused();
-    const addr = f?.agent ?? f?.terminal;
+    const { addr } = this.currentTarget();
     const kids = addr ? terminals().filter((k) => k.parent === addr && k.state === "live") : [];
     const base = this.cwd ? this.cwd.replace(/\/$/, "") + "/" : "";
+    const shortPath = (p) => (base && p.startsWith(base)) ? p.slice(base.length) : p.split("/").slice(-2).join("/");
+    const fileRow = (p, id, label) => h_flex().id(id).mx(10).px(6).h(24).gap(6).rounded(6).items_center().cursor_pointer()
+      .hover((s) => s.bg(t.hover)).tooltip(p)
+      .on_click((_e, cx) => {
+        // HTML 不开外部浏览器，直接在抽屉里截图预览；文字文件进批注页；
+        // 图片/视频/PDF 等用默认程序打开；其他（.command、.app、.pkg 这类可能直接运行的）只在 Finder 里显示。
+        if (/\.html?$/i.test(p)) { this.url.set_value(p); this.tab = "preview"; save("tab", "preview"); this.shoot(cx, p); }
+        else if (TEXT.test(p)) this.openDoc(p, cx);
+        else if (VIEW.test(p)) exec("open", [p]).catch(() => {});
+        else exec("open", ["-R", p]).catch(() => {});
+        cx.notify();
+      })
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(label));
     return v_flex().id("dr-collab").flex_1().min_h(0).overflow_y_scrollbar()
       .child(this.section(t, `子对话 ${kids.length || ""}`))
       .when(kids.length === 0, (el) => el.child(div().px(14).text_size(12).text_color(t.dim).child("这个对话没有派出子对话")))
@@ -307,20 +363,12 @@ export default class Drawer extends View {
           .child(div().size(7).rounded(4).flex_none().bg(t[k.status] ?? t.dim))
           .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(k.name || k.address)))
         .when(Boolean(say(k.report)), (el) => el.child(div().text_size(11.5).text_color(t.muted).max_h(48).overflow_hidden().child(say(k.report))))))
+      .child(this.section(t, `本对话交付 ${this.chatFiles.length || ""}`))
+      .when(this.chatFiles.length === 0, (el) => el.child(div().px(14).text_size(12).text_color(t.dim).child("这个对话里还没出现交付文件")))
+      .children(this.chatFiles.map((p, i) => fileRow(p, `dcf-${i}`, shortPath(p))))
       .child(this.section(t, "最近 3 小时改动"))
       .when(this.files.length === 0, (el) => el.child(div().px(14).text_size(12).text_color(t.dim).child("没有")))
-      .children(this.files.map((p, i) => h_flex().id(`df-${i}`).mx(10).px(6).h(24).gap(6).rounded(6).items_center().cursor_pointer()
-        .hover((s) => s.bg(t.hover)).tooltip(p)
-        .on_click((_e, cx) => {
-          // HTML 不开外部浏览器，直接在抽屉里截图预览；文字文件进批注页；
-          // 图片/视频/PDF 等用默认程序打开；其他（.command、.app、.pkg 这类可能直接运行的）只在 Finder 里显示。
-          if (/\.html?$/i.test(p)) { this.url.set_value(p); this.tab = "preview"; save("tab", "preview"); this.shoot(cx, p); }
-          else if (TEXT.test(p)) this.openDoc(p, cx);
-          else if (VIEW.test(p)) exec("open", [p]).catch(() => {});
-          else exec("open", ["-R", p]).catch(() => {});
-          cx.notify();
-        })
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(p.startsWith(base) ? p.slice(base.length) : p))));
+      .children(this.files.map((p, i) => fileRow(p, `df-${i}`, p.startsWith(base) ? p.slice(base.length) : p)));
   }
 
   preview(t) {

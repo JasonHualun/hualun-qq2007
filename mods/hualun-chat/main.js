@@ -37,6 +37,32 @@ const docPaths = (t) => {
   }
   return out.slice(0, 4);
 };
+// 本对话出现过的交付文件（传给右侧面板「协作与交付 → 本对话交付」，按对话隔离不串台）
+const DELIVER_RE = /(?:~|\/Users|\/Volumes|\/private|\/tmp)\/[^\n`*<>"|\[\]]*?\.(?:md|markdown|txt|html?|pdf|png|jpe?g|webp|gif|mp4|mov|mp3|wav|m4a|srt|csv|xlsx?|pptx?|docx?|json|js|mjs|ts|tsx|jsx|py|sh|css|ya?ml|toml)(?=$|[\s`*，。、；）)：:!！?？)#])/gi;
+const chatDeliverables = (msgs) => {
+  const out = [];
+  const arr = Array.isArray(msgs) ? msgs : [];
+  for (let i = arr.length - 1; i >= 0; i--) {
+    const m = arr[i];
+    const found = [];
+    for (const x of String(m?.text || "").matchAll(DELIVER_RE)) {
+      let p = x[0];
+      if (/%[0-9a-fA-F]{2}/.test(p)) { try { p = decodeURIComponent(p); } catch {} }
+      if (p.startsWith("~")) p = home() + p.slice(1);
+      if (/\/hualun-chat\/paste\/|\/\.system_generated\//.test(p)) continue;
+      found.push(p);
+    }
+    for (const med of m?.media || []) {
+      const p = med?.file;
+      if (p && !/\/hualun-chat\/paste\//.test(p)) found.push(p);
+    }
+    for (let j = found.length - 1; j >= 0; j--) {
+      if (!out.includes(found[j])) out.push(found[j]);
+      if (out.length >= 30) return out;
+    }
+  }
+  return out;
+};
 const skc = (hex) => (shared("hualun.qqPalette") ?? {})[SKIN_KEY[hex]] ?? hex;
 
 const DEFAULT_PAL = {
@@ -322,6 +348,15 @@ export default class Chat extends View {
     }
   }
 
+  publishFiles(key, msgs) {
+    if (!key) return;
+    const files = chatDeliverables(msgs);
+    const sig = `${key}\0${files.join("\0")}`;
+    if (sig === this.chatFilesSig) return;
+    this.chatFilesSig = sig;
+    setShared("hualun.chatFiles", { key, files });
+  }
+
   load(cx, force) {
     const grp = shared("hualun.group");
     if (grp?.parent) return this.loadGroup(cx, grp, force);
@@ -342,12 +377,14 @@ export default class Chat extends View {
         this.msgs = hit.msgs;
         this.activity = hit.activity;
         this.note = hit.msgs.length ? "" : "还没有聊天记录。";
+        this.publishFiles(addr, hit.msgs);
         const pendingLen = (this.pendingByAddr.get(addr) || []).length;
         if (hit.msgs.length || pendingLen) cx.timer.after(40, () => this.scroll.scroll_to_item(this.msgs.length + pendingLen));
       } else {
         this.msgs = [];
         this.stamp = "";
         this.note = "读取中…";
+        this.publishFiles(addr, []);
       }
     }
     const myReq = ++this.reqId;
@@ -387,7 +424,7 @@ export default class Chat extends View {
           r = await exec("python3", [script, "codex", pid, cwd, cms]);
         } else {
           const sid = g.labels?.["revive.session"];
-          if (!sid) { this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "这个对话还没有聊天记录（支持 Claude Code / Gemini(Antigravity) / Codex 对话），点右上角「终端」看原样。"; return; }
+          if (!sid) { this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "这个对话还没有聊天记录（支持 Claude Code / Gemini(Antigravity) / Codex 对话），点右上角「终端」看原样。"; this.publishFiles(addr, []); return; }
           r = await exec("python3", [script, "claude", sid]);
           // 复制老记录开的对话（--resume 老会话 --fork-session）：发第一句之前新记录文件还没写出来，先显示老的那份
           const argv = g.argv ?? [];
@@ -417,6 +454,7 @@ export default class Chat extends View {
         this.note = data.noread
           ? "读不了 Codex 的聊天记录（会话是 zstd 压缩的）：在终端运行 brew install zstd，然后重开 Herdr。"
           : (msgs.length ? "" : "还没有聊天记录。");
+        this.publishFiles(addr, msgs);
         this.cache.set(addr, { stamp, title: this.title, agentLabel: this.agentLabel, isAgy: this.isAgy, msgs, activity: this.activity });
         if (stick && (grew || force) && (msgs.length || (this.pendingByAddr.get(addr) || []).length)) {
           this.pinBottom(cx);
@@ -444,10 +482,12 @@ export default class Chat extends View {
         this.stamp = hit.stamp;
         this.msgs = hit.msgs;
         this.note = hit.msgs.length ? "" : "群里还没人发言，发一句开场吧~";
+        this.publishFiles(key, hit.msgs);
       } else {
         this.msgs = [];
         this.stamp = "";
         this.note = "正在汇聚全群消息…";
+        this.publishFiles(key, []);
       }
     }
     const myReq = ++this.reqId;
@@ -512,6 +552,7 @@ export default class Chat extends View {
         const grew = msgs.length !== this.msgs.length || switched || reconciled;
         const stick = switched || this.isNearBottom();
         this.stamp = stamp; this.shown = key; this.msgs = msgs; this.note = msgs.length ? "" : "群里还没人发言，发一句开场吧~";
+        this.publishFiles(key, msgs);
         this.cache.set(key, { stamp, title: this.title, agentLabel: this.agentLabel, msgs, activity: this.activity });
         if (stick && (grew || force) && msgs.length) {
           const pinBottom = () => this.scroll.scroll_to_item(this.msgs.length);

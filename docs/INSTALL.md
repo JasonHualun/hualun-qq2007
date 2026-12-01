@@ -45,6 +45,7 @@ Ollama 不在菜单里（它的官方安装要开机密码）：自己去 https:
 - Claude 能不能用由你自己判断，脚本不探测你在哪个地区。
 - 登录、填 Key 都由你自己来：装完脚本会把每家下一步怎么登录列在最后（DeepSeek 直接问你要 Key）。
 - 下载失败（网络不通或超时）时：npm 装的会问你「要改用国内镜像 https://registry.npmmirror.com 重试吗」，你同意才换，只换这一次，不改你的 npm 设置；Gemini 没有可靠的国内镜像，会告诉你失败原因和手动装法。加 `--mirror` 就一开始直接走国内镜像（Claude Code、Codex 改成先走 npm 镜像，Node.js 从 npmmirror 下；`--yes` 时也生效）。
+- **国内网络不用自己加 `--mirror`**：选了 DeepSeek，或者开装前试连官方地址（nodejs.org、registry.npmjs.org，装 Claude Code 时还有 claude.ai）5 秒内连不上，脚本会自动当成 `--mirror`，直接走国内镜像，不用先失败一次。Claude Code 的 npm 包和苹果芯片主程序在 npmmirror 上都有，装完不连 Anthropic 的网址。
 - **Node.js 按需处理**：只有要用 npm 装时才看 Node.js。你电脑上的 `node` / `npm` 版本够（Claude Code 要 22+，Codex 要 16+）就直接用，什么都不装、不提示；没有或太旧，才说明情况并问你要不要帮装。帮装的是 nodejs.org 官方的 Node.js 22 最新版（darwin-arm64，`--mirror` 时从 npmmirror 下，校验值仍尽量用官方的），下载后核对 SHA256，放进 `数据文件夹/tools/`，不动系统、不要管理员密码、不覆盖你原有的 Node；用它装的 AI 工具在 `数据文件夹/tools/npm-global/`，并在 `~/.local/bin` 放一个小启动脚本直接用这份 Node 跑，不改 PATH，你自己的 `node` 照旧。`--yes` 时不帮装 Node.js（`--install-agents` 不加 `--yes` 时照样会问）。
 - **同时勾了 Claude Code 和 DeepSeek**（或者 claude 已经登录了 Claude 订阅）：用并存模式，Key 校验通过后写进 `~/.claude-deepseek/deepseek-key`（权限 600），`claude` 保持原样走 Claude 账号，另加一家「DeepSeek」用 `deepseek-code` 启动（见下面「同时用 Claude 订阅和 DeepSeek」）。只勾 DeepSeek 的，`claude` 整个走 DeepSeek。
 - 所有提问都从键盘（`/dev/tty`）读，所以 `curl … | bash` 这样跑也能回答；没有终端时才读标准输入。
@@ -119,7 +120,7 @@ cd hualun-qq2007
 | `--yes` | 不提问，全按默认（已有配置一律保留；数据放默认位置；没装 Herdr 直接帮装；不弹 AI 工具菜单、不帮装、不装 Node.js） |
 | `--data-dir 路径` | 新装时数据文件夹放这里（默认 `~/hualun-qq2007`）；已经装过的照旧用原位置，这个参数不生效 |
 | `--install-agents 列表` | 不弹菜单，直接帮装这几家，逗号隔开：`claude,deepseek,gemini,codex` |
-| `--mirror` | 帮装时走国内镜像：npm 用 `https://registry.npmmirror.com`，Node.js 用 npmmirror（`--yes` 时也生效）；不加时 `--yes` 下不换源 |
+| `--mirror` | 帮装时走国内镜像：npm 用 `https://registry.npmmirror.com`，Node.js 用 npmmirror（`--yes` 时也生效）；不加时，选了 DeepSeek 或官方地址 5 秒连不上也会自动走镜像 |
 | `--call-name 名字` | 直接指定称呼；已经装过时，用它重新运行就能改称呼（旧的 `profile.json` 先备份）。示例 Bot 人设里的称呼是第一次安装时写进去的，不会跟着改 |
 | `--deepseek` | 接入 DeepSeek（本机没装 Claude Code 会先帮你装） |
 | `--no-deepseek` | 不接 DeepSeek，也不问 |

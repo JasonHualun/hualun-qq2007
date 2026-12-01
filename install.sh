@@ -841,6 +841,18 @@ DS_DONE=0
 if [ -n "$AGENT_PICK" ]; then
   say ""
   say "== 帮你装选中的 AI 工具（登录、填 Key 由你自己来）=="
+  # 国内用户不用懂 --mirror：选了 DeepSeek，或者官方下载地址 5 秒内连不上，就自动走国内镜像（只管 Node.js 和 npm 这两样）
+  if [ "$USE_MIRROR" = 0 ]; then
+    if want_agent deepseek; then
+      USE_MIRROR=1; say "  选了 DeepSeek：Node.js 和 npm 改走国内镜像（npmmirror），国内网络也装得上。"
+    elif want_agent claude || want_agent codex; then
+      if ! curl -fsS -o /dev/null --connect-timeout 5 -m 8 -I https://nodejs.org/dist/ 2>/dev/null \
+         || ! curl -fsS -o /dev/null --connect-timeout 5 -m 8 -I https://registry.npmjs.org/ 2>/dev/null \
+         || { want_agent claude && ! curl -fsS -o /dev/null --connect-timeout 5 -m 8 -I https://claude.ai/install.sh 2>/dev/null; }; then
+        USE_MIRROR=1; say "  官方下载地址 5 秒内连不上：Node.js 和 npm 自动改走国内镜像（npmmirror）。"
+      fi
+    fi
+  fi
   if want_agent claude; then
     _had_claude=0; command -v claude >/dev/null 2>&1 && _had_claude=1
     install_claude_code || true

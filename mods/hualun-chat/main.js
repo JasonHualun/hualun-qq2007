@@ -103,7 +103,7 @@ const ASLEEP = "它睡着了，点一下侧栏「休眠」里的它唤醒再发"
 // hc 报错翻成人话（原文是英文 JSON，不糊屏幕）。
 const hcErr = (raw) => {
   const s = String(raw ?? "");
-  if (/blocked|answer its dialog|refused/i.test(s)) return "它正等你在卡片里拍板，先点卡片（想自己说就点「改口 / 自己说」），点完再点「重试」";
+  if (/blocked|answer its dialog|refused/i.test(s)) return "它正等你在卡片里拍板，先把卡片点完（想自己说就点「改口 / 自己说」），再发";
   if (/not_found|no terminal|exited|finished|not live|lost/i.test(s)) return "这个对话已经关了";
   return "没发出去，去终端看看";
 };
@@ -980,6 +980,7 @@ export default class Chat extends View {
     const attempt = (item.attempt = (item.attempt || 0) + 1);
     item.status = this.working && item.addr === this.addr ? "queued" : "sending";
     item.error = "";
+    item.cardWait = false;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -1003,6 +1004,8 @@ export default class Chat extends View {
         if (item.attempt !== attempt) return;
         // 等了 4 秒前台还是裸 shell：它已经睡了（/exit 了），绝不能把字打进 zsh 当命令执行
         if (lastG && asleepOf(lastG)) throw new Error("__asleep__");
+        // 它正弹着拍板卡等你选：这时打字会被拦下。不算失败、不让点「重试」，转成排队，拍完板自动发（flushWaiting 会在不再 blocked 时发出）
+        if (lastG && stateOf(lastG) === "blocked" && !authBlocked(lastG)) throw new Error("__card__");
         const r = await exec("hc", ["send", ...(authBlocked(lastG) ? ["--force"] : []), item.addr, item.text]);
         if (r.code !== 0) throw new Error(r.stderr || "发送失败");
         if (item.attempt !== attempt) return;
@@ -1055,8 +1058,14 @@ export default class Chat extends View {
           });
         });
       } catch (e) {
-        item.status = "failed";
         const raw = String(e?.message ?? e);
+        if (item.attempt === attempt && (raw === "__card__" || /blocked|answer its dialog|refused/i.test(raw))) {
+          item.status = "waiting";
+          item.cardWait = true;
+          cx.notify();
+          return;
+        }
+        item.status = "failed";
         // 报错一律给人话，原文只放进悬停提示，不糊屏幕上
         item.error = raw === "__asleep__" ? ASLEEP : hcErr(raw);
         item.errRaw = raw === "__asleep__" ? "" : raw.slice(0, 300);
@@ -1393,9 +1402,12 @@ export default class Chat extends View {
         ...pending.map((pm) => {
           const isFailed = pm.status === "failed";
           const isWaiting = pm.status === "waiting";
+          const cardWait = isWaiting && pm.cardWait;
           const statusLabel = isFailed
             ? "发送失败"
-            : isWaiting
+            : cardWait
+              ? "⚡ 先完成上面的拍板卡，拍完自动发"
+              : isWaiting
               ? "排队中（等当前任务完自动发）"
               : pm.status === "sending"
                 ? "发送中…"
@@ -1403,8 +1415,8 @@ export default class Chat extends View {
           return v_flex().gap(4).opacity(isFailed ? 1 : 0.88)
             .child(h_flex().gap(8).items_center()
               .child(div().text_size(12.5).font_semibold().text_color(isFailed ? "#c9382e" : pal.meColor).child(`${CALL} ${pm.t}`))
-              .child(div().text_size(11).text_color(isFailed ? "#c9382e" : "#7d93a8").child(statusLabel))
-              .when(isWaiting, (el) => el.child(div().id(`pm-rush-${pm.id}`).px(6).h(17).flex().items_center().rounded(3).cursor_pointer()
+              .child(div().text_size(11).text_color(isFailed ? "#c9382e" : cardWait ? "#b45309" : "#7d93a8").when(cardWait, (e) => e.font_semibold()).child(statusLabel))
+              .when(isWaiting && !cardWait, (el) => el.child(div().id(`pm-rush-${pm.id}`).px(6).h(17).flex().items_center().rounded(3).cursor_pointer()
                 .border_1().border_color(skc("#4b8bc5")).bg(skc("#f3f9ff")).text_size(10.5).text_color(skc("#175599"))
                 .hover((s) => s.bg(skc("#2475c9")).text_color("#ffffff"))
                 .tooltip("不等当前任务完成，立刻发给 AI 插话")

@@ -19,6 +19,7 @@ The interface, the bundled agent personas and the docs are in Chinese.
 ## Features
 
 - **Buddy list**: each bot is a buddy with a persona, a group, an avatar, a status message and online / away status
+- **My profile card**: click ✎ Edit on your own card to change your nickname, avatar, status message and tags, with an optional 2007-style "Martian script" makeover or a one-click random profile
 - **Chat window**: a QQ 2007-style chat window. Paste or drop images and videos, send emoticons, ⚡ shake the window
 - **QQ groups**: put 2–5 bots in a group. The first one becomes the host who splits the work and sums up. Includes a pinned group task list and @everyone
 - **Decision cards**: when an agent needs your confirmation, buttons pop up under the chat. Click one, or press ⌘1 / ⌘2 / ⌘3

@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""herdr-martian：把文字转成 2007 QQ 非主流火星文（和「我的资料卡」编辑弹窗同一套规则）。
+
+用法：
+  herdr-martian "不要迷恋哥"            # 当昵称转
+  herdr-martian --sig "你说的快乐，我还在等"  # 当签名转（标点换成「丶」）
+  herdr-martian --where                 # 打印 me.json 的完整路径（数据文件夹/me.json）
+
+规则只有一份：mods/hualun-friend/mecard.js 里 MARTIAN-JSON 那段，本命令直接读它。
+"""
+import json
+import os
+import re
+import sys
+
+HOME = os.path.expanduser("~")
+
+
+def rules_path():
+    here = os.path.dirname(os.path.realpath(__file__))
+    for p in (os.path.join(here, "..", "mods", "hualun-friend", "mecard.js"),
+              os.path.join(HOME, ".config", "herdr-app", "mods", "hualun-friend", "mecard.js")):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def load_rules():
+    p = rules_path()
+    if not p:
+        sys.exit("找不到 hualun-friend/mecard.js，先运行安装脚本。")
+    with open(p, encoding="utf-8") as f:
+        m = re.search(r"/\*MARTIAN-JSON\*/(.*?)/\*MARTIAN-END\*/", f.read(), re.S)
+    if not m:
+        sys.exit("mecard.js 里没找到火星文规则。")
+    return json.loads(m.group(1))
+
+
+def text_hash(s):
+    h = 5381
+    for ch in s:
+        h = ((h * 33) ^ ord(ch)) & 0xFFFFFFFF
+    return h
+
+
+def strip_deco(s, deco):
+    a = list(s)
+    while a and a[0] in deco:
+        a.pop(0)
+    while a and a[-1] in deco:
+        a.pop()
+    return "".join(a)
+
+
+def to_martian(text, kind, R):
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    core = strip_deco(raw, set(R["deco"])).strip()
+    if not core:
+        return raw
+    if kind == "sig":
+        br, sep, out = set(R["breaks"]), R["sep"], ""
+        for c in core:
+            if c in br:
+                if out and not out.endswith(sep):
+                    out += sep
+            else:
+                out += c
+        core = out[:-len(sep)] if out.endswith(sep) else out
+    frames = R["sigFrames"] if kind == "sig" else R["frames"]
+    left, right = frames[text_hash(core) % len(frames)]
+    return left + "".join(R["chars"].get(c, c) for c in core) + right
+
+
+def data_dir():
+    d = os.path.join(HOME, ".claude", "herdr-quota")
+    try:
+        with open(os.path.join(HOME, ".config", "herdr-app", "hualun-qq2007.json"), encoding="utf-8") as f:
+            v = json.load(f).get("dataDir")
+        if isinstance(v, str) and v.startswith("~/"):
+            v = HOME + v[1:]
+        if isinstance(v, str) and v.startswith("/"):
+            d = v.rstrip("/") or "/"
+    except Exception:
+        pass
+    return d
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if argv[0] == "--where":
+        print(os.path.join(data_dir(), "me.json"))
+        return 0
+    kind = "name"
+    if argv[0] in ("--sig", "--name"):
+        kind = argv[0][2:]
+        argv = argv[1:]
+    print(to_martian(" ".join(argv), kind, load_rules()))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

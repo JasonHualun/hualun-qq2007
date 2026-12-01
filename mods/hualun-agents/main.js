@@ -24,15 +24,14 @@ try {
   }).catch(() => {});
 } catch {}
 // 「我」的资料卡：读 <数据文件夹>/me.json（可选，字段都可省）：
-// { "group", "modelLabel", "profile"（用 · 分隔的标签）, "sig", "skills", "qzoneUrl", "qzoneLabel" }
-// 文件不存在就只显示称呼；没填 qzoneUrl 就不显示「QQ 空间」按钮。
+// { "name"（卡上昵称）, "avatar", "group", "modelLabel", "profile"（用 · 分隔的标签）, "sig", "skills", "qzoneUrl", "qzoneLabel" }
+// 另有 nameRaw / sigRaw / martian 给编辑弹窗用（原文和「转成火星文」开关）。弹窗在 hualun-friend（mecard.js）。
+// 文件不存在就只显示称呼；没填 qzoneUrl 就不显示「QQ 空间」按钮。保存后弹窗改 shared("hualun.meVer")，这里重读。
 let ME = {};
-try {
-  dread(`me.json`).then((x) => {
-    const j = JSON.parse(x);
-    if (j && typeof j === "object" && !Array.isArray(j)) ME = j;
-  }).catch(() => {});
-} catch {}
+const loadMe = () => dread(`me.json`).then((x) => {
+  try { const j = JSON.parse(x || "{}"); ME = j && typeof j === "object" && !Array.isArray(j) ? j : {}; } catch {}
+}).catch(() => {});
+loadMe();
 const meStr = (k) => (typeof ME[k] === "string" ? ME[k].trim() : "");
 
 // 换皮肤：下面代码里写的是冰蓝配色，显示时按当前皮肤换成对应颜色（皮肤表在 hualun-agents 的 SKINS）
@@ -554,6 +553,30 @@ function progIcon(x, size, color) {
 }
 
 
+// 打开「我的资料卡」编辑弹窗（hualun-friend 的 meCard 模式）。first=true 时标题换成新用户版、按钮是「先跳过」。
+function openMeDialog(first) {
+  const old = shared("hualun.friendOverlay");
+  if (old) closeOverlay(old);
+  const id = openOverlay({ mod: "hualun-friend", kind: "dialog", key: "hualun-friend", width: 440, height: 0.85, props: { meCard: true, first, callName: CALL === "你" ? "" : CALL } });
+  if (id) setShared("hualun.friendOverlay", id);
+}
+
+// 新用户第一次打开：数据文件夹里没有 me.json、也没有 .me-asked 记号，就自动弹一次编辑窗。
+// 弹之前先写记号，所以不管保存、跳过还是直接关掉，以后都不再自动弹（资料卡上的「✎ 编辑」照样能进）。
+async function firstRunMeCard() {
+  try {
+    await DATA_READY;
+    const me = await dread("me.json");
+    if (me !== null && me !== undefined) return;
+    const asked = await dread(".me-asked").catch(() => "x");
+    if (asked !== null && asked !== undefined) return;
+    await dread("profile.json").then((x) => { const v = String(JSON.parse(x || "{}").callName || "").trim(); if (v) { CALL = v; PCALL = v; } }).catch(() => {});
+    const r = await exec("/bin/sh", ["-c", 'mkdir -p "$1" && date > "$1/.me-asked"', "sh", DATA]);
+    if (r.code !== 0) return;
+    openMeDialog(true);
+  } catch {}
+}
+
 export default class Agents extends View {
   init(_props, cx) {
     if (props()?.sortMenu) return;
@@ -569,6 +592,7 @@ export default class Agents extends View {
     }
     this.folded = new Set();
     this.friendGroupOpen = new Map();
+    firstRunMeCard();
     // Each agent's last state and when it changed (ms), kept across restarts.
     try { this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}"); } catch { this.changed = {}; }
     try { this.pendingPins = JSON.parse(localStorage.getItem("pins") ?? "[]"); } catch { this.pendingPins = []; }
@@ -626,6 +650,8 @@ export default class Agents extends View {
     } catch {}
     this.loadFriends(cx);
     cx.timer.every(3000, (cx) => this.loadFriends(cx)); // 别的对话直接改 friends.json 也能马上显示
+    // AI 或手改 me.json 后 10 秒内跟上（内容变了才重画）
+    cx.timer.every(10000, (cx) => { const was = JSON.stringify(ME); loadMe().then(() => { if (JSON.stringify(ME) !== was) cx.notify(); }); });
     gwRefresh(cx); cx.timer.every(10000, (cx) => gwRefresh(cx)); // 用户换了 API 网关，10 秒内跟上
     // 记录已见过的终端地址：有新对话 / 子对话上线时播原版敲门声（knock.wav）
     this.knownTerms = new Set(terminals().map((x) => x.address));
@@ -1484,9 +1510,9 @@ export default class Agents extends View {
     return {
       id: "__me__",
       isMe: true,
-      name: CALL,
+      name: meStr("name") || CALL,
       group: meStr("group"),
-      avatar: "a1",
+      avatar: meStr("avatar") || "a1",
       modelLabel: meStr("modelLabel") || "我",
       profile: meStr("profile"),
       sig: meStr("sig"),
@@ -1567,7 +1593,17 @@ export default class Agents extends View {
             .child(div().text_size(11).text_color("#ffe885").child("☀☀☾★"))
             .child(div().px(5).h(16).flex().items_center().rounded(3).bg("#ffffff33").border_1().border_color("#ffffff55")
               .text_size(9.5).text_color("#ffffff").child(badgeLabel)))
-          .when(Boolean(f.group), (el) => el.child(div().min_w(0).truncate().text_size(10.5).text_color("#dceeff").child(f.group)))))
+          .when(Boolean(f.group), (el) => el.child(div().min_w(0).truncate().text_size(10.5).text_color("#dceeff").child(f.group))))
+        .when(Boolean(f.isMe), (el) => el.child(div().id("qq-me-edit").relative().px(6).h(20).flex().items_center().rounded(3).cursor_pointer()
+          .bg("#ffffff33").border_1().border_color("#ffffff88").text_size(10.5).font_bold().text_color("#ffffff")
+          .hover((s) => s.bg("#ffffff55"))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click(() => {
+            setShared("hualun.cardInside", false);
+            if (overlayId) closeOverlay(overlayId);
+            openMeDialog(false);
+          })
+          .child("✎ 编辑"))))
       .child(v_flex().p(10).gap(8)
         .when(Boolean(meta.sig), (el) => el.child(v_flex().px(8).py(6).gap(2).rounded(5).bg(skc("#ffffff")).border_1().border_color(skc("#c4ddf3"))
           .child(div().text_size(10).font_semibold().text_color(skc("#5b7898")).child("✦ 个性签名"))
@@ -2249,10 +2285,10 @@ export default class Agents extends View {
     const me = this.myProfileData();
     return gloss(h_flex().id("qq-me-card").mx(0).mb(8).px(10).py(9).gap(9).items_center().flex_none().border_b(1).border_color(pal.border).cursor_pointer(), pal.profTop, pal.profBot, 64)
       .on_hover((on, cx) => this.hoverFriendCard(me, 0, on, cx))
-      .child(div().relative().child(avatar("mods/hualun-agents/avatars/a1.png", 40, "#22c55e")))
+      .child(div().relative().child(avatar(avaSrc(me.avatar), 40, "#22c55e")))
       .child(v_flex().relative().flex_1().gap(2).min_w(0)
         .child(h_flex().gap(6).items_center()
-          .child(div().text_size(13.5).font_bold().text_color(skc("#0b2c52")).child(CALL))
+          .child(div().min_w(0).truncate().text_size(13.5).font_bold().text_color(skc("#0b2c52")).child(me.name))
           .child(div().text_size(11).child("☀️☀️🌙⭐"))
           .when(Boolean(me.qzoneUrl), (el) => el.child(div().id("qq-me-qzone").px(4).h(17).flex().items_center().rounded(3).cursor_pointer()
             .bg("#fff6cc").border_1().border_color("#d69d2c").text_size(10).font_bold().text_color("#7a3d00")
@@ -2492,6 +2528,8 @@ export default class Agents extends View {
     dsScan([...agents(), ...all], cx);
     const fver = shared("hualun.friendsVer") ?? 0;
     if (fver && fver !== this.friendsVer) { this.friendsVer = fver; this.loadFriends(cx); }
+    const mver = shared("hualun.meVer") ?? 0;
+    if (mver && mver !== this.meVer) { this.meVer = mver; loadMe().then(() => cx.notify()); }
     this.migratePins(all);
     const shown = focused()?.agent;
     const stale = this.stale(list, now);

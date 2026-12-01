@@ -3,6 +3,7 @@
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { exec, home, props, closeOverlay, readTextFile, pickFolder, pickFiles, setShared, shared, notify } from "herdr";
+import { toMartian, randomProfile, meToForm, formToMe } from "./mecard.js";
 // 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
 // DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
 let DATA = `${home()}/.claude/herdr-quota`;
@@ -94,6 +95,7 @@ export default class FriendDialog extends View {
   init(_p, cx) {
     const p = props() ?? {};
     this.overlay = p.overlay;
+    if (p.meCard) return this.initMe(p, cx);
     this.styleIdx = 0;
     this.baseName = "";
     this.grpStyleIdx = 0;
@@ -237,13 +239,168 @@ export default class FriendDialog extends View {
     });
   }
 
-  pickAvatar(cx) {
+
+  // ===== 「我」的资料卡编辑（props.meCard 打开；first=true 是新用户第一次自动弹）=====
+  initMe(p, cx) {
+    this.meMode = true;
+    this.meFirst = Boolean(p.first);
+    this.error = "";
+    this.saving = false;
+    this.meOld = {};
+    const f = meToForm(null, p.callName || "");
+    this.avatar = f.avatar;
+    this.tags = f.tags;
+    this.martian = f.martian;
+    const watch = (st) => { st.on("change", (_e, cx) => cx.notify()); return st; };
+    this.nameIn = watch(InputState.new({ placeholder: "卡上显示的名字，例：不睡觉的人" }));
+    this.sigIn = watch(InputState.new({ placeholder: "个性签名，例：不要迷恋我，我只是个传说" }));
+    this.skillsIn = InputState.new({ placeholder: "擅长领域，例：剪片、熬夜、讲冷笑话" });
+    this.tagIn = InputState.new({ placeholder: "星座 / MBTI / 城市 / 爱好…" });
+    this.tagIn.on("submit", (_e, cx) => this.addTag(cx));
+    this.qzUrlIn = InputState.new({ placeholder: "QQ 空间网址（可空，https:// 开头）" });
+    this.qzLabelIn = InputState.new({ placeholder: "按钮上的字（可空，默认「★ 我的 QQ 空间」）" });
+    if (f.name) this.nameIn.set_value(f.name);
+    dread("me.json").then((raw) => {
+      if (raw && raw.trim()) {
+        try { const j = JSON.parse(raw); if (j && typeof j === "object" && !Array.isArray(j)) this.meOld = j; } catch { this.meBroken = true; }
+      }
+      this.fillMe(meToForm(this.meOld, p.callName || ""));
+      cx.notify();
+    }).catch(() => {});
+    cx.timer.after(120, () => this.nameIn.focus());
+  }
+
+  fillMe(f) {
+    this.nameIn.set_value(f.name || "");
+    this.sigIn.set_value(f.sig || "");
+    this.skillsIn.set_value(f.skills || "");
+    if (f.qzoneUrl !== undefined) this.qzUrlIn.set_value(f.qzoneUrl || "");
+    if (f.qzoneLabel !== undefined) this.qzLabelIn.set_value(f.qzoneLabel || "");
+    this.avatar = f.avatar || this.avatar;
+    this.tags = [...(f.tags || [])];
+    if (f.martian !== undefined) this.martian = f.martian;
+  }
+
+  addTag(cx) {
+    const v = this.tagIn.value().trim();
+    if (!v) return;
+    v.split(/\s*[·,，、]\s*/).filter(Boolean).forEach((t) => { if (!this.tags.includes(t)) this.tags.push(t); });
+    this.tagIn.set_value("");
+    cx.notify();
+  }
+
+  rollMe(cx) {
+    const r = randomProfile();
+    this.fillMe({ ...r });
+    this.error = "";
+    cx.notify();
+  }
+
+  meForm() {
+    return { name: this.nameIn.value(), sig: this.sigIn.value(), avatar: this.avatar, tags: this.tags, skills: this.skillsIn.value(), qzoneUrl: this.qzUrlIn.value(), qzoneLabel: this.qzLabelIn.value(), martian: this.martian };
+  }
+
+  async writeData(rel, text) {
+    const mk = await exec("mkdir", ["-p", `${DATA}`]);
+    if (mk.code !== 0) throw new Error(mk.stderr || "建目录失败");
+    const file = `${DATA}/${rel}`;
+    const tmp = `${file}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+    const r = await exec("/bin/sh", ["-c", 'printf "%s" "$1" > "$2" && mv "$2" "$3" || { rm -f "$2"; exit 1; }', "sh", text, tmp, file]);
+    if (r.code !== 0) throw new Error((r.stderr || "").trim() || `写入 ${rel} 失败`);
+  }
+
+  saveMe(cx) {
+    if (this.saving) return;
+    if (this.meBroken) { this.error = "me.json 格式坏了，先手动修好再存（不覆盖）"; cx.notify(); return; }
+    const url = this.qzUrlIn.value().trim();
+    if (url && !/^https?:\/\//.test(url)) { this.error = "QQ 空间网址要以 http:// 或 https:// 开头"; cx.notify(); return; }
+    this.saving = true;
+    cx.spawn(async (cx) => {
+      try {
+        await DATA_READY;
+        const me = formToMe(this.meOld, this.meForm());
+        await this.writeData("me.json", JSON.stringify(me, null, 2));
+        setShared("hualun.meVer", Date.now());
+        notify({ title: "资料卡已保存" });
+        this.closeMe();
+      } catch (e) {
+        this.saving = false;
+        this.error = `保存失败：${String(e?.message ?? e).slice(0, 80)}`;
+        cx.notify();
+      }
+    });
+  }
+
+  renderMe() {
+    const label = (txt) => div().text_size(11.5).font_semibold().text_color(skc("#14365a")).child(txt);
+    const box = (st, bd = "#79a7d4") => div().px(6).py(2).bg("#ffffff").border_1().border_color(skc(bd)).rounded(4).child(Input.new(st).w_full().text_size(11.5).text_color("#112233"));
+    const btn = (id, txt, click, hot) => div().id(id).h(26).px(hot ? 16 : 12).flex().items_center().rounded(3).cursor_pointer()
+      .border_1().border_color(hot ? skc("#175599") : skc("#4b8bc5")).bg(hot ? skc("#2475c9") : skc("#ffffff"))
+      .text_size(12).text_color(hot ? "#ffffff" : skc("#14365a")).on_click((_e, cx) => click(cx)).child(txt);
+    const preview = (v, kind) => {
+      const t = v.trim();
+      if (!t || !this.martian) return null;
+      return div().text_size(11).text_color("#9a4a00").child(`预览：${toMartian(t, kind)}`);
+    };
+    const pn = preview(this.nameIn.value(), "name");
+    const ps = preview(this.sigIn.value(), "sig");
+    return v_flex().size_full().bg(skc("#eff7fe")).border_1().border_color(skc("#4b8bc5")).rounded(8).overflow_hidden()
+      .child(h_flex().h(34).px(12).items_center().justify_between().bg(skc("#2f84d4")).border_b(1).border_color(skc("#17579d"))
+        .child(div().text_size(12.5).font_bold().text_color("#ffffff").child(this.meFirst ? "先给自己弄张 QQ 资料卡吧" : "编辑我的资料卡"))
+        .child(div().id("me-x").size(26).flex().items_center().justify_center().rounded(4).cursor_pointer()
+          .text_size(16).font_bold().text_color("#ffffff").hover((s) => s.bg("#ffffff33"))
+          .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.closeMe(); })
+          .on_click(() => this.closeMe()).child("×")))
+      .child(v_flex().id("me-body").flex_1().min_h(0).overflow_y_scrollbar().p(14).gap(10)
+        .child(h_flex().gap(8).items_center()
+          .child(div().id("me-mars").h(24).px(9).flex().items_center().rounded(4).cursor_pointer()
+            .border_1().border_color("#c98a12").bg(this.martian ? "#fff3b8" : "#ffffff").text_size(11.5).font_semibold().text_color("#7a3d00")
+            .tooltip("昵称和签名保存时转成 2007 非主流火星文；原文也会留着")
+            .on_click((_e, cx) => { this.martian = !this.martian; cx.notify(); })
+            .child(this.martian ? "☑ 转成火星文" : "☐ 转成火星文"))
+          .child(div().id("me-roll").h(24).px(9).flex().items_center().rounded(4).cursor_pointer()
+            .border_1().border_color(skc("#7aaed8")).bg(skc("#e6f2ff")).text_size(11.5).font_semibold().text_color(skc("#175599"))
+            .hover((s) => s.bg("#cbe4ff"))
+            .on_click((_e, cx) => this.rollMe(cx)).child("🎲 随机一个")))
+        .child(v_flex().gap(4).child(label("昵称")).child(box(this.nameIn)).when(Boolean(pn), (el) => el.child(pn)))
+        .child(v_flex().gap(4).child(label("个性签名")).child(box(this.sigIn)).when(Boolean(ps), (el) => el.child(ps)))
+        .child(v_flex().gap(5)
+          .child(label("头像（经典 QQ 头像，或用自己的图片）"))
+          .child(h_flex().gap(6).items_center()
+            .child(div().p(1).rounded(4).border_1().border_color(skc("#2475c9")).bg("#ffe899")
+              .child(image(isCustomAva(this.avatar) ? this.avatar : `mods/hualun-agents/avatars/${this.avatar}.png`).size(48)))
+            .child(div().id("me-ava-pick").h(26).px(9).flex().items_center().rounded(4).cursor_pointer()
+              .border_1().border_color(skc("#79a7d4")).bg("#ffffff").text_size(11.5).text_color("#1d4f86")
+              .hover((s) => s.bg(skc("#e8f3ff")))
+              .on_click((_e, cx) => this.pickAvatar(cx, "me-")).child("📁 用自己的图片")))
+          .child(h_flex().flex_wrap().gap(4).children(["a1", ...AVATARS].map((a) => div().id(`me-ava-${a}`).p(1).rounded(4).cursor_pointer().border_1()
+            .border_color(this.avatar === a ? skc("#2475c9") : skc("#b8d4ee")).bg(this.avatar === a ? "#ffe899" : "#ffffff")
+            .on_click((_e, cx) => { this.avatar = a; cx.notify(); })
+            .child(image(`mods/hualun-agents/avatars/${a}.png`).size(24))))))
+        .child(v_flex().gap(5)
+          .child(label("标签（星座、MBTI、城市、爱好…，点 × 删）"))
+          .when(this.tags.length > 0, (el) => el.child(h_flex().flex_wrap().gap(4).children(this.tags.map((t, i) => h_flex().id(`me-tag-${i}`).px(6).h(20).gap(4).items_center().rounded(10)
+            .border_1().border_color(skc("#9cc3e6")).bg(skc("#e8f3ff")).text_size(11).text_color(skc("#175599"))
+            .child(t)
+            .child(div().id(`me-tag-x-${i}`).cursor_pointer().text_color("#c62828").on_click((_e, cx) => { this.tags.splice(i, 1); cx.notify(); }).child("×"))))))
+          .child(h_flex().gap(6).items_center()
+            .child(div().flex_1().child(box(this.tagIn, "#9cc3e6")))
+            .child(btn("me-tag-add", "加上", (cx) => this.addTag(cx)))))
+        .child(v_flex().gap(4).child(label("擅长领域")).child(box(this.skillsIn, "#9cc3e6")))
+        .child(v_flex().gap(4).child(label("QQ 空间（可空）")).child(box(this.qzUrlIn, "#9cc3e6")).child(box(this.qzLabelIn, "#9cc3e6")))
+        .when(Boolean(this.error), (el) => el.child(div().text_size(11.5).text_color("#dc2626").child(this.error))))
+      .child(h_flex().flex_none().px(14).py(10).border_t(1).border_color(skc("#b8d4ee")).justify_end().gap(8).items_center()
+        .child(btn("me-cancel", this.meFirst ? "先跳过" : "取消", () => this.closeMe()))
+        .child(btn("me-save", "保存", (cx) => this.saveMe(cx), true)));
+  }
+
+  pickAvatar(cx, prefix = "") {
     cx.spawn(async (cx) => {
       const got = await pickFiles({ prompt: "选一张图片当头像" }).catch(() => null);
       const src = got?.[0];
       if (!src) return;
       if (!/\.(png|jpe?g|gif|webp|heic|heif|bmp|tiff?)$/i.test(src)) { notify({ title: "头像只能用图片", body: "png、jpg、gif、webp、heic 都行", level: "warning" }); return; }
-      const rel = `${AVA_CUSTOM}/${Date.now()}.png`;
+      const rel = `${AVA_CUSTOM}/${prefix}${Date.now()}.png`;
       const r = await exec("/bin/sh", ["-c", AVA_SH, "sh", src, `${home()}/.config/herdr-app/${rel}`]).catch(() => ({ code: 1 }));
       if (r.code) { notify({ title: "这张图没法当头像", body: "换一张试试", level: "warning" }); return; }
       this.avatar = rel;
@@ -329,6 +486,7 @@ export default class FriendDialog extends View {
   }
 
   render() {
+    if (this.meMode) return this.renderMe();
     const label = (txt) => div().text_size(11.5).font_semibold().text_color(skc("#14365a")).child(txt);
     const chip = (id, txt, on, click) => div().id(id).px(8).h(22).flex().items_center().rounded(3).cursor_pointer()
       .text_size(11.5).border_1().border_color(on ? skc("#175599") : skc("#9cc3e6"))

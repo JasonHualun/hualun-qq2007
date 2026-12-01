@@ -1,0 +1,32 @@
+// 「我的资料卡」纯函数测试：node tests/mecard.test.mjs（不用装任何包）
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const M = await import(path.join(root, "mods/hualun-friend/mecard.js"));
+const py = (args) => execFileSync("python3", [path.join(root, "bin/herdr-martian"), ...args], { encoding: "utf8" }).trim();
+let n = 0; const ok = (name, fn) => { fn(); n++; console.log("✓", name); };
+
+const samples = [["不要迷恋哥，哥只是个排单的传说", "sig"], ["我爱你", "name"], ["小明", "name"], ["你说的快乐，我还在等。", "sig"], ["一个人的天涯", "name"], ["Hello 世界", "name"], ["", "name"]];
+ok("同一输入同一输出", () => { for (const [t, k] of samples) assert.equal(M.toMartian(t, k), M.toMartian(t, k)); });
+ok("常用字替换", () => { const r = M.toMartian("我是你的爱", "name"); for (const c of "偶昰伱の嗳") assert.ok(r.includes(c), r); });
+ok("签名标点换成丶、结尾无多余丶", () => { const r = M.toMartian("你好，世界。", "sig"); assert.ok(r.includes("恏丶世界"), r); assert.ok(!/丶丶/.test(r)); });
+ok("空串返回空", () => assert.equal(M.toMartian("  "), ""));
+ok("已带装饰再转不叠加", () => { const a = M.toMartian("小明"); assert.equal(M.toMartian(a), M.toMartian("尛明")); assert.ok(!a.startsWith(a[0] + a[0]) || a[0] === "★"); });
+ok("JS 和 herdr-martian 结果一致", () => { for (const [t, k] of samples) assert.equal(py(k === "sig" ? ["--sig", t] : [t]), M.toMartian(t, k), t); });
+ok("随机一个：字段齐全、头像合法", () => { for (let i = 0; i < 200; i++) { const r = M.randomProfile(); assert.ok(r.name && r.sig && r.skills); assert.match(r.avatar, /^a([2-9]|[1-9]\d|1[0-2]\d|13[01])$/); assert.equal(r.tags.length, 5); assert.notEqual(r.tags[3], r.tags[4]); } });
+ok("随机一个：可注入随机数，结果可复现", () => { let s = 1; const rng = () => (s = (s * 16807) % 2147483647) / 2147483647; const a = M.randomProfile(rng); s = 1; assert.deepEqual(M.randomProfile(rng), a); });
+ok("me.json 读写来回一致、保留其他字段", () => {
+  const old = { group: "我的分组", modelLabel: "人类", unknown: 1 };
+  const me = M.formToMe(old, { name: "我爱你", sig: "你好，世界", avatar: "a9", tags: ["白羊座", " INTJ ", "白羊座", ""], skills: "剪片", qzoneUrl: "https://x.example", qzoneLabel: "", martian: true });
+  assert.equal(me.group, "我的分组"); assert.equal(me.unknown, 1);
+  assert.equal(me.nameRaw, "我爱你"); assert.equal(me.name, M.toMartian("我爱你", "name"));
+  assert.equal(me.profile, "白羊座 · INTJ"); assert.equal(me.qzoneLabel, undefined);
+  const f = M.meToForm(me, "大哥"); assert.equal(f.name, "我爱你"); assert.equal(f.sig, "你好，世界"); assert.deepEqual(f.tags, ["白羊座", "INTJ"]); assert.equal(f.martian, true);
+});
+ok("关掉火星文保留原文", () => { const me = M.formToMe({}, { name: "我爱你", sig: "好", martian: false }); assert.equal(me.name, "我爱你"); assert.equal(me.martian, false); assert.equal(M.meToForm(me).martian, false); });
+ok("非法空间网址丢弃；旧 me.json 无 raw 字段也能读", () => { assert.equal(M.formToMe({}, { qzoneUrl: "javascript:1" }).qzoneUrl, undefined); assert.equal(M.meToForm({ sig: "老签名" }, "你").sig, "老签名"); assert.equal(M.meToForm(null, "阿强").name, "阿强"); });
+console.log(`全部通过：${n} 项`);
+for (const [t, k] of samples.slice(0, 6)) console.log(`  ${k}: ${t} → ${M.toMartian(t, k)}`);
+for (let i = 0; i < 3; i++) { const r = M.randomProfile(); console.log("  随机:", JSON.stringify({ ...r, nameM: M.toMartian(r.name), sigM: M.toMartian(r.sig, "sig") })); }

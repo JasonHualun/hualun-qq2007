@@ -94,10 +94,15 @@ const bgCount = (g) => Number(/(\d+)\s+shells? still running/i.exec(String(g?.st
 const stateOf = (g) => String(g?.status?.state ?? g?.status ?? "").toLowerCase();
 // 对方前台退回成裸 shell（休眠 /exit 了、或 AI 退出了）：这时再 hc send 会把字打进 zsh 当命令执行。
 const asleepOf = (g) => ["zsh", "bash", "fish", "sh"].includes(String(g?.foreground?.name ?? "").toLowerCase()) && g?.status == null;
-// Claude 报订阅/扣费错（kind=auth）时 Herdr 也标 blocked，但它其实停在输入框、没弹卡片；这时发消息就等于重试，要带 --force 才能发进去。
+// 报错后停回输入框、发消息就等于重试的两种情况，统一放行并带 --force：
+// 1. Claude 报订阅/扣费错：Herdr 标 blocked（kind=auth），但它没弹卡片；不带 --force 会被 hc 拦下。
+// 2. 任何 CLI 自报 error（Gemini 撞配额「Individual quota reached」、执行出错等）：前台还是它自己、停在输入框（2026-12 实测 agy 1.5.21）。
+// 真拍板卡片（blocked 且不是 auth）、睡回裸 shell、已关闭的对话，照旧拦。
 const authBlocked = (g) => stateOf(g) === "blocked" && String(g?.status?.kind ?? "") === "auth";
-const forceIfAuth = async (addr) => {
-  try { return authBlocked(JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout)) ? ["--force"] : []; } catch { return []; }
+const erroredOf = (g) => stateOf(g) === "error" && !["zsh", "bash", "fish", "sh"].includes(String(g?.foreground?.name ?? "").toLowerCase());
+const retryable = (g) => authBlocked(g) || erroredOf(g);
+const forceIfRetry = async (addr) => {
+  try { return retryable(JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout)) ? ["--force"] : []; } catch { return []; }
 };
 const ASLEEP = "它睡着了，点一下侧栏「休眠」里的它唤醒再发";
 // hc 报错翻成人话（原文是英文 JSON，不糊屏幕）。
@@ -128,7 +133,7 @@ async function whyCantSend(addr) {
   } catch { return "这个对话已经关了"; }
   if (g.state && g.state !== "live") return "这个对话已经关了";
   if (asleepOf(g)) return ASLEEP;
-  if (stateOf(g) === "blocked" && !authBlocked(g)) return hcErr("blocked");
+  if (stateOf(g) === "blocked" && !retryable(g)) return hcErr("blocked");
   return null;
 }
 // 划重点：==文字== 去掉等号涂黄色荧光笔；<u>文字</u> 显示真下划线。
@@ -417,22 +422,24 @@ export default class Chat extends View {
         const bot = await this.botNameOf(g);
         if (bot) this.agentLabel = bot;
         const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
+        // 复活出来的对话：会话号写在启动命令里，或侧栏（hualun-agents）贴在终端标签 qq.session 上；交给 talk.py 认准是哪份记录
+        const sessArgs = (kind) => [JSON.stringify([g.foreground?.argv ?? [], g.argv ?? []]), g.labels?.["qq.agent"] === kind ? String(g.labels?.["qq.session"] ?? "") : ""];
         let r;
         if (isAgy) {
           const pid = String(g.foreground?.pid ?? g.pid ?? "");
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
-          r = await exec("python3", [script, "agy", pid, cwd, cms]);
+          r = await exec("python3", [script, "agy", pid, cwd, cms, ...sessArgs("agy")]);
         } else if (isCodex) {
           const pid = String(g.foreground?.pid ?? g.pid ?? "");
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
-          r = await exec("python3", [script, "codex", pid, cwd, cms]);
+          r = await exec("python3", [script, "codex", pid, cwd, cms, ...sessArgs("codex")]);
         } else if (isPi) {
           const pid = String(g.foreground?.pid ?? g.pid ?? "");
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
-          r = await exec("python3", [script, "pi", pid, cwd, cms]);
+          r = await exec("python3", [script, "pi", pid, cwd, cms, ...sessArgs("pi")]);
         } else {
           const sid = g.labels?.["revive.session"];
           if (!sid) { this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "这个对话还没有聊天记录（支持 Claude Code / Gemini(Antigravity) / Codex / Pi 对话），点右上角「终端」看原样。"; this.publishFiles(addr, []); return; }
@@ -467,7 +474,7 @@ export default class Chat extends View {
         const reconciled = this.reconcilePending(addr, msgs);
         // 排队消息自动发：睡着了 / 正等拍板时不发，继续排着
         this.asleep = asleepOf(g);
-        if (!this.working && !this.asleep && st !== "blocked") this.flushWaiting(cx, addr);
+        if (!this.working && !this.asleep && (st !== "blocked" || retryable(g))) this.flushWaiting(cx, addr);
         if (!force && !switched && !reconciled && stamp === this.stamp && addr === this.shown) return;
         const grew = msgs.length !== this.msgs.length || switched || reconciled;
         const stick = switched || this.isNearBottom();
@@ -967,7 +974,7 @@ export default class Chat extends View {
           const gr = await exec("hc", ["get", key, "--json"]);
           const g = JSON.parse(gr.stdout);
           // 睡着了 / 正等拍板时不自动发，继续排着
-          if (!busyOf(g) && !asleepOf(g) && stateOf(g) !== "blocked") this.flushWaiting(cx, key);
+          if (!busyOf(g) && !asleepOf(g) && (stateOf(g) !== "blocked" || retryable(g))) this.flushWaiting(cx, key);
         } catch {}
       });
     }
@@ -1027,8 +1034,9 @@ export default class Chat extends View {
         // 等了 4 秒前台还是裸 shell：它已经睡了（/exit 了），绝不能把字打进 zsh 当命令执行
         if (lastG && asleepOf(lastG)) throw new Error("__asleep__");
         // 它正弹着拍板卡等你选：这时打字会被拦下。不算失败、不让点「重试」，转成排队，拍完板自动发（flushWaiting 会在不再 blocked 时发出）
-        if (lastG && stateOf(lastG) === "blocked" && !authBlocked(lastG)) throw new Error("__card__");
-        const r = await exec("hc", ["send", ...(authBlocked(lastG) ? ["--force"] : []), item.addr, item.text]);
+        if (lastG && stateOf(lastG) === "blocked" && !retryable(lastG)) throw new Error("__card__");
+        const wasError = Boolean(lastG && erroredOf(lastG));
+        const r = await exec("hc", ["send", ...(lastG && retryable(lastG) ? ["--force"] : []), item.addr, item.text]);
         if (r.code !== 0) throw new Error(r.stderr || "发送失败");
         if (item.attempt !== attempt) return;
         if (item.status === "sending") item.status = "queued";
@@ -1044,8 +1052,9 @@ export default class Chat extends View {
               try {
                 const gr = await exec("hc", ["get", item.addr, "--json"]);
                 const g = JSON.parse(gr.stdout);
-                // 只在 idle（字贴进去了但回车被吞）时补敲；等拍板时按回车会替用户选了弹窗默认项
-                if (stateOf(g) === "idle") await exec("hc", ["keys", item.addr, "enter"]);
+                // 只在 idle（字贴进去了但回车被吞）时补敲；等拍板时按回车会替用户选了弹窗默认项。
+                // 停在报错上（没有弹窗）也补一下：回车被吞时它状态不会变，空输入框按回车不会多发东西
+                if (stateOf(g) === "idle" || (wasError && erroredOf(g) && g.status_ms === baseStatusMs)) await exec("hc", ["keys", item.addr, "enter"]);
               } catch {}
             });
           });
@@ -1069,6 +1078,23 @@ export default class Chat extends View {
               if (turnAdvanced || statusAdvanced) {
                 if (item.addr === this.shown) this.load(cx, true);
                 return;
+              }
+              // 发之前它就停在报错上、现在还是报错：多半是收到了、马上又报错（Gemini 额度没恢复时就这样，轮次和状态时间都不动）。
+              // 看一眼屏幕底部有没有这句话：有就说清是「它又报错了」，别误报成「没收到」
+              if (wasError && st === "error") {
+                const head = String(item.text ?? "").replace(/\s+/g, "").slice(0, 12);
+                let seen = false;
+                try { seen = Boolean(head) && String((await exec("hc", ["read", item.addr])).stdout || "").split("\n").slice(-40).join("").replace(/\s+/g, "").includes(head); } catch {}
+                if (seen) {
+                  const q3 = this.pendingByAddr.get(item.queueKey || item.addr) || [];
+                  const s3 = q3.find((p) => p.id === item.id);
+                  if (!s3 || s3.attempt !== attempt || s3.status === "failed") return;
+                  s3.status = "failed";
+                  s3.error = "它收到了，但又报错了（多半额度还没恢复），等它恢复了点「重试」";
+                  s3.errRaw = String(g.status?.msg ?? "").slice(0, 300);
+                  cx.notify();
+                  return;
+                }
               }
             } catch {}
             const q2 = this.pendingByAddr.get(item.queueKey || item.addr) || [];
@@ -1109,10 +1135,10 @@ export default class Chat extends View {
         const waitingCard = "它正弹着选择题卡片等你拍板，先把卡片点完再顺便问";
         try {
           const g = JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout);
-          if (String(g.status?.state ?? "") === "blocked" && !authBlocked(g)) throw new Error(waitingCard);
+          if (String(g.status?.state ?? "") === "blocked" && !retryable(g)) throw new Error(waitingCard);
           if (asleepOf(g)) throw new Error(ASLEEP);
         } catch (e) { if ([waitingCard, ASLEEP].includes(String(e?.message))) throw e; }
-        const r = await exec("hc", ["send", ...(await forceIfAuth(addr)), addr, `/btw ${q}`]);
+        const r = await exec("hc", ["send", ...(await forceIfRetry(addr)), addr, `/btw ${q}`]);
         if (r.code !== 0) throw new Error(/blocked|dialog/.test(`${r.stderr}${r.stdout}`) ? waitingCard : "没发出去，去终端里看看");
         for (let k = 0; k < 120; k++) {
           await new Promise((res) => cx.timer.after(1000, () => res()));
@@ -1194,7 +1220,7 @@ export default class Chat extends View {
             try {
               const why = await whyCantSend(m.addr);
               if (why) { fails.push(`${m.name}：${why}`); continue; }
-              const r = await exec("hc", ["send", ...(await forceIfAuth(m.addr)), m.addr, finalMsg]);
+              const r = await exec("hc", ["send", ...(await forceIfRetry(m.addr)), m.addr, finalMsg]);
               if (r.code === 0) {
                 ok++;
                 if (m.isAgy) {

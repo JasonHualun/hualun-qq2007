@@ -3,6 +3,8 @@
 #   talk.py claude <session_id>            （或兼容旧写法：talk.py <session_id>）
 #   talk.py agy <pid> <cwd> [created_ms]   读取 Antigravity 对话记录 + 标题
 #   talk.py agy-title <pid> <cwd> [created_ms]  只取 Antigravity 自动生成的对话标题
+#   talk.py agy|codex|pi <pid> <cwd> [created_ms] [argv_json] [session]  读记录；启动参数里的会话号 / 侧栏贴的会话号优先
+#   talk.py sid agy|codex|pi <pid> <cwd> [created_ms] [argv_json] [session]  只查这个对话的会话号（侧栏休眠、归档、复活用）
 import json, re, sys, glob, os, sqlite3, subprocess, hashlib, shutil
 from datetime import datetime
 from urllib.parse import unquote
@@ -428,8 +430,9 @@ def first_user_cn(f):
         pass
     return ""
 
-def run_agy(pid, cwd, created_ms=0, title_only=False):
-    cid = find_agy_cid(pid, cwd, created_ms)
+def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
+    # 进程开着的会话优先（agy 里 /new 换了对话也跟得上），找不到再用启动参数 / 侧栏记下的会话号
+    cid = find_agy_cid(pid, cwd, created_ms) or sid
     if not cid:
         return {"stamp": "", "cid": "", "title": "", "msgs": []}
     title = get_agy_title(cid)
@@ -598,8 +601,8 @@ def clean_codex_user(q):
         return "", ""
     return clean_user(s)
 
-def run_codex(pid, cwd, created_ms=0):
-    f = find_codex_file(cwd, created_ms)
+def run_codex(pid, cwd, created_ms=0, sid=""):
+    f = codex_file_of(pid, cwd, created_ms, sid)
     if not f:
         return {"stamp": "", "msgs": [], "activity": ""}
     raw = _codex_read(f)
@@ -702,8 +705,8 @@ def find_pi_file(cwd, created_ms=0):
     # 有开终端时间：取开终端之后最早建的那份（同目录下更晚的是别的 Pi 对话）；没有就取最新的
     return cands[0][1] if start else cands[-1][1]
 
-def run_pi(pid, cwd, created_ms=0):
-    f = find_pi_file(cwd, created_ms)
+def run_pi(pid, cwd, created_ms=0, sid=""):
+    f = pi_file_of(pid, cwd, created_ms, sid)
     if not f:
         return {"stamp": "", "msgs": [], "activity": ""}
     rounds = []
@@ -769,6 +772,140 @@ def run_pi(pid, cwd, created_ms=0):
             ai["text"] = "\n\n".join(ai["text"])
             msgs.append(ai)
     return {"stamp": str(os.path.getmtime(f)), "title": title, "msgs": attach_media(msgs), "activity": tool_label(last_tool)}
+
+# ---------- 会话号：休眠、归档、原地复活都靠它（2026-12 实测 agy 1.5.21 / codex 0.154 / pi 1.7.0） ----------
+# 接回命令：agy [...] --resume <id>、codex [...] resume <id>、pi [...] --session <id>。
+def _flag_val(argv, names):
+    """启动参数里某个带值的参数（--x v 或 --x=v），没有返回空。"""
+    for i, w in enumerate(argv):
+        w = str(w)
+        for n in names:
+            if w == n and i + 1 < len(argv):
+                return str(argv[i + 1])
+            if w.startswith(n + "="):
+                return w[len(n) + 1:]
+    return ""
+
+def _cli_args(kind, argv):
+    """从整条启动命令里切出这个 CLI 自己的参数（跳过外面包的 zsh -lic 之类）。"""
+    for i, w in enumerate(argv or []):
+        if os.path.basename(str(w)) == kind:
+            return [str(x) for x in argv[i + 1:]]
+    return []
+
+def argv_session(kind, argv):
+    """启动参数里直接写着的会话号（复活出来的对话都带着）。argv 可以是一条命令，也可以是几条候选（前台命令、终端启动命令）。"""
+    if argv and all(isinstance(x, list) for x in argv):
+        for one in argv:
+            v = argv_session(kind, one)
+            if v:
+                return v
+        return ""
+    a = _cli_args(kind, argv)
+    if kind == "agy":
+        v = _flag_val(a, ["--resume", "--conversation", "-r"])
+    elif kind == "codex":
+        v = ""
+        if "resume" in a:
+            rest = a[a.index("resume") + 1:]
+            k = 0
+            while k < len(rest):
+                w = rest[k]
+                if w in ("-c", "--config", "-m", "--model", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",
+                         "-C", "--cd", "-i", "--image", "--enable", "--disable", "--add-dir", "--local-provider"):
+                    k += 2
+                    continue
+                if not w.startswith("-"):
+                    v = w
+                    break
+                k += 1
+    elif kind == "pi":
+        v = _flag_val(a, ["--session", "--session-id"])
+        if "/" in v:  # 给的是会话文件路径：取文件名里的会话号
+            m = UUID_RE.search(os.path.basename(v))
+            v = m.group(0) if m else ""
+    else:
+        v = ""
+    return v if UUID_RE.fullmatch(v or "") else ""
+
+def pid_start_ms(pid):
+    """进程启动时间（毫秒）：同一个终端里重开过 CLI 时，比终端创建时间更准。"""
+    if not (pid and str(pid).isdigit()):
+        return 0
+    try:
+        out = subprocess.check_output(["ps", "-o", "etime=", "-p", str(pid)], text=True, timeout=3).strip()
+        d, _, hms = out.rpartition("-")
+        parts = [int(x) for x in hms.split(":")]
+        while len(parts) < 3:
+            parts.insert(0, 0)
+        secs = (int(d) if d else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+        return int((datetime.now().timestamp() - secs) * 1000)
+    except Exception:
+        return 0
+
+def _open_files(pid, needle):
+    if not (pid and str(pid).isdigit()):
+        return []
+    try:
+        out = subprocess.check_output(["lsof", "-Fn", "-p", str(pid)], stderr=subprocess.DEVNULL, text=True, timeout=3)
+    except Exception:
+        return []
+    return [l[1:] for l in out.splitlines() if l.startswith("n") and needle in l]
+
+def codex_file_by_id(sid):
+    if not UUID_RE.fullmatch(sid or ""):
+        return ""
+    fs = glob.glob(os.path.join(codex_sessions_root(), "*", "*", "*", f"rollout-*{sid}.jsonl*"))
+    return max(fs, key=os.path.getmtime) if fs else ""
+
+def codex_file_of(pid, cwd, created_ms=0, sid=""):
+    # Codex 开着时一直占着自己的记录文件：按进程号找最准；其次会话号；最后按目录 + 时间猜
+    for p in _open_files(pid, "/.codex/sessions/"):
+        if "rollout-" in os.path.basename(p):
+            return p
+    return codex_file_by_id(sid) or find_codex_file(cwd, pid_start_ms(pid) or created_ms)
+
+def pi_file_by_id(sid):
+    if not UUID_RE.fullmatch(sid or ""):
+        return ""
+    fs = glob.glob(os.path.join(pi_sessions_root(), "*", f"*_{sid}.jsonl"))
+    return max(fs, key=os.path.getmtime) if fs else ""
+
+def pi_file_of(pid, cwd, created_ms=0, sid=""):
+    # Pi 不一直占着记录文件，还会改写自己的进程名（ps 里看不到 --session）：
+    # 先找这个进程启动后新建的会话（新对话）；没有就是接回的老会话，用启动参数 / 侧栏记下的会话号
+    start = pid_start_ms(pid)
+    return (find_pi_file(cwd, start) if start else "") or pi_file_by_id(sid) or ("" if start else find_pi_file(cwd, created_ms))
+
+def session_of(kind, pid, cwd, created_ms=0, argv=None, hint=""):
+    """这个对话现在的会话号；还没有（比如 Gemini 新对话一句话都没说）返回空。hint：侧栏上次记下的会话号。"""
+    # 侧栏贴的标签比开终端时的命令新（原地复活、对话里换过会话），先认标签
+    sid = hint or argv_session(kind, argv or [])
+    if kind == "agy":
+        return find_agy_cid(pid, cwd, created_ms) or sid
+    if kind == "codex":
+        f = codex_file_of(pid, cwd, created_ms, sid)
+        if not f:
+            return ""
+        got = str(_codex_meta(f).get("id") or "")
+        if UUID_RE.fullmatch(got):
+            return got
+        m = UUID_RE.search(os.path.basename(f))
+        return m.group(0) if m else ""
+    if kind == "pi":
+        f = pi_file_of(pid, cwd, created_ms, sid)
+        if not f:
+            return ""
+        try:
+            with open(f, encoding="utf-8") as fh:
+                got = str(json.loads(fh.readline() or "{}").get("id") or "")
+        except Exception:
+            got = ""
+        if UUID_RE.fullmatch(got):
+            return got
+        m = UUID_RE.search(os.path.basename(f))
+        return m.group(0) if m else ""
+    return ""
 
 GROUP_COLORS = ["#0b5cb8", "#7c3aed", "#b45309", "#0f766e", "#be185d", "#4338ca"]
 
@@ -862,28 +999,35 @@ def main():
         print(json.dumps({"stamp": "", "msgs": []}))
         return
     mode = args[0]
+
+    def tail(a):
+        """<pid> <cwd> [created_ms] [argv_json] [session]"""
+        pid = a[0] if len(a) > 0 else ""
+        cwd = a[1] if len(a) > 1 else ""
+        cms = int(a[2]) if len(a) > 2 and a[2].isdigit() else 0
+        try:
+            argv = json.loads(a[3]) if len(a) > 3 and a[3] else []
+        except Exception:
+            argv = []
+        hint = a[4] if len(a) > 4 and UUID_RE.fullmatch(a[4] or "") else ""
+        return pid, cwd, cms, argv if isinstance(argv, list) else [], hint
+
     if mode == "claude":
         res = run_claude(args[1] if len(args) > 1 else "")
-    elif mode == "agy":
-        pid = args[1] if len(args) > 1 else ""
-        cwd = args[2] if len(args) > 2 else ""
-        cms = int(args[3]) if len(args) > 3 and args[3].isdigit() else 0
-        res = run_agy(pid, cwd, cms, title_only=False)
-    elif mode == "agy-title":
-        pid = args[1] if len(args) > 1 else ""
-        cwd = args[2] if len(args) > 2 else ""
-        cms = int(args[3]) if len(args) > 3 and args[3].isdigit() else 0
-        res = run_agy(pid, cwd, cms, title_only=True)
-    elif mode == "codex":
-        pid = args[1] if len(args) > 1 else ""
-        cwd = args[2] if len(args) > 2 else ""
-        cms = int(args[3]) if len(args) > 3 and args[3].isdigit() else 0
-        res = run_codex(pid, cwd, cms)
-    elif mode == "pi":
-        pid = args[1] if len(args) > 1 else ""
-        cwd = args[2] if len(args) > 2 else ""
-        cms = int(args[3]) if len(args) > 3 and args[3].isdigit() else 0
-        res = run_pi(pid, cwd, cms)
+    elif mode in ("agy", "agy-title", "codex", "pi"):
+        kind = "agy" if mode == "agy-title" else mode
+        pid, cwd, cms, argv, hint = tail(args[1:])
+        sid = hint or argv_session(kind, argv)
+        if kind == "agy":
+            res = run_agy(pid, cwd, cms, title_only=(mode == "agy-title"), sid=sid)
+        elif kind == "codex":
+            res = run_codex(pid, cwd, cms, sid)
+        else:
+            res = run_pi(pid, cwd, cms, sid)
+    elif mode == "sid":
+        kind = args[1] if len(args) > 1 else ""
+        pid, cwd, cms, argv, hint = tail(args[2:])
+        res = {"session": session_of(kind, pid, cwd, cms, argv, hint) if kind in ("agy", "codex", "pi") else ""}
     elif mode == "group":
         res = run_group(args[1] if len(args) > 1 else "[]")
     else:

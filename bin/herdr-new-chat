@@ -164,6 +164,9 @@ def build_launch_argv(pv, submodel=None, level=None, persona=""):
             argv += ["--model", m]
         if lv:
             argv += ["--thinking", lv]
+        # 开的时候就定好会话号（Pi 改写进程名、按时间猜会认错）：侧栏休眠、归档、复活都靠它
+        import uuid
+        argv += ["--session-id", str(uuid.uuid4())]
         full_prompt = "\n\n".join(x for x in (persona, HERDR_CHAT_STYLE) if x)
         if full_prompt:
             import hashlib

@@ -133,6 +133,8 @@ function buildLaunchArgv(cfg, providerId, submodel, level, persona = "") {
     const argv = ["pi"];
     if (m) argv.push("--model", m);
     if (lv) argv.push("--thinking", lv);
+    // 开的时候就定好会话号：Pi 会改写自己的进程名、不一直占着记录文件，同一文件夹里同时开几个 Pi 时按时间猜会认错；休眠、归档、复活都靠它
+    argv.push("--session-id", uuid4());
     const fullPrompt = [persona, chatStyle()].filter(Boolean).join("\n\n");
     if (fullPrompt) {
       const path = `${DATA}/personas/${hash53(fullPrompt)}.md`;
@@ -175,6 +177,89 @@ function hash53(str) {
   h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+}
+
+const uuid4 = () => "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+  const r = Math.floor(Math.random() * 16);
+  return (c === "x" ? r : (r & 3) | 8).toString(16);
+});
+
+// ── 四家 CLI 的休眠 / 归档 / 原地复活（2026-12 实测：claude 与 deepseek-code、agy 1.5.21、codex 0.154、pi 1.7.0）──
+// Claude（含 DeepSeek）：会话号由 Revive 的会话钩子贴在终端标签 revive.session / revive.flags 上，照旧。
+// Gemini / Codex / Pi：没有钩子，侧栏每半分钟用 talk.py sid 查一次（进程开着的记录文件、启动参数、开终端时间），
+// 贴到终端标签 qq.agent / qq.session / qq.flags / qq.cwd / qq.pid 上；程序退了标签还在，休眠和归档靠它。
+//   退出：/exit（claude、agy）、/quit（codex、pi）
+//   接回：claude|deepseek-code [...] --resume <id>；agy [...] --resume <id>；codex [...] resume <id>；pi [...] --session <id>
+const CLI_KINDS = {
+  claude: { bin: "claude", exit: "/exit", resume: (id) => ["--resume", id] },
+  ds: { bin: "deepseek-code", exit: "/exit", resume: (id) => ["--resume", id] },
+  agy: { bin: "agy", exit: "/exit", resume: (id) => ["--resume", id],
+    vals: ["--model", "--agent", "--effort", "--mode", "--add-dir", "--settings", "--project"], bools: ["--dangerously-skip-permissions", "--sandbox"] },
+  codex: { bin: "codex", exit: "/quit", resume: (id) => ["resume", id],
+    vals: ["-m", "--model", "-c", "--config", "-s", "--sandbox", "-a", "--ask-for-approval", "-p", "--profile", "--enable", "--disable", "--add-dir"],
+    bools: ["--yolo", "--dangerously-bypass-approvals-and-sandbox", "--full-auto", "--search", "--no-daemon"] },
+  pi: { bin: "pi", exit: "/quit", resume: (id) => ["--session", id],
+    vals: ["--model", "--provider", "--thinking", "--append-system-prompt", "--system-prompt", "--tools", "--models"], bools: [] },
+};
+const TALK = () => `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHELLS = ["zsh", "bash", "fish", "sh"];
+// 一条启动命令是哪家 CLI（跳过外面包的 /bin/zsh -lic …）；认不出返回 null
+function cliKindOf(argv) {
+  for (const w of argv ?? []) {
+    const b = String(w).split("/").pop();
+    if (b === "deepseek-code") return "ds";
+    if (b === "claude" || b === "agy" || b === "codex" || b === "pi") return b;
+  }
+  return null;
+}
+// hc get 出来的终端现在 / 原来跑的是哪家：前台还开着就看前台，退回 shell 了就看开终端时的命令
+function kindOfTerm(g) {
+  const k = cliKindOf(g?.foreground?.argv) ?? cliKindOf(g?.argv);
+  if (k === "claude" && [...(g?.argv ?? []), ...(g?.foreground?.argv ?? [])].some((w) => /(^|\/)deepseek-code$/.test(String(w)))) return "ds";
+  return k;
+}
+// 只留接回时要带的参数（模型、思考等级、人设文件、权限），会话号、提示词这些都不带
+function carryFlags(kind, argv) {
+  const spec = CLI_KINDS[kind];
+  if (!spec?.vals) return [];
+  const a = argv ?? [];
+  const i0 = a.findIndex((w) => String(w).split("/").pop() === spec.bin);
+  const out = [];
+  for (let i = i0 + 1; i0 >= 0 && i < a.length; i++) {
+    const w = String(a[i]);
+    const eq = w.indexOf("=");
+    if (w.startsWith("--") && eq > 0 && spec.vals.includes(w.slice(0, eq))) out.push(w);
+    else if (spec.vals.includes(w) && i + 1 < a.length) out.push(w, String(a[++i]));
+    else if (spec.bools.includes(w)) out.push(w);
+  }
+  return out;
+}
+// 正在跑的这家要带的参数：先看前台命令；Pi 会把自己的进程名改成光秃秃的「pi」，就看开终端时的命令
+function flagsOfTerm(kind, g) {
+  const fg = carryFlags(kind, g?.foreground?.argv);
+  return fg.length || cliKindOf(g?.argv) !== kind ? fg : carryFlags(kind, g?.argv);
+}
+// 从终端标签读出能接回的记录：{ agent, session, flags, cwd, ds }；没有会话号返回 null
+function recOfLabels(k) {
+  const L = k?.labels ?? {};
+  const kind = cliKindOf(k?.argv);
+  const parse = (x) => { try { const v = JSON.parse(x ?? "[]"); return Array.isArray(v) ? v.map(String) : []; } catch { return []; } };
+  const rev = L["revive.agent"] === "claude" && L["revive.session"] ? L["revive.session"] : null;
+  const own = CLI_KINDS[L["qq.agent"]]?.vals && UUID.test(L["qq.session"] ?? "") ? L["qq.session"] : null;
+  // 两套标签都有（同一个终端先后跑过 Claude 和别家）：按开终端时的命令选
+  if (rev && !(own && kind === L["qq.agent"])) {
+    const ds = [...(k.argv ?? []), ...(k.foreground?.argv ?? [])].some((w) => /(^|\/)deepseek-code$/.test(String(w)));
+    return { agent: ds ? "ds" : "claude", session: rev, flags: parse(L["revive.flags"]), cwd: L["revive.cwd"] ?? k.cwd, ds: ds || undefined };
+  }
+  if (own) return { agent: L["qq.agent"], session: own, flags: parse(L["qq.flags"]), cwd: L["qq.cwd"] || k.cwd };
+  return null;
+}
+// 接回命令：老记录没有 agent 字段的都是 Claude / DeepSeek
+function resumeArgv(z) {
+  const kind = CLI_KINDS[z.agent] ? z.agent : z.ds ? "ds" : "claude";
+  const spec = CLI_KINDS[kind];
+  return [spec.bin, ...(z.flags ?? []), ...(z.session ? spec.resume(z.session) : [])];
 }
 
 // 启动前先把人设文件落盘（同内容同文件名，已存在就不用再写）
@@ -743,7 +828,7 @@ export default class Agents extends View {
     this.prev = new Map();
     this.scan(cx);
     cx.timer.every(20000, (cx) => this.scan(cx));
-    // 闲置休眠：Claude 对话空闲超过 2 小时，记下会话号后退出（省内存），侧栏「休眠」里一点就接着聊。
+    // 闲置休眠：对话（Claude / DeepSeek / Gemini / Codex / Pi）空闲超过 2 小时，记下会话号后退出（省内存），侧栏「休眠」里一点就接着聊。
     this.cx0 = cx;
     Object.defineProperty(this, "sleepFile", { get: () => `${DATA}/sleep.json` });
     this.sleeping = [];
@@ -775,10 +860,10 @@ export default class Agents extends View {
       const all = terminals();
       for (const k of all) {
         const L = k.labels ?? {};
-        if (k.state !== "live" || k.parent || L["revive.agent"] !== "claude" || !L["revive.session"]) continue;
-        let flags = []; try { flags = JSON.parse(L["revive.flags"] ?? "[]"); } catch {}
+        const rec = k.state === "live" && !k.parent ? recOfLabels(k) : null;
+        if (!rec) continue;
         const tb = spaces().flatMap((x) => x.tabs.map((tb) => ({ tb, sp: x }))).find((x) => x.tb.id === L["herdr.tab"]);
-        now.set(k.address, { address: k.address, tab: L["herdr.tab"], session: L["revive.session"], cwd: L["revive.cwd"] ?? k.cwd, flags,
+        now.set(k.address, { address: k.address, tab: L["herdr.tab"], ...rec,
           title: (tb?.tb.named ? tb.tb.name : String(k.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "关掉的对话",
           space: tb?.sp.name, space_id: tb?.sp.id, exited: true });
       }
@@ -794,6 +879,9 @@ export default class Agents extends View {
       this.liveRec = now;
     });
     cx.timer.every(5 * 60000, (cx) => this.sleepIdle(cx));
+    // Gemini / Codex / Pi 没有会话钩子：每半分钟查一次会话号贴到终端标签上（见 CLI_KINDS 上面的说明）
+    cx.timer.every(30000, () => this.bindSessions());
+    cx.timer.after(3000, () => this.bindSessions());
     // 工作台（git worktree）兜底巡检：已合并的自动收拾；没合并、没人在用、超过 1 天的在侧栏挂一条黄条
     const wtCheck = () => exec(`${home()}/.local/bin/herdr-worktree-check`, [], { timeout: 120000 }).then((r) => {
       let d; try { d = JSON.parse(r.stdout); } catch { return; }
@@ -877,21 +965,18 @@ export default class Agents extends View {
             if (disk.some((z) => z.address === k.address)) { this.reaping.delete(k.address); return; }
           } catch {}
           const fg = String(g.foreground?.name ?? "").toLowerCase();
-          const wasAi = (g.argv ?? []).some((x) => x === "claude" || x === "agy" || x === "deepseek-code");
+          const wasAi = Boolean(cliKindOf(g.argv));
           const oldEnough = Date.now() - (g.created_ms ?? Date.now()) > 10000;
           if (!wasAi || !oldEnough || !["zsh", "bash", "fish"].includes(fg) || g.status != null) {
             this.reaping.delete(k.address);
             return;
           }
           const sp = spaces().find((s) => s.tabs.some((tb) => tb.id === p.tab));
-          // 分不清是正常 /exit 还是崩了：Claude 有会话号的，关标签前先放进「休眠」区，点一下还能接着聊，不会凭空消失。
-          const sid = g.labels?.["revive.session"];
-          const wasDS = (g.argv ?? []).some((w) => /(^|\/)deepseek-code$/.test(String(w)));
-          if (sid && ((g.argv ?? []).includes("claude") || wasDS) && !this.sleeping.some((z) => z.session === sid)) {
+          // 分不清是正常退出还是崩了：有会话号的（四家都算），关标签前先放进「休眠」区，点一下还能接着聊，不会凭空消失。
+          const rec = recOfLabels(g);
+          if (rec && !this.sleeping.some((z) => z.session === rec.session)) {
             const tb = sp?.tabs.find((x) => x.id === p.tab);
-            this.sleeping.push({ address: k.address, tab: p.tab, session: sid, cwd: g.labels["revive.cwd"] ?? g.cwd,
-              ds: wasDS || undefined,
-              flags: (() => { try { return JSON.parse(g.labels["revive.flags"] ?? "[]"); } catch { return []; } })(),
+            this.sleeping.push({ address: k.address, tab: p.tab, ...rec,
               title: (tb?.named ? tb.name : String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "已退出的对话",
               space: sp?.name, space_id: sp?.id, at: Date.now(), exited: true });
             this.saveSleep();
@@ -2171,6 +2256,39 @@ export default class Agents extends View {
     this.saveArchive();
   }
 
+  // Gemini / Codex / Pi：查出会话号贴到终端标签上（qq.*），程序退了也留着，休眠、归档、复活都读它
+  bindSessions() {
+    if (this.binding) return;
+    this.binding = true;
+    (async () => {
+      for (const k of terminals()) {
+        if (k.state !== "live" || String(k.address).includes("/")) continue;
+        const L = k.labels ?? {};
+        // 开终端的命令是这三家之一，或者 Herdr 认出它正跑着这三家（在普通 shell 里手动敲的）
+        const hint = `${k.program?.key ?? ""} ${k.program?.name ?? ""} ${k.report?.app ?? ""}`;
+        if (!CLI_KINDS[cliKindOf(k.argv)]?.vals && !/antigravity|\bagy\b|codex|\bpi\b/i.test(hint)) continue;
+        let g;
+        try { g = JSON.parse((await exec("hc", ["get", k.address, "--json"])).stdout); } catch { continue; }
+        const kind = cliKindOf(g.foreground?.argv);
+        if (!CLI_KINDS[kind]?.vals) continue;   // 已经退回 shell：标签留着不动
+        const pid = String(g.foreground?.pid ?? "");
+        const known = L["qq.agent"] === kind && UUID.test(L["qq.session"] ?? "") ? L["qq.session"] : "";
+        // 每轮都查：Codex、Gemini 按进程开着的文件查，对话里 /new 换了也跟得上；Pi 先找这个进程新建的会话，没有才认上次记下的
+        let sid = "";
+        try {
+          const r = await exec("python3", [TALK(), "sid", kind, pid, String(g.foreground?.cwd ?? g.cwd ?? ""), String(g.created_ms ?? 0),
+            JSON.stringify([g.foreground?.argv ?? [], g.argv ?? []]), known], { timeout: 15000 });
+          sid = String(JSON.parse(r.stdout).session ?? "");
+        } catch {}
+        if (!UUID.test(sid)) continue;   // 还没聊过（Gemini 新对话一句话没说时就没有）：下次再查
+        const flags = JSON.stringify(flagsOfTerm(kind, g));
+        const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
+        if (sid === L["qq.session"] && L["qq.agent"] === kind && L["qq.pid"] === pid && L["qq.flags"] === flags && L["qq.cwd"] === cwd) continue;
+        await exec("hc", ["label", k.address, `qq.agent=${kind}`, `qq.session=${sid}`, `qq.flags=${flags}`, `qq.cwd=${cwd}`, `qq.pid=${pid}`]).catch(() => {});
+      }
+    })().finally(() => { this.binding = false; });
+  }
+
   sleepIdle(cx) {
     if (!this.sleepReady) return;   // 清单还没读完，不动（防止覆盖）
     const IDLE = 2 * 3600e3;
@@ -2180,18 +2298,25 @@ export default class Agents extends View {
     cx.spawn(async (cx) => {
       try {
       for (const a of agents()) {
-        if (!/claude/i.test(a.program?.key ?? "") || !["idle", "done"].includes(a.status)) continue;
+        if (!["idle", "done"].includes(a.status)) continue;
         // 「正在看」包括聊天视图里开着的那个（聊天视图里 focused().terminal 是空的）
         if (viewingAddrs().has(a.address) || a.pinned || kids.has(a.address) || a.address.includes("/")) continue;
         if (this.sleeping.some((z) => z.address === a.address)) continue;
         let g;
         try { g = JSON.parse((await exec("hc", ["get", a.address, "--json"])).stdout); } catch { continue; }
-        const sid = g.turn ? g.labels?.["revive.session"] : null;
+        // 前台得是四家 CLI 之一（Ollama 之类认不出的不动）
+        const kind = cliKindOf(g.foreground?.argv) ? kindOfTerm(g) : null;
+        if (!kind) continue;
+        const rec = recOfLabels(g);
+        const sid = (g.turn && rec?.agent === kind && rec.session) || null;
         if ((!sid && g.turn) || !g.status_ms || Date.now() - g.status_ms < IDLE || !["idle", "done"].includes(g.status?.state ?? g.status)) continue;
         const tb = spaces().flatMap((x) => x.tabs).find((x) => x.id === a.tab);
-        this.sleeping.push({ address: a.address, tab: a.tab, session: sid, cwd: g.labels["revive.cwd"] ?? g.cwd,
-          ds: (g.argv ?? []).some((w) => /(^|\/)deepseek-code$/.test(String(w))) || undefined,
-          flags: JSON.parse(g.labels["revive.flags"] ?? "[]"), title: (tb?.named ? tb.name : String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "新对话", space: a.space_name, space_id: a.space, at: Date.now() });
+        // 一句话都没聊过的：没有会话号，醒来就按原来的参数开个新的
+        const flags = rec?.agent === kind ? rec.flags : kind === "claude" || kind === "ds"
+          ? (() => { try { return JSON.parse(g.labels?.["revive.flags"] ?? "[]"); } catch { return []; } })() : flagsOfTerm(kind, g);
+        this.sleeping.push({ address: a.address, tab: a.tab, agent: kind, session: sid, cwd: (rec?.agent === kind && rec.cwd) || g.labels?.["revive.cwd"] || g.cwd,
+          ds: kind === "ds" || undefined,
+          flags, title: (tb?.named ? tb.name : String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "新对话", space: a.space_name, space_id: a.space, at: Date.now() });
         this.saveSleep();
         // 发 /exit 前再确认一次：这几秒里它要是刚开始干活（比如收到子对话回报）就不发，免得 /exit 排队把刚干完的活关掉。
         // hc 的 --if 只认 idle/working，「done」也算空闲，所以这里自己现查。
@@ -2200,7 +2325,7 @@ export default class Agents extends View {
           const g2 = JSON.parse((await exec("hc", ["get", a.address, "--json"])).stdout);
           const st2 = String(g2.status?.state ?? g2.status ?? "").toLowerCase();
           if (["idle", "done"].includes(st2) && !viewingAddrs().has(a.address)) {
-            const r = await exec("hc", ["send", a.address, "/exit"]);
+            const r = await exec("hc", ["send", a.address, CLI_KINDS[kind].exit]);
             ok = r.code === 0;
           }
         } catch {}
@@ -2219,21 +2344,42 @@ export default class Agents extends View {
   wake(z, cx) {
     this.expectNew();
     this.waking.set(z.address, Date.now());
-    // DeepSeek 对话要用 deepseek-code 接回，不然会悄悄换成正牌 Claude（会话也在另一套配置目录里，接不上）
-    const argv = [z.ds ? "deepseek-code" : "claude", ...(z.flags ?? []), ...(z.session ? ["--resume", z.session] : [])];
+    // 按原来那家 CLI 接回（见 CLI_KINDS）。DeepSeek 对话要用 deepseek-code 接回，不然会悄悄换成正牌 Claude（会话也在另一套配置目录里，接不上）
+    const argv = resumeArgv(z);
+    const newTab = () => run("tab.new", { space: spaces().some((x) => x.id === z.space_id) ? z.space_id : undefined, folder: z.cwd, argv, name: z.title });
     const live = terminals().find((k) => k.address === z.address && k.state === "live");
-    if (live) { exec("hc", ["send", z.address, argv.map((w) => (/^[\w./=-]+$/.test(w) ? w : `'${w.replace(/'/g, "'\\''")}'`)).join(" ")]); run("pane.focus", { terminal: z.address }); }
-    else run("tab.new", { space: spaces().some((x) => x.id === z.space_id) ? z.space_id : undefined, folder: z.cwd, argv, name: z.title });
+    if (live) {
+      // 原地接回前确认它真停在 shell 提示符上：要是那个终端里又跑着别的程序，命令会被当成消息打进去，那就另开一个标签
+      exec("hc", ["get", z.address, "--json"]).then((gr) => JSON.parse(gr.stdout)).catch(() => null).then((g) => {
+        if (g && SHELLS.includes(String(g.foreground?.name ?? "").toLowerCase()) && g.status == null) {
+          exec("hc", ["send", z.address, argv.map((w) => (/^[\w./=-]+$/.test(w) ? w : `'${w.replace(/'/g, "'\\''")}'`)).join(" ")]);
+          run("pane.focus", { terminal: z.address });
+        } else newTab();
+      });
+    } else newTab();
     this.sleeping = this.sleeping.filter((x) => x !== z);
     this.saveSleep();
     if (this.archived.some((x) => x.session && x.session === z.session)) { this.archived = this.archived.filter((x) => x.session !== z.session); this.saveArchive(); }
     cx.notify();
   }
 
-  // 休眠对话的最后一来一回：从 Claude 的对话记录里读，不用唤醒就知道聊到哪。
+  // 休眠对话的最后一来一回：从对话记录里读，不用唤醒就知道聊到哪。Gemini / Codex / Pi 借聊天窗的 talk.py 按会话号读。
   peekSleep(z, cx) {
     if (z.peeked || !z.session) { z.peeked = true; return; }
     z.peeked = true;
+    if (CLI_KINDS[z.agent]?.vals) {
+      cx.spawn(async (cx) => {
+        try {
+          const msgs = JSON.parse((await exec("python3", [TALK(), z.agent, "", "", "0", "[]", z.session])).stdout).msgs ?? [];
+          const last = (who) => [...msgs].reverse().find((m) => m.who === who && String(m.text ?? "").trim());
+          const one = (m) => String(m?.text ?? "").replace(/\s+/g, " ").trim();
+          z.reply = one(last("ai")) || z.reply;
+          z.ask = one(last("me")) || z.ask;
+        } catch {}
+        cx.notify();
+      });
+      return;
+    }
     cx.spawn(async (cx) => {
       try {
         const r = await exec("/bin/sh", ["-c", 'tail -n 300 "$(ls "$HOME"/$2/projects/*/"$1".jsonl 2>/dev/null | head -1)"', "sh", z.session, z.ds ? ".claude-deepseek" : ".claude"]);
@@ -2253,8 +2399,8 @@ export default class Agents extends View {
   }
 
   visibleSleeping() {
-    // 已经醒着的（地址上又跑着 Claude）自动移出休眠区。
-    const awake = new Set(agents().filter((a) => /claude/i.test(a.program?.key ?? "")).map((a) => a.address));
+    // 已经醒着的（地址上又跑着 AI：会报状态的才在 agents() 里，退回 shell 的不在）自动移出休眠区。
+    const awake = new Set(agents().map((a) => a.address));
     // 刚放进休眠的 3 分钟内不算「醒着」：/exit 要一两秒才生效，这期间它还显示在跑 Claude，以前会被当成醒了踢出休眠区，接着整条对话就丢了。
     const isAwake = (z) => awake.has(z.address) && Date.now() - (z.at ?? 0) > 180000;
     if (this.sleepReady && this.sleeping.some(isAwake)) { this.sleeping = this.sleeping.filter((z) => !isAwake(z)); this.saveSleep(); }
@@ -2814,9 +2960,9 @@ export default class Agents extends View {
             const sp0 = spaces().find((s) => s.id === a.space);
             exec("hc", ["get", a.address, "--json"]).then((gr) => {
               const g = JSON.parse(gr.stdout); const L = g.labels ?? {};
-              if (!L["revive.session"] || L["revive.agent"] !== "claude") return;
-              let flags = []; try { flags = JSON.parse(L["revive.flags"] ?? "[]"); } catch {}
-              this.archive({ address: a.address, tab: a.tab, session: L["revive.session"], cwd: L["revive.cwd"] ?? g.cwd, flags,
+              const rec = recOfLabels(g);
+              if (!rec) return;
+              this.archive({ address: a.address, tab: a.tab, ...rec,
                 title: (tbx?.named ? tbx.name : String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "关掉的对话",
                 space: sp0?.name, space_id: a.space, at: Date.now(), exited: true });
             }).catch(() => {});

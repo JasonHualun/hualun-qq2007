@@ -1,0 +1,23 @@
+{
+  "_说明": "个人设置（可选）。复制到 数据文件夹/personal.json 再改；整份或任何一项都可以不写，不写就用默认。install.sh 和 uninstall.sh 都不碰这个文件。",
+  "version": 1,
+  "backup": {
+    "_说明": "每日本机备份：好友名单、记忆本、人设等每天复制一份到本机，不上传。enabled=false 关掉；dir 是放哪（不能是根目录、家目录、数据文件夹或它里面）；keep 留几份（1-365）；timezone 按哪个时区算「今天」，比如 Asia/Shanghai，不填用本机时间。",
+    "enabled": true,
+    "dir": "~/Backups/hualun-qq2007",
+    "keep": 30,
+    "timezone": ""
+  },
+  "spawn": {
+    "_说明": "右键「开子代理」默认选哪个模型，写成 提供商:模型，比如 claude:sonnet。不写或对不上就用 models.json 的默认大模型。",
+    "defaultKey": ""
+  },
+  "drawer": {
+    "_说明": "抽屉「贴边小窗」给 Chrome 开本机调试端口（1024-65535），让你自己的工具能接管这个小窗。不写就不开。",
+    "devtoolsPort": null
+  },
+  "ollama": {
+    "_说明": "开本地模型前先跑的启动命令（比如你自己用 launchd 管 Ollama 服务的启动脚本）。不写就在 Ollama 没开时自动 ollama serve。",
+    "startCmd": ""
+  }
+}

@@ -1,8 +1,8 @@
 // 花伦：快速拍板条，放在对话窗口正下方。选项由 hualun-agents 从屏幕读出来放进 shared("hualun.choice")，
 // 支持跨上下文随时点击或按 ⌘1/2/3 直选；自动汉化常见英文权限选项，配色融入 QQ 2007 冰蓝主题。
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
-import { shared, theme, run } from "herdr";
+import { h_flex, v_flex, InputState, Input } from "gpui-base";
+import { shared, setShared, theme, run } from "herdr";
 
 // 换皮肤：下面代码里写的是冰蓝配色，显示时按当前皮肤换成对应颜色（皮肤表在 hualun-agents 的 SKINS）
 const SKIN_KEY = {"#ffffff": "msgBg", "#5b9ad5": "border", "#d4e9fc": "secBot", "#5aaaf5": "barTop", "#2475c9": "primary", "#2f84d4": "barBot", "#17579d": "barBorder", "#175599": "primaryDark", "#15569c": "primaryDark", "#14365a": "btnText", "#5b7898": "headSub", "#6f8aa4": "headSub", "#79a7d4": "border", "#7aaed8": "border", "#8abae8": "border", "#4b8bc5": "btnBorder", "#e6f2ff": "navBg", "#e8f3ff": "navBg", "#e4f2fd": "navBg", "#9cc3e6": "borderSoft", "#b8d4ee": "borderSoft", "#a9cbea": "borderSoft", "#b5d4f0": "borderSoft", "#a6c9e8": "secBorder", "#0b2c52": "headText", "#f3f9ff": "headTop", "#f7fbff": "headTop", "#f6fbff": "toolTop", "#dbeeff": "btnBot", "#d4e8fa": "btnBot", "#f5faff": "btnTop", "#fbfdff": "btnTop", "#f3f8fd": "btnTop", "#174370": "navText", "#eff7fe": "chatBg", "#eef7ff": "codeBg", "#eef5fc": "secTop", "#e1f0fc": "secTop", "#cde2f5": "secBot", "#cce4f8": "secBot", "#e2f0fc": "toolBot", "#dceefc": "codeHead", "#d7ebfb": "headBot", "#0b5cb8": "aiColor"};
@@ -42,7 +42,20 @@ function zhChoice(raw) {
 }
 
 export default class Decide extends View {
-  init(_p, cx) { cx.timer.every(1000, (cx) => cx.notify()); }
+  init(_p, cx) {
+    cx.timer.every(1000, (cx) => cx.notify());
+    // 多选题「改口 / 自己说」：在卡片上直接打字，点「勾好了，下一题」时一起填进去
+    this.say = InputState.new({ placeholder: "在这里写你想说的，写完点「勾好了，下一题」" });
+    this.say.on("submit", () => this.next());
+  }
+  // 翻下一题：卡片输入框里写了话就经 shared("hualun.otherText") 交给 hualun-agents，由它粘进打字框
+  next() {
+    const c = shared("hualun.choice");
+    setShared("hualun.otherText", c && this.sayOn ? { addr: c.addr, text: this.say.value() } : null);
+    this.sayOn = false;
+    this.say.set_value("");
+    run("hualun-agents.card_next");
+  }
   render() {
     const t = theme();
     const c = shared("hualun.choice");
@@ -52,7 +65,10 @@ export default class Decide extends View {
     const est = c.items.map((x) => Math.min(260, 50 + [...zhChoice(x.label)].reduce((w, ch) => w + (ch.charCodeAt(0) > 255 ? 12 : 7), 0)));
     let rows = 1, line = 0;
     for (const w of est) { if (line && line + 6 + w > 700) { rows++; line = w; } else line += (line ? 6 : 0) + w; }
-    const px = 50 + rows * 32;
+    // 多选题最后一个带勾的选项就是「Type something」打字框
+    const otherN = c.multi ? Math.max(0, ...c.items.filter((x) => /^\[[ xX✔✓☑]\]/.test(x.label)).map((x) => x.n)) : 0;
+    if (this.sayAddr !== c.addr) { this.sayAddr = c.addr; this.sayOn = false; this.say.set_value(""); }
+    const px = 50 + rows * 32 + (otherN && this.sayOn ? 32 : 0);
     if (px !== this.px) { this.px = px; run("layout.resize", { id: "decide", px }); }
     // 两行：上面是「等你拍板 + 哪个对话 + 问的什么」（最多两行），下面一排按钮放不下就换行。
     const card = v_flex().size_full().px(10).py(8).gap(6).rounded(qq ? 6 : 10).border_1().overflow_hidden();
@@ -87,7 +103,7 @@ export default class Decide extends View {
     const btns = h_flex().relative().w_full().flex_wrap().gap(6)
       .children(c.items.map((x) => {
         // 接了 API 网关（DeepSeek、中转站等）的对话里，「切到自动模式」选了就会卡住（安全检查只认 Anthropic 官方接口），标出来
-        const cn = zhChoice(x.label) + (c.gw && /auto mode/i.test(x.label) ? `（${c.gw} 上用不了，别选）` : "");
+        const cn = (x.n === otherN && this.sayOn ? "☑ 改口 / 自己说 ✍" : zhChoice(x.label)) + (c.gw && /auto mode/i.test(x.label) ? `（${c.gw} 上用不了，别选）` : "");
         const isNo = /^拒绝|^取消/.test(cn);
         const primary = x.n === c.cur;
         const key = x.n <= 3 ? `⌘${x.n}` : `${x.n}`;
@@ -95,7 +111,13 @@ export default class Decide extends View {
           .cursor_pointer().flex_none().max_w(260).overflow_hidden().text_size(11.5).border_1()
           .tooltip(x.n <= 3 ? `${x.label}（快捷键 ⌘${x.n}）` : x.label)
           .hover((s) => s.opacity(0.88))
-          .on_click(() => run(`hualun-agents.card_${x.n}`));
+          .on_click((_e, cx) => {
+            // 改口 / 自己说：点一下打勾、下面冒出输入框；再点一下取消
+            if (x.n !== otherN) return run(`hualun-agents.card_${x.n}`);
+            this.sayOn = !this.sayOn;
+            if (this.sayOn) this.say.focus();
+            cx?.notify?.();
+          });
         const label = (color, bold) => [
           div().relative().text_size(10).opacity(0.7).text_color(color).child(key),
           div().relative().min_w(0).truncate().text_color(color).when(bold, (e) => e.font_semibold()).child(cn),
@@ -116,8 +138,12 @@ export default class Decide extends View {
       .bg(qq ? "#ffd34d" : t.accent).border_color(qq ? "#c98a12" : t.accent).text_color(qq ? "#7a3d00" : "#ffffff")
       .tooltip("这题勾好了，翻到下一题（最后会有一页让你确认提交）")
       .hover((s) => s.opacity(0.88))
-      .on_click(() => run("hualun-agents.card_next"))
+      .on_click(() => this.next())
       .child("勾好了，下一题 →") : null;
-    return box.child(head).child(nextBtn ? btns.child(nextBtn) : btns);
+    const sayRow = otherN && this.sayOn ? h_flex().relative().w_full().h(26).px(8).gap(6).items_center().rounded(4).border_1()
+      .bg(qq ? skc("#ffffff") : t.background).border_color(qq ? skc("#9cc3e6") : t.border)
+      .child(div().relative().flex_none().text_size(11.5).font_semibold().text_color(qq ? skc("#175599") : t.accent).child("✍ 改口 / 自己说："))
+      .child(Input.new(this.say).flex_1().text_size(11.5).text_color(qq ? skc("#14365a") : t.foreground)) : null;
+    return box.child(head).child(nextBtn ? btns.child(nextBtn) : btns).when(Boolean(sayRow), (el) => el.child(sayRow));
   }
 }

@@ -63,6 +63,14 @@ Ollama 不在菜单里（它的官方安装要开机密码）：自己去 https:
 
 下文写的 `数据文件夹/…`，老用户就是 `~/.claude/herdr-quota/…`。
 
+### 每日本机备份
+
+插件每天把数据文件夹里的个人数据复制一份到本机，不上传任何地方：`friends.json`、`models.json`、`quick-commands.json`、`profile.json`、`me.json`、`personal.json`、`sleep.json`、`sleep-archive.json`，以及 `bots/`、`teams/`、`personas/` 三个文件夹。密钥、安装记录这些不备。
+
+- 默认放 `~/Backups/hualun-qq2007/<日期>/`，留最近 30 份，更旧的移进废纸篓（只动名字是「年-月-日」的文件夹）。
+- 每 6 小时看一次，当天已经有就跳过。脚本是 `hualun-agents/bin/backup.py`，也可以手动跑：`python3 ~/.config/herdr-app/mods/hualun-agents/bin/backup.py`。
+- 改位置、份数、时区，或者关掉：见下面「个人设置（可选）」的 `backup` 段。
+
 ## 安装
 
 ```bash
@@ -319,6 +327,19 @@ Herdr 开的对话终端都是「保活」的（`hc` 的 keep）：电脑或 Her
 - 填了 `qzoneUrl` 才会出现「空间」按钮，点了打开这个网址；`qzoneLabel` 是按钮上的字。
 - 第一次打开 Herdr 时如果还没有 me.json，会自动弹出编辑窗问一次；点「先跳过」以后就不再自动弹（记号是数据文件夹里的 `.me-asked`）。
 
+## 个人设置（可选）
+
+只跟你自己有关的习惯开关放在 `数据文件夹/personal.json`。这个文件 `install.sh` 和 `uninstall.sh` 都不碰，没有它一切按默认来。照 `templates/personal.example.json` 复制一份再改；让你的 Agent 照这个模板帮你建也行。
+
+| 字段 | 默认 | 作用 |
+|---|---|---|
+| `backup.enabled` / `dir` / `keep` / `timezone` | 开 / `~/Backups/hualun-qq2007` / 30 / 本机时间 | 每日本机备份，见上面「每日本机备份」 |
+| `spawn.defaultKey` | 跟 `models.json` 的默认大模型 | 「开子代理」默认选哪个模型，写成 `提供商:模型`，比如 `claude:sonnet` |
+| `drawer.devtoolsPort` | 不开 | 给抽屉「贴边小窗」的 Chrome 开本机调试端口（1024-65535） |
+| `ollama.startCmd` | 自动 `ollama serve` | 开本地模型前先跑的启动命令，比如你自己用 launchd 管 Ollama 的启动脚本 |
+
+称呼不在这里改，在 `profile.json`（`./install.sh --call-name 名字`）；资料卡在 `me.json`（见上一节）。改完不用重装，重开 Herdr 生效。
+
 ## 卸载
 
 ```bash
@@ -349,6 +370,7 @@ Herdr 开的对话终端都是「保活」的（`hc` 的 keep）：电脑或 Her
 - `models.providers.json`：每家 Agent 的模型和档位
 - `friends.example.json`：示例 Bot，`__MODEL__`、`__CALLNAME__`、`__HOME__` 安装时会替换
 - `记忆规矩.md`、`班子记忆规矩.md`、`quick-commands.json`
+- `personal.example.json`：个人设置样例（安装不会自动生成，要用自己复制）
 
 ## 自定义素材
 

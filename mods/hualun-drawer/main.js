@@ -6,6 +6,19 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
 import { exec, home, focused, terminals, theme, notify, run, layout, nextCommand, readTextFile, agents, shared } from "herdr";
+// 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
+let DATA = `${home()}/.claude/herdr-quota`;
+const DATA_READY = readTextFile(`${home()}/.config/herdr-app/hualun-qq2007.json`).then((x) => {
+  try { let d = JSON.parse(x || "{}").dataDir; if (typeof d === "string" && d.startsWith("~/")) d = home() + d.slice(1); if (typeof d === "string" && d.startsWith("/")) DATA = d.replace(/\/+$/, "") || "/"; } catch {}
+  return DATA;
+}).catch(() => DATA);
+const dread = (rel) => DATA_READY.then((d) => readTextFile(`${d}/${rel}`));
+// 个人设置：<数据文件夹>/personal.json（只在本机，install.sh / uninstall.sh 都不碰），字段见 templates/personal.example.json；没有就全用默认。
+let PERSONAL = {};
+const PERSONAL_READY = dread("personal.json").then((x) => {
+  try { const p = JSON.parse(x || "{}"); if (p && typeof p === "object" && !Array.isArray(p)) PERSONAL = p; } catch {}
+  return PERSONAL;
+}).catch(() => PERSONAL);
 
 const findNode = (n, id) => n?.id === id ? n : (n?.children ?? []).reduce((f, c) => f ?? findNode(c, id), null);
 const save = (k, v) => { try { localStorage.setItem(k, String(v)); } catch {} };
@@ -183,9 +196,12 @@ export default class Drawer extends View {
     const url = this.target();
     if (!url) return;
     const js = 'ObjC.import("CoreGraphics");const l=ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1|16,0));let r="";for(let i=0;i<l.count;i++){const w=l.objectAtIndex(i);if(ObjC.unwrap(w.objectForKey("kCGWindowOwnerName"))==="Herdr"&&ObjC.unwrap(w.objectForKey("kCGWindowLayer"))===0){const b=w.objectForKey("kCGWindowBounds");r=["X","Y","Width","Height"].map(k=>ObjC.unwrap(b.objectForKey(k))).join(",");break}}r';
-    exec("osascript", ["-l", "JavaScript", "-e", js], { timeout: 5000 }).then((r) => {
+    PERSONAL_READY.then(() => exec("osascript", ["-l", "JavaScript", "-e", js], { timeout: 5000 })).then((r) => {
       const [x, y, w, h] = (r.stdout ?? "").trim().split(",").map(Number);
       const args = ["--no-first-run", "--no-default-browser-check", `--user-data-dir=${home()}/Library/Application Support/herdr-dock-chrome`, `--app=${url}`];
+      // 个人设置 drawer.devtoolsPort：给这个小窗开本机调试端口（自己的工具要接管小窗时用）；没写就不开
+      const port = Number(PERSONAL.drawer?.devtoolsPort);
+      if (Number.isInteger(port) && port >= 1024 && port <= 65535) args.unshift(`--remote-debugging-port=${port}`, `--remote-allow-origins=http://127.0.0.1:${port}`);
       if (w > 0) {
         const dw = Math.round(w * 0.42), top = 72, bottom = 30;
         args.push(`--window-position=${x + w - dw - 8},${y + top}`, `--window-size=${dw},${h - top - bottom}`);

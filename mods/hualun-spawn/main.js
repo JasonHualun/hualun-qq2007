@@ -11,6 +11,12 @@ const DATA_READY = readTextFile(`${home()}/.config/herdr-app/hualun-qq2007.json`
   return DATA;
 }).catch(() => DATA);
 const dread = (rel) => DATA_READY.then((d) => readTextFile(`${d}/${rel}`));
+// 个人设置：<数据文件夹>/personal.json（只在本机，install.sh / uninstall.sh 都不碰），字段见 templates/personal.example.json；没有就全用默认。
+let PERSONAL = {};
+const PERSONAL_READY = dread("personal.json").then((x) => {
+  try { const p = JSON.parse(x || "{}"); if (p && typeof p === "object" && !Array.isArray(p)) PERSONAL = p; } catch {}
+  return PERSONAL;
+}).catch(() => PERSONAL);
 
 const NONE = "";
 // 子代理能用的大模型：从 <数据文件夹>/models.json 生成（只列用户实际装了的）。
@@ -81,7 +87,9 @@ export default class Spawn extends View {
       try { const raw = await dread(`models.json`); cfg = raw ? JSON.parse(raw) : null; } catch { cfg = null; }
       this.models = modelOptions(cfg);
       const dp = (cfg?.providers ?? []).find((x) => x.id === cfg?.defaultProvider);
-      const pick = this.models.find((o) => dp && o.pv.id === dp.id && o.sub === (dp.defaultModel ?? "")) ?? this.models.find((o) => dp && o.pv.id === dp.id) ?? this.models[0];
+      // 个人设置 spawn.defaultKey（如 "claude:sonnet"）对得上就默认选它，否则跟 models.json 的默认大模型
+      const mine = String((await PERSONAL_READY).spawn?.defaultKey ?? "");
+      const pick = this.models.find((o) => mine && o.key === mine) ?? this.models.find((o) => dp && o.pv.id === dp.id && o.sub === (dp.defaultModel ?? "")) ?? this.models.find((o) => dp && o.pv.id === dp.id) ?? this.models[0];
       this.model = pick?.key ?? "";
       cx.notify();
     });

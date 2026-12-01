@@ -186,6 +186,11 @@ def tidy_relay(q):
     lines = [f"{relay_nick(a)}：{b.strip()}" for a, b in hits]
     return "\n".join(lines + ([rest] if rest else [])), "成员汇报"
 
+def is_boot_persona(q):
+    """开 Bot 时由插件自动注入的开场人设消息（Gemini/Codex 没有系统提示词参数时走首条消息注入）。"""
+    s = (q or "").strip()
+    return bool(re.match(r"你现在的固定身份是", s) and ("【Herdr 对话口吻】" in s or "请先简短用你的身份跟我打个招呼" in s))
+
 SYS_TAGS = re.compile(r"<(system-reminder|task-notification|agent-message|teammate-message|command-[a-z]+|local-command-[a-z]+)[^>]*>[\s\S]*?</\1>")
 def clean_user(q):
     """用户这一侧要显示的话：去掉终端/系统塞进来的标签。返回 (正文, 发送者)；正文为空就整条不显示。"""
@@ -195,7 +200,7 @@ def clean_user(q):
     q = re.sub(r"<hc>[\s\S]*?(?:</hc>|$)", "", q).strip()  # 不带发送者的 <hc> 是 Herdr 系统通知（某对话卡住了等），终端里看
     q = re.sub(r"</?pasted_content\b[^>]*>", "", q).strip()  # 粘贴块的包装标签，只留内容
     q, relay_from = tidy_relay(q)
-    if relay_from and re.match(r"\s*你现在的固定身份是", q):  # 开 Bot 时塞进去的人设，不是对话
+    if re.match(r"\s*你现在的固定身份是", q) and (relay_from or is_boot_persona(q)):  # 开 Bot 时塞进去的人设（转发的或直接注入的），不是对话
         return "", ""
     return q, relay_from
 
@@ -415,7 +420,7 @@ def first_user_cn(f):
                 e = json.loads(line)
                 if e.get("type") == "USER_INPUT":
                     q = extract_agy_user_text(e.get("content", ""))
-                    if q and not q.startswith("/"):
+                    if q and not q.startswith("/") and not is_boot_persona(q):
                         first = q.splitlines()[0].strip()
                         first = re.sub(r"^(请|帮我|麻烦|你能|能不能|给我|把|一下)+", "", first).strip()
                         return first[:12]
@@ -452,7 +457,7 @@ def run_agy(pid, cwd, created_ms=0, title_only=False):
             if et == "USER_INPUT":
                 raw_q = extract_agy_user_text(e.get("content", ""))
                 # 开场人设（常被 hc 转发包一层 <hc from=...>）不显示，但要留这一轮，不然 AI 的第一条回复整条丢掉
-                boot = bool(re.search(r"你现在的固定身份是", raw_q[:600]))
+                boot = is_boot_persona(raw_q) or bool(re.search(r"你现在的固定身份是", raw_q[:600]))
                 q, relay_from = clean_user(raw_q)
                 media = e.get("media") or []
                 if media:
@@ -615,7 +620,7 @@ def run_codex(pid, cwd, created_ms=0):
         if t == "message" and p.get("role") == "user":
             c = "\n".join(x.get("text", "") for x in (p.get("content") or []) if x.get("type") == "input_text")
             q, relay_from = clean_codex_user(c)
-            boot = bool(re.search(r"你现在的固定身份是", c[:600]))  # 开场人设不显示，但留这一轮，免得 AI 第一条回复丢掉
+            boot = is_boot_persona(c) or bool(re.search(r"你现在的固定身份是", c[:600]))  # 开场人设不显示，但留这一轮，免得 AI 第一条回复丢掉
             if not q and not boot:
                 continue
             last_tool = ""

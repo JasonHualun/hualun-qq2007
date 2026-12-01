@@ -23,6 +23,13 @@ try {
     if (v) { CALL = v; PCALL = v; }
   }).catch(() => {});
 } catch {}
+// 个人设置：<数据文件夹>/personal.json（只在本机，install.sh / uninstall.sh 都不碰），字段见 templates/personal.example.json；没有就全用默认。
+// 开对话、开群这些入口先等它读完（PERSONAL_DONE），免得刚打开界面就点、读到空的个人设置。
+let PERSONAL = {};
+let PERSONAL_DONE = false;
+const PERSONAL_READY = dread("personal.json").then((x) => {
+  try { const p = JSON.parse(x || "{}"); if (p && typeof p === "object" && !Array.isArray(p)) PERSONAL = p; } catch {}
+}).catch(() => {}).then(() => { PERSONAL_DONE = true; return PERSONAL; });
 // 「我」的资料卡：读 <数据文件夹>/me.json（可选，字段都可省）：
 // { "name"（卡上昵称）, "avatar", "group", "modelLabel", "profile"（用 · 分隔的标签）, "sig", "skills", "qzoneUrl", "qzoneLabel" }
 // 另有 nameRaw / sigRaw / martian 给编辑弹窗用（原文和「转成火星文」开关）。弹窗在 hualun-friend（mecard.js）。
@@ -123,8 +130,10 @@ function buildLaunchArgv(cfg, providerId, submodel, level, persona = "") {
     const modelName = String(m || pv.defaultModel || "").trim();
     if (!modelName) throw new Error("没指定本地模型：先 ollama pull 一个模型，再重新运行安装脚本");
     if (!OLLAMA_NAME.test(modelName)) throw new Error(`本地模型名「${modelName.slice(0, 40)}」含不允许的字符`);
-    // 模型名用位置参数 "$1" 传给 sh，不拼进命令字符串；ollama 服务没开时先在后台拉起来。
-    return ["/bin/sh", "-lc", 'ollama list >/dev/null 2>&1 || { (ollama serve >/dev/null 2>&1 &) ; sleep 2; }; exec ollama run "$1"', "sh", modelName];
+    // 模型名用位置参数 "$1" 传给 sh，不拼进命令字符串。
+    // 个人设置 ollama.startCmd 有值就先跑它（比如自己用 launchd 管的服务）；没有就在 ollama 服务没开时后台拉起来。
+    const start = String(PERSONAL.ollama?.startCmd ?? "").replace(/[\r\n]/g, " ").slice(0, 200);
+    return ["/bin/sh", "-lc", 'if [ -n "$2" ]; then sh -c "$2" >/dev/null 2>&1 || true; else ollama list >/dev/null 2>&1 || { (ollama serve >/dev/null 2>&1 &) ; sleep 2; }; fi; exec ollama run "$1"', "sh", modelName, start];
   }
   // 默认 claude：始终带上 Herdr 聊天口吻（有人设则与人设拼在一起）
   // DeepSeek 用同一个 Claude Code 外壳跑（deepseek-code 启动器：单独配置、不带用户的私人记忆）
@@ -353,10 +362,11 @@ function parseMenu(lines) {
     items.push({ n, label: m[3] });
     if (m[1]) cur = n;
   }
-  if (items.length >= 2) return { items, cur, menuStart };
-  // 没编号的菜单（如 Gemini/反重力的「信任这个文件夹吗」）：认底部「↑/↓ Navigate」提示上方那一串选项，
+  // 正文里自己写的「1. 2. 3.」列表也会被当成菜单，冒出假拍板卡。真菜单一定带光标（❯/›/▶），没有光标就当没有菜单。
+  if (items.length >= 2) return cur > 0 ? { items, cur, menuStart } : { items: [], cur: 0, menuStart: -1 };
+  // 没编号的菜单（如 Gemini/反重力、Claude 的「信任这个文件夹吗」）：认底部「↑/↓ Navigate」或「Enter to confirm」提示上方那一串选项，
   // 有光标的一行以 > ❯ › ▶ 开头，其余缩进对齐。
-  const hint = lines.findLastIndex((l) => /↑\s*\/\s*↓|up\/down|navigate/i.test(l));
+  const hint = lines.findLastIndex((l) => /↑\s*\/\s*↓|up\/down|navigate|enter to (confirm|select)/i.test(l));
   if (hint < 0) return { items: [], cur: 0, menuStart: -1 };
   let end = hint - 1;
   while (end >= 0 && !lines[end].trim()) end--;
@@ -679,7 +689,27 @@ export default class Agents extends View {
           const addr = this.choice.addr;
           this.choice = null;
           this.choiceAt = Date.now() + 1500;
-          exec("hc", ["keys", addr, "right"]).catch(() => notify({ title: "没翻成下一题，去终端看看", level: "warning" }));
+          // 多选题最后一个带勾的选项是「Type something」打字框：光标停在它上面时 → 会被打字框吃掉、翻不了页。
+          // 用户在卡片输入框里写了话（hualun-decide 放进 shared hualun.otherText）：先移到打字框、粘进去、确保勾上；最后从打字框 ↑ 出来再 →。
+          const said = shared("hualun.otherText");
+          setShared("hualun.otherText", null);
+          const text = said?.addr === addr ? String(said.text ?? "").trim() : "";
+          (async () => {
+            const look = async () => parseMenu(((await exec("hc", ["read", addr], { timeout: 5000 })).stdout ?? "").split("\n").slice(-50));
+            let now = await look();
+            const otherN = Math.max(0, ...now.items.filter((x) => CHECK_RE.test(x.label)).map((x) => x.n));
+            if (text && otherN) {
+              const d = otherN - (now.cur || 1);
+              if (d) await exec("hc", ["keys", addr, ...Array(Math.abs(d)).fill(d > 0 ? "down" : "up")]);
+              await exec("hc", ["send", "--force", addr, text]);
+              await exec("/bin/sleep", ["0.8"]);
+              now = await look();
+              const row = now.items.find((x) => x.n === otherN)?.label ?? "";
+              if (/^\[ \]/.test(row)) await exec("hc", ["keys", addr, "enter"]);
+              now = await look();
+            }
+            await exec("hc", ["keys", addr, ...(otherN && now.cur === otherN ? ["up"] : []), "right"]);
+          })().catch(() => notify({ title: "没翻成下一题，去终端看看", level: "warning" }));
         }
         const k = /^card_(\d)$/.exec(c);
         if (k && this.choice?.items.some((x) => x.n === Number(k[1]))) this.pick(Number(k[1]));
@@ -753,11 +783,29 @@ export default class Agents extends View {
     const wtCheck = () => exec(`${home()}/.local/bin/herdr-worktree-check`, [], { timeout: 120000 }).then((r) => {
       let d; try { d = JSON.parse(r.stdout); } catch { return; }
       this.wtRemind = d.remind ?? [];
-      if (d.removed?.length) notify({ title: `收拾了 ${d.removed.length} 个已合并的工作台`, body: d.removed.map((x) => String(x.path).replace(home(), "~")).join("、") });
+      const short = (p) => String(p).replace(home(), "~");
+      if (d.removed?.length) notify({ title: `收拾了 ${d.removed.length} 个已合并的工作台`, body: d.removed.map((x) => short(x.path)).join("、") });
+      // 除了侧栏黄条，没收尾的工作台每个每天再发一次系统通知（按本机日期去重，记在本机）
+      const today = new Date().toLocaleDateString("sv");
+      let seen = {}; try { seen = JSON.parse(localStorage.getItem("wtReminded") ?? "{}") || {}; } catch {}
+      const fresh = this.wtRemind.filter((x) => seen[x.path] !== today);
+      if (fresh.length) {
+        notify({ title: `有 ${fresh.length} 个工作台没收尾`, body: fresh.map((x) => `${short(x.path)}（${x.state}，${Math.floor(x.idle_days)} 天没动）`).join("\n"), level: "warning" });
+        for (const x of fresh) seen[x.path] = today;
+        try { localStorage.setItem("wtReminded", JSON.stringify(seen)); } catch {}
+      }
       this.cx0?.notify?.();
     }).catch(() => {});
     cx.timer.after(120000, wtCheck);
     cx.timer.every(3600000, wtCheck);
+    // 每日本机备份：好友名单、记忆本、人设等（只在本机，不上传），脚本是本 mod 自带的 bin/backup.py。
+    // 个人设置 backup.enabled=false 可关；每 6 小时看一次，当天已有就跳过。
+    const backup = () => PERSONAL_READY.then((p) => (p.backup?.enabled === false ? null
+      : exec("python3", [`${home()}/.config/herdr-app/mods/hualun-agents/bin/backup.py`], { timeout: 60000 }))).catch(() => {});
+    cx.timer.after(180000, backup);
+    cx.timer.every(6 * 3600000, backup);
+    // 班子记忆规矩文件在不在：不在（旧版升级没重装）就不让群主去读一个不存在的文件
+    DATA_READY.then((d) => exec("test", ["-f", `${d}/teams/班子记忆规矩.md`])).then((r) => { this.teamRuleOk = r.code === 0; }).catch(() => { this.teamRuleOk = false; });
     // Antigravity(Gemini) 自动起名：从 conversation_summaries.db 读真实总结标题（兜底取第一条用户消息），不再从终端屏幕盲抓（避免抓成 "Auto mode:"）。
     this.named = new Map();
     // Gemini 对话的话题（卡片第二行用）：标签已被正式命名时不改名，但话题照样要取
@@ -1017,7 +1065,7 @@ export default class Agents extends View {
                 `1. 你是主持人：${PCALL}在群里抛题后，用 hc send <成员终端号> "<题目与角色要求>" 派给各成员，再用 hc wait --children all 收齐观点。`,
                 `2. 第 2 轮可把彼此观点转给成员反驳/补充（默认 2 轮、最多 3 轮），最后汇总「共识、分歧、你的建议」交${PCALL}拍板。`,
                 `3. 如果是${PCALL}布置的多步骤执行任务，有 plan-progress 进度条工具就先用它建计划（点亮群顶部「📌 群任务清单」），没有就在群里列个简短清单，每做完一步更新状态；遇到方向/品味/对外发布等关卡停下来等${PCALL}拍板。`,
-                `【班子记忆】先读 ${DATA}/teams/班子记忆规矩.md，按它判断这件活要不要建班子记忆、读哪本。`,
+                ...(this.teamRuleOk ? [`【班子记忆】先读 ${DATA}/teams/班子记忆规矩.md，按它判断这件活要不要建班子记忆、读哪本。`] : []),
                 `4. 现在先用一句话欢迎成员并告诉${PCALL}群已建好、请抛题（先不要给成员发消息，省 Token）。`,
               ].join("\n")
             : [
@@ -1027,7 +1075,7 @@ export default class Agents extends View {
                 `1. 本群为自由圆桌探讨：${PCALL}抛题后，你把题目和花名册用 hc send 发给各位成员，宣布开始自由探讨（成员之间直接 hc send 互发，每人最多 3 条，说完交结论给你）。`,
                 `2. 你用 hc wait --children all 盯控进度；若超过条数或在原地打转就叫停，最后汇总「共识、分歧、你的建议」交${PCALL}拍板。`,
                 `3. 如果是${PCALL}布置的多步骤执行任务，有 plan-progress 进度条工具就先用它建计划（点亮群顶部「📌 群任务清单」），没有就在群里列个简短清单；遇到方向/品味/风险关卡等${PCALL}拍板。`,
-                `【班子记忆】先读 ${DATA}/teams/班子记忆规矩.md，按它判断这件活要不要建班子记忆、读哪本。`,
+                ...(this.teamRuleOk ? [`【班子记忆】先读 ${DATA}/teams/班子记忆规矩.md，按它判断这件活要不要建班子记忆、读哪本。`] : []),
                 `4. 现在先用一句话欢迎成员并告诉${PCALL}自由探讨群已建好、请抛题（先不要给成员发消息，省 Token）。`,
               ].join("\n");
           cx.spawn(async (cx) => { await sendWhenReady(cx, t.address, hostBrief, `群主「${gJob.hostName}」`); });
@@ -1114,6 +1162,7 @@ export default class Agents extends View {
   // 点击好友卡片：先从磁盘读最新名片再开（内存里那份最多晚 3 秒，刚改完模型马上点会开成旧模型）。
   launchFriend(f, cx) {
     cx.spawn(async (cx) => {
+      await PERSONAL_READY;
       let cur = f;
       try { cur = (JSON.parse(await dread("friends.json"))?.friends ?? []).find((x) => x.id === f.id) ?? f; } catch {}
       this.launchFriendNow(cur, cx);
@@ -1122,6 +1171,7 @@ export default class Agents extends View {
 
   // 按其身份设定 + 输出规范拉起新对话（默认跟随当前项目目录）。
   launchFriendNow(f, cx) {
+    if (!PERSONAL_DONE) { cx.spawn(async (cx) => { await PERSONAL_READY; this.launchFriendNow(f, cx); }); return; }  // 个人设置还没读完（刚打开界面）：读完再开
     const sp = (this.filter && spaces().find((x) => x.id === this.filter))
       || spaces().find((x) => x.tabs.some((tb) => tb.id === focused()?.tab))
       || spaces()[0];
@@ -1161,12 +1211,18 @@ export default class Agents extends View {
     cx.notify();
   }
 
-  // 同一个 Bot 已经开着时，新开的叫「2号·本名」「3号·本名」…（跟 herdr-new-chat 的叫法一致）；没开着就用本名
+  // 同一个 Bot 已经开着或休眠时，找最小空缺编号（归档不占号）：1 空着就用本名，否则叫「2号·本名」「3号·本名」…（跟 herdr-new-chat 的叫法一致）
   botTabName(f) {
     const esc = f.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const re = new RegExp(`^\\s*(?:(\\d+)\\s*号\\s*·\\s*)?${esc}\\s*$`);
-    const nums = spaces().flatMap((x) => x.tabs).map((tb) => re.exec(tb.name || "")).filter(Boolean).map((m) => Number(m[1] || 1));
-    return nums.length ? `${Math.max(...nums) + 1}号·${f.name}` : f.name;
+    const names = [
+      ...spaces().flatMap((x) => x.tabs).map((tb) => tb.name || ""),
+      ...(this.sleeping || []).map((z) => z.title || ""),
+    ];
+    const used = new Set(names.map((nm) => re.exec(nm)).filter(Boolean).map((m) => Number(m[1] || 1)));
+    let n = 1;
+    while (used.has(n)) n++;
+    return n === 1 ? f.name : `${n}号·${f.name}`;
   }
 
   openBotTab(sp, f, folder, argv, job) {
@@ -1261,6 +1317,7 @@ export default class Agents extends View {
 
   // 手动从好友列表拉 2~5 位身份 Agent 建 QQ 群（按勾选顺序：首位为群主）
   createFriendGroup(cx) {
+    if (!PERSONAL_DONE) { cx.spawn(async (cx) => { await PERSONAL_READY; this.createFriendGroup(cx); }); return; }  // 个人设置还没读完（刚打开界面）：读完再开
     const byId = new Map((this.friendsData?.friends ?? []).map((f) => [f.id, f]));
     const friends = (this.grpSelected ?? []).map((id) => byId.get(id)).filter(Boolean);
     if (friends.length < 2) return notify({ title: "至少勾 2 位好友才能建群哦", level: "warning" });
@@ -2043,6 +2100,7 @@ export default class Agents extends View {
   }
 
   openProject(p) {
+    if (!PERSONAL_DONE) { PERSONAL_READY.then(() => this.openProject(p)); return; }  // 个人设置还没读完（刚打开界面）：读完再开
     const pv = this.currentProvider();
     const sub = this.newModel || pv.defaultModel || "";
     const lv = pv.levels?.length ? (this.newLevel || pv.defaultLevel || "medium") : "";
@@ -2190,6 +2248,7 @@ export default class Agents extends View {
 
   // 点黄条：用默认大模型开一个新对话去收拾没收尾的工作台。做没做完它判断不了，只负责查清楚、讲给用户、按用户选的办。
   tidyWorktrees(wt) {
+    if (!PERSONAL_DONE) { PERSONAL_READY.then(() => this.tidyWorktrees(wt)); return; }  // 个人设置还没读完（刚打开界面）：读完再开
     const list = wt.map((x, i) => `${i + 1}. 工作台 ${x.path}（主项目 ${x.repo}，分支 ${x.branch}，${x.state}，${Math.floor(x.idle_days)} 天没动）`).join("\n");
     const task = [
       "【收拾没收尾的工作台】下面这些 git 工作台（worktree）没合并、也没有对话在用：",
@@ -2224,8 +2283,12 @@ export default class Agents extends View {
     const arch = this.archived ?? [];
     if (!items.length && !arch.length) return wtBar;
     const ago = (ms) => { const m = Math.round((Date.now() - ms) / 60000); return m < 60 ? `${m}分钟前` : m < 1440 ? `${Math.round(m / 60)}小时前` : `${Math.round(m / 1440)}天前`; };
+    // 休眠区可折叠，默认收起；开合记在本机，重启后照旧。
+    let sleepOpen = false; try { sleepOpen = localStorage.getItem("sleepOpen") === "1"; } catch {}
     const head = h_flex().px(8).pt(10).pb(4).gap(8).items_center().text_size(11.5).text_color(t.dim)
-      .child(div().flex_1().child(`休眠 ${items.length}`))
+      .child(div().id("zz-fold").flex_1().cursor_pointer().hover((s) => s.text_color(t.foreground))
+        .on_click((_e, cx) => { try { localStorage.setItem("sleepOpen", sleepOpen ? "0" : "1"); } catch {} cx.notify(); })
+        .child(`${sleepOpen ? "▼" : "▶"} 休眠 ${items.length}`))
       .when(arch.length > 0, (el) => el.child(div().id("zz-arch").cursor_pointer().hover((s) => s.text_color(t.foreground))
         .tooltip("收起来的对话都在这，点开还能接着聊")
         .on_click((_e, cx) => { this.showArchive = !this.showArchive; cx.notify(); })
@@ -2243,7 +2306,7 @@ export default class Agents extends View {
           .child(div().truncate().text_size(10.5).text_color(t.dim).child(`${z.space ?? "未知项目"} · ${ago(z.at)}收起的`)));
     }) : [];
     return [...wtBar, head, ...archRows,
-      ...items.map((z, i) => {
+      ...(sleepOpen ? items : []).map((z, i) => {
         this.peekSleep(z, this.cx0);
         const tip = [z.ask && `你最后说：${z.ask.slice(0, 160)}`, z.reply && `它最后答：${z.reply.slice(0, 240)}`].filter(Boolean).join("\n\n") || "还没聊过";
         return h_flex().id(`zz-${z.address || i}`).py(5).px(8).gap(8).rounded(8).items_start().cursor_pointer()
@@ -2307,6 +2370,7 @@ export default class Agents extends View {
 
   // 选中项目胶囊时，「新对话」直接开在这个项目里。
   openHere(sp) {
+    if (!PERSONAL_DONE) { PERSONAL_READY.then(() => this.openHere(sp)); return; }  // 个人设置还没读完（刚打开界面）：读完再开
     const pv = this.currentProvider();
     const sub = this.newModel || pv.defaultModel || "";
     const lv = pv.levels?.length ? (this.newLevel || pv.defaultLevel || "medium") : "";
@@ -2585,6 +2649,9 @@ export default class Agents extends View {
         ?? holding
         ?? blockedCands.find((a) => !skip(a))
         ?? focusedBlocked
+        // 切到别的对话时，只要那张卡对应的终端还活着，卡就继续挂着（在哪儿都看得到）
+        ?? (this.choice && all.some((k) => k.address === this.choice.addr && k.state === "live")
+              ? { address: this.choice.addr, status: "blocked", name: this.choice.name } : null)
         ?? null;
     if (waiting) this.readChoice(waiting, cx);
     else if (this.choice) this.choice = null;
@@ -2606,7 +2673,8 @@ export default class Agents extends View {
       setShared("hualun.choice", pub);
       run(pub ? "layout.show" : "layout.hide", { id: "decide" });
     }
-    if (this.filter && !collapsed) list = list.filter((a) => a.space === this.filter);
+    // 置顶的对话跨项目常驻：切到哪个项目都留在最上面。
+    if (this.filter && !collapsed) list = list.filter((a) => a.pinned || a.space === this.filter);
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const byPriority = sort.id === "priority";

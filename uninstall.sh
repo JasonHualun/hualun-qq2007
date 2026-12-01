@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hualun QQ2007 插件卸载：移除装上去的插件（含汉化版 zh-* 和 toast-edited）、命令、布局、主题、快捷键、Skill（总控、子对话、Gemini 子对话、QQ 好友管理、三个参谋视角）、
+# Hualun QQ2007 插件卸载：移除装上去的插件（含汉化版 zh-* 和 toast-edited）、命令、布局、主题、快捷键、Skill（总控、子对话、Gemini 子对话、QQ 好友管理、三个参谋视角；选了 Gemini 时的 hualun-flow 和它拉下来的 Flow 程序）、
 # 接进 Claude Code 的状态栏、会话钩子和进度条插件 plan-progress、放开的 Agent 权限和自动信任的文件夹、rc 文件里的「重启后自动接回」那段、API 网关配置，保留数据文件夹和指针文件（新装默认 ~/hualun-qq2007，老用户 ~/.claude/herdr-quota）里的数据
 # 用法：./uninstall.sh [--yes] [--restore]
 #   --yes      不提问（默认不恢复旧版本）
@@ -20,6 +20,7 @@ SKILLS_ROOT="${HOME}/.claude/skills"
 PLUGIN_DST="${HOME}/.claude/mods/plan-progress"   # 自带的进度条插件装在这
 SKILL_NAMES="hualun-dispatcher herdr-subchat herdr-gemini hualun-qq-friends mrbeast-perspective munger-perspective hualun-run-perspective"
 CC_SETTINGS="${HOME}/.claude/settings.json"
+AGY_SKILLS="${HOME}/.gemini/config/skills"   # Gemini（agy）的全局 Skill 目录，hualun-flow 装在这
 # 数据文件夹：先看指针（~/.config/herdr-app/hualun-qq2007.json 的 dataDir），没有就用旧位置
 POINTER="${HERDR_DIR}/hualun-qq2007.json"
 DATA="$(python3 - "$POINTER" <<'PY' 2>/dev/null || true
@@ -36,6 +37,7 @@ PY
 )"
 [ -n "$DATA" ] || DATA="${HOME}/.claude/herdr-quota"
 MANIFEST="${DATA}/.herdr-qq-installed"
+FLOW_APP="${DATA}/flow-app"   # 拉下来的 Flow 程序；它的队列和作品在 ${DATA}/flow，不删
 KEYS_ADDED="${DATA}/.herdr-qq-keys-added.json"
 REMOVED="${HOME}/.herdr-qq-backup/${TS}-uninstalled"
 _i=1; while [ -e "$REMOVED" ]; do _i=$((_i+1)); REMOVED="${HOME}/.herdr-qq-backup/${TS}-${_i}-uninstalled"; done
@@ -59,7 +61,7 @@ warn() { printf '⚠️  %s\n' "$*" >&2; }
 EXTRA_MODS=" "
 for src in "${REPO}"/mods/zh-* "${REPO}"/mods/toast-edited; do [ -d "$src" ] && EXTRA_MODS="${EXTRA_MODS}$(basename "$src") "; done
 # 仓库里现有的命令、布局、主题文件名（只允许移除这些名字，防止记录被改坏后挪走别的东西）
-BIN_NAMES=" herdr-ctx-line "   # 旧版本装过、现在仓库里已删掉的命令也认
+BIN_NAMES=" herdr-ctx-line hualun-flow "   # 旧版本装过、现在仓库里已删掉的命令也认
 for src in "${REPO}"/bin/*; do [ -f "$src" ] && BIN_NAMES="${BIN_NAMES}$(basename "$src") "; done
 LAYOUT_NAMES=" "
 for src in "${CFG_SRC}"/layouts/*; do [ -f "$src" ] && LAYOUT_NAMES="${LAYOUT_NAMES}$(basename "$src") "; done
@@ -89,7 +91,10 @@ allowed() {
     case "$LAYOUT_NAMES" in *" ${b} "*) return 0 ;; esac
   elif [ "$d" = "$THEMES_DST" ]; then
     case "$THEME_NAMES" in *" ${b} "*) return 0 ;; esac
-  elif [ "$t" = "$PLUGIN_DST" ]; then
+  elif [ "$t" = "$PLUGIN_DST" ] || [ "$t" = "$FLOW_APP" ]; then
+    return 0
+  elif [ "$t" = "${AGY_SKILLS}/hualun-flow" ]; then
+    [ -L "$t" ] && return 1            # 软链接是用户自己接的版本，不碰
     return 0
   else
     case "$t" in "${SKILLS_ROOT}/"*) ;; *) return 1 ;; esac
@@ -113,6 +118,7 @@ for b in $EXTRA_MODS;   do TARGETS+=("${MODS_DST}/${b}"); done
 for b in $BIN_NAMES;    do TARGETS+=("${BIN_DST}/${b}"); done
 for b in $LAYOUT_NAMES; do TARGETS+=("${LAYOUTS_DST}/${b}"); done
 for b in $THEME_NAMES;  do TARGETS+=("${THEMES_DST}/${b}"); done
+TARGETS+=("${AGY_SKILLS}/hualun-flow" "$FLOW_APP")
 # 进度条插件只在安装记录里有时才挪（同一个位置也可能是你自己装的 plan-progress）
 
 ORIG_BACKUP="none"; PREV_LAYOUT=""
@@ -164,10 +170,10 @@ say "== 移除插件、命令和界面文件（挪到 ${REMOVED}，不直接删�
 n=0
 while IFS= read -r t; do
   [ -n "$t" ] || continue
-  allowed "$t" || { case "$t" in "${HERDR_DIR}"/*|"${BIN_DST}"/*|"${SKILLS_ROOT}"/*) warn "安装记录里有一行不在允许范围，跳过：${t}" ;; esac; continue; }
+  allowed "$t" || { case "$t" in "${HERDR_DIR}"/*|"${BIN_DST}"/*|"${SKILLS_ROOT}"/*|"${AGY_SKILLS}"/*) warn "安装记录里有一行不在允许范围，跳过：${t}" ;; esac; continue; }
   [ -e "$t" ] || [ -L "$t" ] || continue
   sub="$(basename "$(dirname "$t")")"   # mods / bin / layouts / themes
-  case "$t" in "${SKILLS_ROOT}/"*) sub="skills/$(dirname "${t#"${SKILLS_ROOT}/"}")" ;; "$PLUGIN_DST") sub="claude-mods" ;; esac
+  case "$t" in "${SKILLS_ROOT}/"*) sub="skills/$(dirname "${t#"${SKILLS_ROOT}/"}")" ;; "$PLUGIN_DST") sub="claude-mods" ;; "${AGY_SKILLS}/"*) sub="agy-skills" ;; "$FLOW_APP") sub="data" ;; esac
   mkdir -p "${REMOVED}/${sub}"
   mv "$t" "${REMOVED}/${sub}/"
   say "  移除 ${t}"
@@ -294,7 +300,7 @@ done
 # ---------- 4. 恢复安装前的旧版本 ----------
 if [ "$ORIG_BACKUP" != "none" ] && [ -d "$ORIG_BACKUP" ]; then
   HAS_OLD=0
-  for s in mods bin layouts themes skills; do [ -d "${ORIG_BACKUP}/${s}" ] && HAS_OLD=1; done
+  for s in mods bin layouts themes skills agy-skills; do [ -d "${ORIG_BACKUP}/${s}" ] && HAS_OLD=1; done
   if [ "$HAS_OLD" = 1 ] && [ "$RESTORE" = 0 ] && [ "$ASSUME_YES" = 0 ]; then
     printf '发现安装前的旧版本备份（%s），要恢复吗？[y/N] ' "$ORIG_BACKUP"
     IFS= read -r a || a=""
@@ -306,6 +312,7 @@ if [ "$ORIG_BACKUP" != "none" ] && [ -d "$ORIG_BACKUP" ]; then
     [ -d "${ORIG_BACKUP}/layouts" ] && { mkdir -p "$LAYOUTS_DST"; cp -Rp "${ORIG_BACKUP}/layouts/." "${LAYOUTS_DST}/"; say "  已恢复旧布局"; }
     [ -d "${ORIG_BACKUP}/themes" ]  && { mkdir -p "$THEMES_DST";  cp -Rp "${ORIG_BACKUP}/themes/."  "${THEMES_DST}/";  say "  已恢复旧主题"; }
     [ -d "${ORIG_BACKUP}/skills" ]  && { mkdir -p "$SKILLS_ROOT";  cp -Rp "${ORIG_BACKUP}/skills/."  "${SKILLS_ROOT}/";  say "  已恢复你原来的同名 Skill"; }
+    [ -d "${ORIG_BACKUP}/agy-skills" ] && { mkdir -p "$AGY_SKILLS"; cp -Rp "${ORIG_BACKUP}/agy-skills/." "${AGY_SKILLS}/"; say "  已恢复你原来的同名 Gemini Skill"; }
     [ "$HAS_OLD" = 1 ] || say "  备份里没有旧插件/命令/布局/Skill，不用恢复"
   elif [ "$HAS_OLD" = 1 ]; then
     say "  你装之前原有的同名插件/命令/Skill 备份在 ${ORIG_BACKUP}，想拿回来就运行 ./uninstall.sh --restore"
@@ -344,6 +351,7 @@ say "✅ 卸载完成。你的数据（好友、模型、记忆本）还在 ${DA
 if [ -f "$POINTER" ]; then
   say "数据和指针都留着，重装会自动用回这个位置；想彻底删就删掉 ${DATA} 和 ${POINTER}"
 fi
+[ ! -d "${DATA}/flow" ] || say "Flow 出图出视频的队列和作品在 ${DATA}/flow（outputs/ 里是生成的图片视频），没删。"
 [ ! -d "${DATA}/tools" ] || say "帮你装的 Node.js 和用它装的 AI 工具在 ${DATA}/tools，也没删（删法见上面）。"
 [ -d "$REMOVED" ] && say "移除的文件在 ${REMOVED}，确认不要了可以自己删掉。"
 say "完全退出并重新打开 Herdr 生效。"

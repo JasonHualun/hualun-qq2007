@@ -85,6 +85,8 @@ Useful flags:
 | Progress bars, group task list (plan-progress) | ✅ | ❌ | ❌ | ❌ |
 | Sub-chat, clone and Gemini sub-chat skills | ✅ | ❌ needs the `claude` command | ❌ same | ❌ same |
 
+Picking Gemini (or already having agy) also installs the hualun-flow skill for Gemini, which makes images and videos through Google Flow (program from [hualun-hajimi-flow](https://github.com/JasonHualun/hualun-hajimi-flow), MIT). You install the [Ego browser](https://lite.ego.app/) yourself, sign in to Google in it and open Google Flow.
+
 Gemini and Codex chats don't come back by themselves after a restart: this project only hooks Claude Code sessions, so those terminals reopen as an empty shell. fish and other shells aren't covered either.
 
 ## Version and feedback

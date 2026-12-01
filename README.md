@@ -64,6 +64,8 @@
 | 进度条、群任务清单（plan-progress） | ✅ | ❌ | ❌ | ❌ |
 | 子对话、分身、Gemini 子对话这几个 Skill | ✅ | ❌ 要本机有 claude 命令 | ❌ 同左 | ❌ 同左 |
 
+选了 Gemini（或本机已有 agy）会顺带给 Gemini 装 Flow 出图出视频技能 hualun-flow（程序来自 [hualun-hajimi-flow](https://github.com/JasonHualun/hualun-hajimi-flow)，MIT）；要自己装 [Ego 浏览器](https://lite.ego.app/) 并在里面登录 Google 账号、打开 Google Flow。
+
 Gemini、Codex 不能自动接回：本项目只有 Claude Code 的会话钩子（给终端贴会话号），没有给 agy、Codex 接钩子，重启后只剩一个空 shell，要自己重开。fish 等其他 shell 也不会自动接回。
 
 侧栏的 DeepSeek 图标只认用 `deepseek-code` 启动的对话；用安装脚本接的 DeepSeek 会显示成 Claude Code，不影响使用。

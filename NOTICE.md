@@ -38,6 +38,14 @@
 - 同组的 `skills/hualun-run-perspective/` 是作者原创，按本项目许可。
 - 两个 Skill 都是按公开言行提炼的思考视角，不代表 MrBeast、查理·芒格本人，与他们无隶属关系。
 
+## Flow 出图出视频程序 hualun-hajimi-flow：仍按 MIT
+
+`skills/hualun-flow/` 给 Gemini（agy）用，调用的 Flow 程序不在本仓库里：安装脚本只在你选了 Gemini（或本机已有 agy）时，从 GitHub 上的 JasonHualun/hualun-hajimi-flow 仓库（https://github.com/JasonHualun/hualun-hajimi-flow）下载固定提交 `b84d24843f41d18c4808125d8fc7cea5be83c47d`，原样放进数据文件夹的 `flow-app/`。
+
+- 该程序**不适用**上面的 PolyForm 非商用许可，**按 MIT 许可**（Copyright (c) 2026 AI训练师花伦），原文另存在 [licenses/hualun-hajimi-flow-MIT.txt](licenses/hualun-hajimi-flow-MIT.txt)。作者虽是本项目维护者，也按外部仓库登记。
+- `skills/hualun-flow/` 里的 Skill 说明按本项目许可。
+- 它是非官方工具，与 Google 无隶属关系；在网页上模拟操作可能违反 Google 服务条款，生成会消耗你 Flow 账号的点数，风险和费用由使用者自己承担。它要用的 Ego 浏览器（https://lite.ego.app/）是第三方应用，本项目不分发、不帮装。
+
 ## 「大肥鱼」头像
 
 `mods/hualun-agents/avatars/dafeiyu.png`（自带好友「暖阳·☆开心の大肥鱼灬」的头像）截自 YunYueSama 的项目 codex-deepseek-pet（https://github.com/YunYueSama/codex-deepseek-pet）里的角色立绘，头部居中裁剪、缩放到 128×128。作者：YunYueSama；经过修改（头部裁剪、缩放）。按该项目的「大肥鱼项目署名许可 1.0」使用，许可全文见 [licenses/dafeiyu-LICENSE.txt](licenses/dafeiyu-LICENSE.txt)；**不适用**本项目许可，登记在 `docs/assets.tsv`。原项目说明其角色立绘依据社区参考由 AI 生成，不授予底层角色设计及 DeepSeek 标志等第三方内容的权利。

@@ -1132,6 +1132,76 @@ PY2
   done < <(find "${REPO}/skills/${sk}" -type f ! -name .DS_Store ! -path '*/__pycache__/*' | sort)
 done
 
+# ---------- 5.4 Flow 出图出视频技能 hualun-flow（只在用 Gemini 时装：勾了 Gemini，或本机已有 agy） ----------
+# 程序从公开仓库 JasonHualun/hualun-hajimi-flow 下载固定提交（MIT，见 NOTICE.md），放数据文件夹的 flow-app/；
+# 队列和生成的文件放 flow/（卸载不删）；Skill 装进 agy 的全局 Skill 目录 ~/.gemini/config/skills/。拉取失败只提示，不影响整体安装。
+FLOW_COMMIT="b84d24843f41d18c4808125d8fc7cea5be83c47d"
+FLOW_TARBALL="${HUALUN_FLOW_TARBALL:-https://codeload.github.com/JasonHualun/hualun-hajimi-flow/tar.gz/${FLOW_COMMIT}}"   # 环境变量只给测试用
+FLOW_APP="${DATA}/flow-app"
+FLOW_DATA="${DATA}/flow"
+AGY_SKILLS="${HOME}/.gemini/config/skills"
+install_flow() {
+  local tmp top dst="${AGY_SKILLS}/hualun-flow"
+  say ""
+  say "== 安装 Flow 出图出视频技能（hualun-flow，给 Gemini 用）=="
+  tmp="$(mktemp -d)"
+  if ! curl -fsSL --connect-timeout 15 --max-time 120 "$FLOW_TARBALL" -o "${tmp}/flow.tgz" \
+     || ! tar -xzf "${tmp}/flow.tgz" -C "$tmp" 2>/dev/null; then
+    rm -rf "$tmp"
+    warn "Flow 程序没下载下来（要能连上 GitHub），跳过 hualun-flow，其他照常装。网络好了重新运行本脚本即可。"
+    return 0
+  fi
+  top="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -1)"
+  if [ -z "$top" ] || [ ! -f "${top}/hualun-flow" ]; then
+    rm -rf "$tmp"; warn "下载的 Flow 程序不完整，跳过 hualun-flow。"; return 0
+  fi
+  [ -e "$FLOW_APP" ] && rm -rf "$FLOW_APP"
+  mv "$top" "$FLOW_APP"; rm -rf "$tmp"
+  printf '%s\n' "$FLOW_COMMIT" > "${FLOW_APP}/.flow-commit"
+  chmod +x "${FLOW_APP}/hualun-flow"
+  # 程序把生成的文件写在自己目录的 outputs/：指到数据文件夹，卸载删程序时不丢作品
+  mkdir -p "${FLOW_DATA}/state" "${FLOW_DATA}/outputs"
+  rm -rf "${FLOW_APP}/outputs"; ln -s "${FLOW_DATA}/outputs" "${FLOW_APP}/outputs"
+  record "$FLOW_APP"
+  say "  程序 ${FLOW_APP}（固定提交 ${FLOW_COMMIT:0:7}）"
+  local cmd="${BIN_DST}/hualun-flow"
+  if [ -e "$cmd" ] || [ -L "$cmd" ]; then backup_before_replace "$cmd" bin; rm -f "$cmd"; fi
+  cat > "$cmd" <<SH
+#!/bin/sh
+# hualun-flow 入口（Hualun QQ2007 安装脚本生成）：程序在 ${FLOW_APP}，队列和锁在 ${FLOW_DATA}/state
+export HUALUN_FLOW_STATE="\${HUALUN_FLOW_STATE:-${FLOW_DATA}/state}"
+for py in python3.13 python3.12 python3.11 python3.10 python3; do
+  command -v "\$py" >/dev/null 2>&1 && exec "\$py" "${FLOW_APP}/hualun-flow" "\$@"
+done
+echo "hualun-flow 要 python3，没找到" >&2; exit 1
+SH
+  chmod +x "$cmd"
+  record "$cmd"
+  say "  命令 hualun-flow"
+  if [ -L "$dst" ]; then
+    warn "${dst} 是软链接（你自己接的版本），Skill 跳过不装。"
+  else
+    if [ -e "$dst" ]; then backup_before_replace "$dst" agy-skills; rm -rf "$dst"; fi
+    mkdir -p "$AGY_SKILLS"
+    cp -R "${REPO}/skills/hualun-flow" "$dst"
+    find "$dst" -name .DS_Store -delete 2>/dev/null || true
+    find "$dst" -type f -name '*.md' | while IFS= read -r f; do
+      CALL="$CALL_NAME" DATADIR="$DATA" python3 - "$f" <<'PY3'
+import os, sys
+p = sys.argv[1]
+t = open(p, encoding="utf-8").read()
+open(p, "w", encoding="utf-8").write(t.replace("__CALLNAME__", os.environ["CALL"]).replace("__DATA__", os.environ["DATADIR"]))
+PY3
+    done
+    record "$dst"
+    say "  Skill ${dst}"
+  fi
+  add_next "Flow 出图出视频（hualun-flow）：自己装 Ego 浏览器（https://lite.ego.app/ ），在 Ego 里登录 Google 账号、打开 Google Flow（https://flow.google.com/ ），Flow 账号要有可用点数；国内网络要能连上 Google。"
+}
+if [ -d "${REPO}/skills/hualun-flow" ] && { want_agent gemini || command -v agy >/dev/null 2>&1; }; then
+  install_flow || warn "hualun-flow 没装好，其他照常。"
+fi
+
 # ---------- 5.5 接上 Claude Code：状态栏（额度栏数据）、会话钩子（聊天窗读记录、休眠）、进度条插件、重启后自动接回 ----------
 # 只在用了 Claude Code（含 DeepSeek / 网关）时做；--yes 时默认接。你已有的 statusLine 不覆盖。
 CC_REC="${DATA}/.herdr-qq-cc-settings.json"

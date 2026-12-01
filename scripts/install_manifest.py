@@ -64,6 +64,8 @@ DIR_NOTES = [
     ("sleep.json、sleep-archive.json、close-log.jsonl", "休眠、归档的对话列表"),
     ("paste/", "聊天窗粘贴的图片（7 天后自动进废纸篓）"),
     ("tools/", "帮你装的 Node.js 和用它装的 AI 工具（只有帮装过才有）"),
+    ("flow-app/", "Flow 出图出视频程序 hualun-flow（选了 Gemini 才有；卸载时移除）"),
+    ("flow/", "hualun-flow 的队列（state/）和生成的图片视频（outputs/），卸载不删"),
     (".herdr-qq-*", "安装记录：装了什么、改了什么，卸载靠它们（别删）"),
 ]
 
@@ -110,6 +112,7 @@ def write(data, repo, pointer):
         (os.path.join(HOME, ".config/herdr-app/themes"), "Herdr 主题（皮肤）"),
         (os.path.join(HOME, ".local/bin"), "命令（命令文件夹）"),
         (os.path.join(HOME, ".claude/mods"), "Claude Code 插件"),
+        (os.path.join(HOME, ".gemini/config/skills"), "Gemini（agy）Skill"),
     ]
     shown = set()
     for d, name in labels:

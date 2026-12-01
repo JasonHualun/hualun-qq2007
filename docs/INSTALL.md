@@ -92,6 +92,7 @@ cd hualun-qq2007
    - `herdr-gemini`：开 Gemini（agy）子对话，派活给 Gemini、收回报。
    - `hualun-qq-friends`：建 Bot、改人设、管好友分类（带 `scripts/check_bots.py` 自查）。
    同名 Skill 目录如果是你自己接的软链接，就跳过不装。
+   - 选了 Gemini（或本机已有 `agy`）时，另装 Flow 出图出视频技能 `hualun-flow`：从 GitHub 下载 [hualun-hajimi-flow](https://github.com/JasonHualun/hualun-hajimi-flow) 的固定提交 `b84d248`（MIT）到数据文件夹的 `flow-app/`，入口命令 `~/.local/bin/hualun-flow`，队列和生成的图片视频放数据文件夹的 `flow/`，Skill 装进 agy 的全局 Skill 目录 `~/.gemini/config/skills/hualun-flow/`。下载失败只提示、不影响别的。Ego 浏览器是第三方应用，不帮装：要自己装 [Ego](https://lite.ego.app/)、在里面登录 Google 账号并打开 Google Flow，Flow 账号要有点数，国内网络要能连上 Google。
    然后问你三件事（`--yes` 时都默认接；没装 Claude Code、只装了 Gemini 等的，后两件不问、直接跳过）：
    - 要不要把 Agent 接上 Herdr QQ：在 Claude Code 的 `~/.claude/settings.json` 里加状态栏命令和两个会话钩子，在 agy 的设置里加状态栏命令。为什么要接、接了什么、你已有状态栏怎么办，见下面「底部额度栏和会话钩子」。
    - 要不要装自带的进度条插件 plan-progress，见下面「群顶部「📌 群任务清单」和侧栏进度条」。
@@ -330,6 +331,7 @@ Herdr 开的对话终端都是「保活」的（`hc` 的 keep）：电脑或 Her
 - 装上去的插件、命令、布局、主题挪到 `~/.herdr-qq-backup/<时间>-uninstalled/`，不直接删除，确认不要了再自己删。只会挪安装目录里、名字是本项目的那些文件。
 - 合并进 `keys.json` 的快捷键撤掉（你后来改过的那几个不动）。
 - 四个 Skill（`hualun-dispatcher`、`herdr-subchat`、`herdr-gemini`、`hualun-qq-friends`）从 `~/.claude/skills/` 挪走（软链接的不碰）。
+- 装过 `hualun-flow` 的：`~/.gemini/config/skills/hualun-flow`（软链接的不碰）、`~/.local/bin/hualun-flow` 和数据文件夹里的 `flow-app/` 一起挪走；数据文件夹里的 `flow/`（队列和生成的图片视频）不删。
 - 汉化插件（仓库里那几个 `zh-*` 和 `toast-edited`）一起挪走；你自己别的 `zh-*` 插件不碰。
 - 接进 Claude Code / agy 设置里的状态栏命令、会话钩子和进度条插件撤回（只撤安装脚本加的；你自己的状态栏、你自己装的 plan-progress 不碰），见上面「底部额度栏和会话钩子」；`~/.claude/mods/plan-progress` 挪进备份。
 - 启动文件（`~/.zshrc` 等）里「重启后自动接回」那一段整段删掉，其余逐字不动。

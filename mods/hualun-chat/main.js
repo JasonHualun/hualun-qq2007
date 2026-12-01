@@ -107,6 +107,8 @@ const hcErr = (raw) => {
   if (/not_found|no terminal|exited|finished|not live|lost/i.test(s)) return "这个对话已经关了";
   return "没发出去，去终端看看";
 };
+// Pi（pi-coding-agent）：Herdr 状态里 app 就是 pi；也按启动命令认
+const isPiOf = (app, g) => app === "pi" || (g.argv ?? []).some((x) => /(^|\/)pi$/.test(String(x)));
 // 先 hc get 确认在干活再按 Esc；等拍板 / 空闲 / 睡着的一律不按。返回是否按了。
 async function escIfWorking(addr) {
   try {
@@ -321,7 +323,7 @@ export default class Chat extends View {
         if (pct !== c?.pct) { this.ctxCache.set(key, { at: Date.now(), pct }); cx.notify(); }
       })();
     }
-    return c?.pct ?? this.codexCtx?.get(addr) ?? null;
+    return c?.pct ?? this.codexCtx?.get(addr) ?? this.piCtx?.get(addr) ?? null;
   }
 
   saveDraft(addr = this.draftAddr || this.addr) {
@@ -401,13 +403,15 @@ export default class Chat extends View {
         this.bgNote = bgOnly(g) ? `这一轮已经停下等你了，后台还挂着 ${bgCount(g)} 个任务（计时、渲染之类），消息可以直接发；想看它在跑什么，点右下「聊天记录 / 终端」。` : "";
         const isAgy = /antigravity|agy|gemini/.test(app) || (g.argv ?? []).some((x) => x === "agy");
         const isCodex = /codex/.test(app) || (g.argv ?? []).some((x) => x === "codex");
+        const isPi = isPiOf(app, g);
         const sub = shared("hualun.chatTarget");
         // DeepSeek 借 Claude Code 外壳跑，按启动命令里的 deepseek-code 认出来，别标成 Claude Code
         const isDS = (g.argv ?? []).some((x) => /(^|\/)deepseek-code$/.test(String(x)));
         // 接了 API 网关（侧栏插件按 Claude Code 设置认出来的），标网关的名字
-        this.agentLabel = isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
+        this.agentLabel = isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isPi ? "Pi" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
         this.isAgy = isAgy;
         this.isCodex = isCodex;
+        this.isPi = isPi;
         this.title = g.labels?.["qq.nick"] || (sub?.addr === addr && sub?.name) || String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "") || g.name || this.agentLabel;
         // 好友 Bot：发言人显示 Bot 名字，不显示 Claude Code / Gemini（按昵称、标签页名去 friends.json 对）
         const bot = await this.botNameOf(g);
@@ -424,9 +428,14 @@ export default class Chat extends View {
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
           r = await exec("python3", [script, "codex", pid, cwd, cms]);
+        } else if (isPi) {
+          const pid = String(g.foreground?.pid ?? g.pid ?? "");
+          const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
+          const cms = String(g.created_ms ?? 0);
+          r = await exec("python3", [script, "pi", pid, cwd, cms]);
         } else {
           const sid = g.labels?.["revive.session"];
-          if (!sid) { this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "这个对话还没有聊天记录（支持 Claude Code / Gemini(Antigravity) / Codex 对话），点右上角「终端」看原样。"; this.publishFiles(addr, []); return; }
+          if (!sid) { this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "这个对话还没有聊天记录（支持 Claude Code / Gemini(Antigravity) / Codex / Pi 对话），点右上角「终端」看原样。"; this.publishFiles(addr, []); return; }
           r = await exec("python3", [script, "claude", sid]);
           // 复制老记录开的对话（--resume 老会话 --fork-session）：发第一句之前新记录文件还没写出来，先显示老的那份
           const argv = g.argv ?? [];
@@ -442,6 +451,14 @@ export default class Chat extends View {
         this.activity = data.activity || "思考回复";
         // Codex 没有状态栏钩子，上下文占比由 talk.py 从它的会话记录里算出来
         if (typeof data.ctx === "number") (this.codexCtx ??= new Map()).set(addr, data.ctx);
+        // Pi 不写上下文文件，但底部状态栏自己显示「2.1%/1.0M」：读屏幕最后几行取这个数
+        if (isPi) {
+          try {
+            const tail = String((await exec("hc", ["read", addr])).stdout || "").split("\n").slice(-6).join("\n");
+            const mm = /(\d+(?:\.\d+)?)%\/\d+(?:\.\d+)?[kKmM]\b/.exec(tail);
+            if (mm) (this.piCtx ??= new Map()).set(addr, Math.round(Number(mm[1])));
+          } catch {}
+        }
         if (data.title) {
           this.title = data.title;
           const prev = shared("hualun.chatTitles") || {};
@@ -515,6 +532,7 @@ export default class Chat extends View {
             const st = String(g.status?.state ?? g.status ?? "").toLowerCase();
             const isAgy = /antigravity|agy|gemini/.test(app) || (g.argv ?? []).some((x) => x === "agy");
             const isCodex = /codex/.test(app) || (g.argv ?? []).some((x) => x === "codex");
+            const isPi = isPiOf(app, g);
             const displayName = (!m.isParent && g.labels?.["qq.nick"]) ? g.labels["qq.nick"] : m.name;
             if (!detectedMode && g.labels?.["qq.mode"]) detectedMode = g.labels["qq.mode"];
             if (busyOf(g)) typing.push(displayName);
@@ -524,6 +542,7 @@ export default class Chat extends View {
               isParent: m.isParent,
               isAgy,
               isCodex,
+              isPi,
               sid: g.labels?.["revive.session"] || "",
               pid: String(g.foreground?.pid ?? g.pid ?? ""),
               cwd: String(g.foreground?.cwd ?? g.cwd ?? ""),
@@ -1146,7 +1165,7 @@ export default class Chat extends View {
     if (!grp?.parent && /^(\/btw(\s|$)|顺便问[：:\s])/.test(text)) {
       const q = text.replace(/^(\/btw|顺便问)[：:\s]*/, "").trim();
       if (!q) return notify({ title: "在「顺便问：」后面写上要问的话", level: "warning" });
-      if (this.isAgy) return notify({ title: "Gemini 不支持顺便问，只有 Claude 的对话能用", level: "warning" });
+      if (this.isAgy || this.isCodex || this.isPi) return notify({ title: `${this.isAgy ? "Gemini" : this.isCodex ? "Codex" : "Pi"} 不支持顺便问，只有 Claude 的对话能用`, level: "warning" });
       if (raw == null) { this.input.set_value(""); this.saveDraft(); }
       this.askBtw(cx, this.addr, q);
       return;

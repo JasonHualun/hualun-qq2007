@@ -39,6 +39,7 @@
 | 2 | DeepSeek | DeepSeek API Key（按量付费）。**中国大陆等用不了 Claude 的地方选这个** | 先装 Claude Code，再走下面「用 DeepSeek 的 API 跑 Claude Code」的 Key 流程 |
 | 3 | Gemini（agy） | Google 账号 | `curl -fsSL https://antigravity.google/cli/install.sh \| bash`，装到 `~/.local/bin/agy`（[来源](https://antigravity.google/docs/install?tab=cli)） |
 | 4 | Codex | ChatGPT 账号（Plus 及以上） | 先用官方原生安装器 `curl -fsSL https://chatgpt.com/codex/install.sh \| sh`（装到 `~/.local/bin`，不需要 Node.js），不行再用 npm 装 `@openai/codex`（要 Node.js 16+，[来源](https://github.com/openai/codex/blob/main/codex-cli/package.json)） |
+| 5 | Pi | 任意一家的 API Key（DeepSeek、Kimi、智谱、MiniMax、通义千问、OpenRouter 等），装完运行 `pi` 输入 `/login` 填 | 只有 npm 一条路：`@earendil-works/pi-coding-agent`（要 Node.js 22.19+，MIT，[来源](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)）。国内选它会自动走 npmmirror。第一次启动 Pi 会自己从 GitHub 下 fd、ripgrep 两个小工具，国内可能下不来（没实测，下不来时搜文件慢一点） |
 
 Ollama 不在菜单里（它的官方安装要开机密码）：自己去 https://ollama.com 装好、`ollama pull` 一个模型，再运行本脚本就会自动接上。
 
@@ -49,7 +50,7 @@ Ollama 不在菜单里（它的官方安装要开机密码）：自己去 https:
 - **Node.js 按需处理**：只有要用 npm 装时才看 Node.js。你电脑上的 `node` / `npm` 版本够（Claude Code 要 22+，Codex 要 16+）就直接用，什么都不装、不提示；没有或太旧，才说明情况并问你要不要帮装。帮装的是 nodejs.org 官方的 Node.js 22 最新版（darwin-arm64，`--mirror` 时从 npmmirror 下，校验值仍尽量用官方的），下载后核对 SHA256，放进 `数据文件夹/tools/`，不动系统、不要管理员密码、不覆盖你原有的 Node；用它装的 AI 工具在 `数据文件夹/tools/npm-global/`，并在 `~/.local/bin` 放一个小启动脚本直接用这份 Node 跑，不改 PATH，你自己的 `node` 照旧。`--yes` 时不帮装 Node.js（`--install-agents` 不加 `--yes` 时照样会问）。
 - **同时勾了 Claude Code 和 DeepSeek**（或者 claude 已经登录了 Claude 订阅）：用并存模式，Key 校验通过后写进 `~/.claude-deepseek/deepseek-key`（权限 600），`claude` 保持原样走 Claude 账号，另加一家「DeepSeek」用 `deepseek-code` 启动（见下面「同时用 Claude 订阅和 DeepSeek」）。只勾 DeepSeek 的，`claude` 整个走 DeepSeek。
 - 所有提问都从键盘（`/dev/tty`）读，所以 `curl … | bash` 这样跑也能回答；没有终端时才读标准输入。
-- `--yes` 时不弹菜单、不帮装；脚本化部署用 `--install-agents claude,deepseek,gemini,codex` 指定要装哪几家（DeepSeek 还要配 `--deepseek-key-file`）。
+- `--yes` 时不弹菜单、不帮装；脚本化部署用 `--install-agents claude,deepseek,gemini,codex,pi` 指定要装哪几家（DeepSeek 还要配 `--deepseek-key-file`）。
 - 帮你装了什么记在 `数据文件夹/.herdr-qq-helped`，也写进 `数据文件夹/安装清单.md`；卸载时不删这些软件，只告诉你怎么删。
 
 ### 数据文件夹
@@ -119,7 +120,7 @@ cd hualun-qq2007
 |---|---|
 | `--yes` | 不提问，全按默认（已有配置一律保留；数据放默认位置；没装 Herdr 直接帮装；不弹 AI 工具菜单、不帮装、不装 Node.js） |
 | `--data-dir 路径` | 新装时数据文件夹放这里（默认 `~/hualun-qq2007`）；已经装过的照旧用原位置，这个参数不生效 |
-| `--install-agents 列表` | 不弹菜单，直接帮装这几家，逗号隔开：`claude,deepseek,gemini,codex` |
+| `--install-agents 列表` | 不弹菜单，直接帮装这几家，逗号隔开：`claude,deepseek,gemini,codex,pi` |
 | `--mirror` | 帮装时走国内镜像：npm 用 `https://registry.npmmirror.com`，Node.js 用 npmmirror（`--yes` 时也生效）；不加时，选了 DeepSeek 或官方地址 5 秒连不上也会自动走镜像 |
 | `--call-name 名字` | 直接指定称呼；已经装过时，用它重新运行就能改称呼（旧的 `profile.json` 先备份）。示例 Bot 人设里的称呼是第一次安装时写进去的，不会跟着改 |
 | `--deepseek` | 接入 DeepSeek（本机没装 Claude Code 会先帮你装） |

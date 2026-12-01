@@ -3,7 +3,7 @@
 # 用法：./install.sh [--yes] [--data-dir 路径] [--install-agents 列表] [--mirror] [--call-name 名字] [--deepseek | --no-deepseek] [--deepseek-key-file 文件] [--gateway 网关地址 [--gateway-name 名字]] [--no-open-permissions]
 #   --yes              不提问，全部按默认（已有配置一律保留、不覆盖；数据放默认位置；没装 Herdr 直接帮装；不弹 AI 工具菜单、不帮装、不装 Node）
 #   --data-dir         新装时数据文件夹放这里（默认 ~/hualun-qq2007）；已经装过的照旧用原来的位置，不搬
-#   --install-agents   不弹菜单，直接帮装这几家（逗号隔开）：claude,deepseek,gemini,codex
+#   --install-agents   不弹菜单，直接帮装这几家（逗号隔开）：claude,deepseek,gemini,codex,pi
 #   --mirror           帮装时走国内镜像：npm 用 registry.npmmirror.com、Node.js 用 npmmirror（--yes 时也生效）
 #   --call-name        想被 AI 怎么称呼，默认「你」；已装过时用它可以直接改称呼
 #   --deepseek         接入 DeepSeek（本机没装 Claude Code 会先帮你装）
@@ -76,9 +76,9 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { echo "--install-agents 后面要跟列表，比如 claude,codex" >&2; exit 2; }
       shift; INSTALL_AGENTS="$(printf '%s' "$1" | tr ',' ' ')"
       for _a in $INSTALL_AGENTS; do
-        case "$_a" in claude|deepseek|gemini|codex) ;;
+        case "$_a" in claude|deepseek|gemini|codex|pi) ;;
           ollama) echo "--install-agents 不再帮装 Ollama：自己装好（https://ollama.com ）并 ollama pull 一个模型，重新运行本脚本会自动接上" >&2; exit 2 ;;
-          *) echo "--install-agents 不认识：${_a}（只能是 claude,deepseek,gemini,codex）" >&2; exit 2 ;; esac
+          *) echo "--install-agents 不认识：${_a}（只能是 claude,deepseek,gemini,codex,pi）" >&2; exit 2 ;; esac
       done
       [ -n "$INSTALL_AGENTS" ] || { echo "--install-agents 后面的列表是空的" >&2; exit 2; } ;;
     --mirror) USE_MIRROR=1 ;;
@@ -486,6 +486,22 @@ install_codex() {
   return 1
 }
 
+# 装 Pi（pi-coding-agent，MIT）：只有 npm 一条路（要 Node.js 22.19+），npmmirror 上有，国内走镜像装得上。
+# 来源：https://www.npmjs.com/package/@earendil-works/pi-coding-agent
+install_pi() {
+  if command -v pi >/dev/null 2>&1; then say "  已经有 pi 命令，跳过安装。"; return 0; fi
+  say "正在安装 Pi..."
+  npm_install_user @earendil-works/pi-coding-agent 22 pi || true
+  use_local_bin; command -v pi >/dev/null 2>&1 && note_helped "pi:$(npm_how)"
+  if command -v pi >/dev/null 2>&1; then
+    say "  ✅ Pi 装好了"
+    add_next "Pi：终端里运行 pi，输入 /login 选一家（DeepSeek、Kimi、智谱、通义等）填 API Key；第一次启动它会自己下载 fd 和 ripgrep 两个搜索小工具。"
+    return 0
+  fi
+  warn "Pi 没装上。手动装法：npm install -g @earendil-works/pi-coding-agent（国内网络加 --registry=https://registry.npmmirror.com）"
+  return 1
+}
+
 # 装 Gemini（agy，Google Antigravity 的命令行）：官方脚本，装到 ~/.local/bin/agy，不用管理员密码
 # 来源：https://antigravity.google/docs/install?tab=cli
 install_agy() {
@@ -755,9 +771,9 @@ if ! command -v zstd >/dev/null 2>&1 \
   say "（提示：没装 zstd，Codex 对话的聊天记录读不了、只能看终端；brew install zstd 后就行，其他功能不受影响）"
 fi
 
-# 命令 → 插件里的 provider id（顺序即默认优先级：claude > agy > codex > ollama）
-CMDS=(claude agy codex ollama)
-PIDS=(claude gemini codex ollama)
+# 命令 → 插件里的 provider id（顺序即默认优先级：claude > agy > codex > pi > ollama）
+CMDS=(claude agy codex pi ollama)
+PIDS=(claude gemini codex pi ollama)
 DS_CODE_DIR="${HOME}/.claude-deepseek"
 detect_agents() {
 FOUND=()
@@ -824,17 +840,22 @@ elif [ "$ASSUME_YES" = 0 ]; then
     say "  4) Codex —— OpenAI 出的，用 ChatGPT 账号登录"
     MENU_IDS="${MENU_IDS} 4"
   fi
+  if ! command -v pi >/dev/null 2>&1; then
+    say "  5) Pi —— 开源的通用外壳，能接 DeepSeek、Kimi、智谱、MiniMax、通义千问等各家 API Key；国内也装得上"
+    MENU_IDS="${MENU_IDS} 5"
+  fi
   if [ -n "$MENU_IDS" ]; then
     MENU_DONE=1
     a="$(ask "输入编号（多个用空格或逗号隔开，直接回车跳过）：" "")"
     for n in $(printf '%s' "$a" | sed 's/，/ /g; s/,/ /g'); do
       case " ${MENU_IDS} " in *" ${n} "*) ;; *) warn "没有 ${n} 这个选项，忽略。"; continue ;; esac
       case "$n" in 1) AGENT_PICK="${AGENT_PICK} claude" ;; 2) AGENT_PICK="${AGENT_PICK} deepseek" ;;
-                   3) AGENT_PICK="${AGENT_PICK} gemini" ;; 4) AGENT_PICK="${AGENT_PICK} codex" ;; esac
+                   3) AGENT_PICK="${AGENT_PICK} gemini" ;; 4) AGENT_PICK="${AGENT_PICK} codex" ;;
+                   5) AGENT_PICK="${AGENT_PICK} pi" ;; esac
     done
     [ -n "$AGENT_PICK" ] || say "  跳过，不帮装。"
   else
-    say "  四家都装了，不用再装。"
+    say "  这几家都装了，不用再装。"
   fi
 fi
 DS_DONE=0
@@ -845,7 +866,7 @@ if [ -n "$AGENT_PICK" ]; then
   if [ "$USE_MIRROR" = 0 ]; then
     if want_agent deepseek; then
       USE_MIRROR=1; say "  选了 DeepSeek：Node.js 和 npm 改走国内镜像（npmmirror），国内网络也装得上。"
-    elif want_agent claude || want_agent codex; then
+    elif want_agent claude || want_agent codex || want_agent pi; then
       if ! curl -fsS -o /dev/null --connect-timeout 5 -m 8 -I https://nodejs.org/dist/ 2>/dev/null \
          || ! curl -fsS -o /dev/null --connect-timeout 5 -m 8 -I https://registry.npmjs.org/ 2>/dev/null \
          || { want_agent claude && ! curl -fsS -o /dev/null --connect-timeout 5 -m 8 -I https://claude.ai/install.sh 2>/dev/null; }; then
@@ -872,6 +893,7 @@ if [ -n "$AGENT_PICK" ]; then
   fi
   want_agent gemini && { install_agy || true; }
   want_agent codex && { install_codex || true; }
+  want_agent pi && { install_pi || true; }
   say ""
   say "== 装完再查一遍 =="
   detect_agents
@@ -880,7 +902,7 @@ fi
 FULL_FOUND=0
 if [ ${#FOUND[@]} -gt 0 ]; then
   for p in "${FOUND[@]}"; do
-    case "$p" in claude|gemini|codex) FULL_FOUND=1 ;; esac
+    case "$p" in claude|gemini|codex|pi) FULL_FOUND=1 ;; esac
   done
 fi
 

@@ -22,7 +22,7 @@
 - **群聊**：几个 Bot 拉进一个群，一起讨论或分工
 - **拍板卡**：AI 需要你确认时，卡片弹出来点一下就行
 - **工作台巡检**：几个对话各开 git worktree 并行改同一个项目，Herdr 建的工作台合完自动清掉（你自己建的只提醒不删），没收尾的在侧栏挂一条黄条，点一下开个对话帮你查清楚再决定合并还是丢掉
-- **接你已有的 Agent**：Claude Code、Gemini（agy）、Codex、本地模型，装了哪个用哪个（支持程度见下面「目前的限制」）
+- **接你已有的 Agent**：Claude Code、Gemini（agy）、Codex、Pi、本地模型，装了哪个用哪个（支持程度见下面「目前的限制」）
 - **总控好友**：内置「冷少·项目总控」，帮你把一件活拆成任务、排好先后、派给别的 Bot、盯着验收。别的 Bot 遇到大活也会提议交给它。**冷少最好用你电脑上最强的模型**（安装时默认设成你主力 AI 的最强档：Claude 用 Opus、DeepSeek 用 V4 Pro），第一次用时它会先盘点你装了哪些 AI、各自擅长什么，写成档案给你过目
 - **自带 8 个好友**：冷少·项目总控、项目管家、写手小葵、查资料百事通（「★我的AI小伙伴灬」），陪聊解闷的大肥鱼（「暖阳·☆成长生活圈灬」），MrBeast 操盘手、芒格合伙人、润之军师三位参谋（「天机·ミ参谋智囊团灬」，各带一个视角 Skill）。除冷少外都用你本机默认的 AI
 - **子对话 / 分身**：让一个对话派出挂在它下面的子对话去干活，干完回报；也能开同一个 Bot 的分身
@@ -38,7 +38,7 @@
 
 - **Apple 芯片（M1 及以后）的 Mac**：Herdr 的 macOS 版只支持 Apple 芯片，Intel Mac 装不了
 - Herdr：没装也行，安装脚本会问一句，帮你用官方命令装最新版并打开一次
-- 一个 AI Agent 命令行：Claude Code、DeepSeek（借 Claude Code 外壳）、Gemini（agy）、Codex 或 Ollama（本地模型要先 `ollama pull` 一个模型）
+- 一个 AI Agent 命令行：Claude Code、DeepSeek（借 Claude Code 外壳）、Gemini（agy）、Codex、Pi 或 Ollama（本地模型要先 `ollama pull` 一个模型）
   - 没装的，安装脚本会列出来让你勾，勾哪个装哪个（都装在你自己的用户目录，不要管理员密码）；登录、填 Key 由你自己来。Ollama 不帮装，自己装好、下了模型，安装脚本会自动接上
   - **在中国大陆等用不了 Claude 的地方，选 DeepSeek**：用 DeepSeek 的 API 跑（按量付费），你只需要一个 DeepSeek API Key
 - python3 3.9 或更新（macOS 自带的就够）
@@ -53,17 +53,19 @@
 
 各家 Agent 的支持程度不一样，Claude Code 和 Gemini（agy）最完整：
 
-| 功能 | Claude Code | Gemini（agy） | Codex | 本地模型（Ollama） |
-|---|---|---|---|---|
-| 开对话、拉群、拍板卡 | ✅ | ✅ | ✅ | ✅ |
-| QQ 聊天窗里看聊天记录 | ✅ | ✅ | ✅（需要 zstd） | ❌ 只能在终端视图里看 |
-| 群聊汇总里显示它的发言 | ✅ | ✅ | ✅（需要 zstd） | ❌ |
-| 在图形界面里点好友开对话时带上人设 | ✅ | ✅ | ✅ | ❌ 没有人设（用命令行 `herdr-new-chat --bot` 开、或当群成员时有） |
-| 侧栏卡片第二行显示「在聊什么」 | ✅ | ✅ | ❌ 见下 | ❌ 见下 |
-| 休眠、点一下接着聊 | ✅ | ❌ | ❌ | ❌ |
-| 电脑或 Herdr 重启后自动接回对话 | ✅（zsh；bash 要求登录 shell 是 bash） | ❌ | ❌ | ❌ |
-| 进度条、群任务清单（plan-progress） | ✅ | ❌ | ❌ | ❌ |
-| 子对话、分身、Gemini 子对话这几个 Skill | ✅ | ❌ 要本机有 claude 命令 | ❌ 同左 | ❌ 同左 |
+Pi（[pi-coding-agent](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)，MIT）是 Claude Code 装不上或不想用时的备选：一个外壳接 DeepSeek、Kimi、智谱、MiniMax、通义千问等各家 API Key，国内 npm 镜像装得上；开好友时在 Pi 下面的模型写成「厂家/模型」（如 `deepseek/deepseek-flash`），空着就用 Pi 里 `/login` 设好的默认模型。底栏的上下文占比读的是 Pi 自己状态栏上的数。
+
+| 功能 | Claude Code | Gemini（agy） | Codex | Pi | 本地模型（Ollama） |
+|---|---|---|---|---|---|
+| 开对话、拉群、拍板卡 | ✅ | ✅ | ✅ | ✅（Pi 默认不问权限，基本不出拍板卡） | ✅ |
+| QQ 聊天窗里看聊天记录 | ✅ | ✅ | ✅（需要 zstd） | ✅ | ❌ 只能在终端视图里看 |
+| 群聊汇总里显示它的发言 | ✅ | ✅ | ✅（需要 zstd） | ✅ | ❌ |
+| 在图形界面里点好友开对话时带上人设 | ✅ | ✅ | ✅ | ✅ | ❌ 没有人设（用命令行 `herdr-new-chat --bot` 开、或当群成员时有） |
+| 侧栏卡片第二行显示「在聊什么」 | ✅ | ✅ | ❌ 见下 | ❌ 见下 | ❌ 见下 |
+| 休眠、点一下接着聊 | ✅ | ❌ | ❌ | ❌ | ❌ |
+| 电脑或 Herdr 重启后自动接回对话 | ✅（zsh；bash 要求登录 shell 是 bash） | ❌ | ❌ | ❌ | ❌ |
+| 进度条、群任务清单（plan-progress） | ✅ | ❌ | ❌ | ❌ | ❌ |
+| 子对话、分身、Gemini 子对话这几个 Skill | ✅ | ❌ 要本机有 claude 命令 | ❌ 同左 | ❌ 同左 | ❌ 同左 |
 
 选了 Gemini（或本机已有 agy）会顺带给 Gemini 装 Flow 出图出视频技能 hualun-flow（程序来自 [hualun-hajimi-flow](https://github.com/JasonHualun/hualun-hajimi-flow)，MIT）；要自己装 [Ego 浏览器](https://lite.ego.app/) 并在里面登录 Google 账号、打开 Google Flow。最好用登 Gemini 的那个有会员订阅的账号，Flow 每月约 1000 点，新号点数很少。
 
@@ -89,7 +91,7 @@ cd hualun-qq2007
 - 查你电脑上有哪些 Agent，没装的列成菜单让你勾（可多选，回车跳过）；下载失败时问你要不要改用国内镜像重试，不会自己偷偷换源
 - 第一次装会问数据（好友、记忆本）放哪，默认 `~/hualun-qq2007`，回车就行；也可以 `--data-dir 路径` 直接指定。以前装过的照旧用原来的位置，不问也不搬
 - 优先用各家官方安装器（不需要 Node.js）；只有要用 npm 装、而你电脑上没有或 Node.js 太旧时，才问你要不要帮装一份 Node.js（放进数据文件夹，不动系统、不要密码）
-- `--yes` 时不弹菜单、不帮装 AI 工具和 Node.js；脚本化部署用 `--install-agents claude,deepseek,gemini,codex` 指定要装的，加 `--mirror` 直接走国内镜像
+- `--yes` 时不弹菜单、不帮装 AI 工具和 Node.js；脚本化部署用 `--install-agents claude,deepseek,gemini,codex,pi` 指定要装的，加 `--mirror` 直接走国内镜像
 - 装完在数据文件夹里生成一份 `安装清单.md`：装了什么、放在哪、改了哪些配置、怎么删，人和 AI 都能看懂
 - Claude Code 和 DeepSeek 都勾：Claude 照常用你的账号，DeepSeek 另作一家（`deepseek-code`）
 - 卸载不会删帮你装的 Herdr、AI 工具和 Node.js（已经是你的软件了），也不删数据文件夹里你的数据，只在最后告诉你怎么删

@@ -56,6 +56,7 @@ const DEFAULT_MODELS_CFG = {
     { id: "claude", label: "Claude", defaultModel: "opus", defaultLevel: "medium", models: [{ id: "opus", label: "Opus 5.5" }, { id: "sonnet", label: "Sonnet" }, { id: "haiku", label: "Haiku" }], levels: ["low", "medium", "high"] },
     { id: "gemini", label: "Gemini", defaultModel: "gemini-4-neon", defaultLevel: "medium", models: [{ id: "gemini-4-neon", label: "4 Neon" }, { id: "gemini-4-carbon", label: "4 Carbon" }, { id: "gemini-4-argon", label: "4 Argon" }, { id: "gemini-3.8-flash", label: "3.8 Flash" }], levels: ["low", "medium", "high"] },
     { id: "codex", label: "Codex", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
+    { id: "pi", label: "Pi", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
     // 本地模型名因人而异：安装脚本从 `ollama list` 取，写进 models.json；这里不写死任何模型名。
     { id: "ollama", label: "本地模型", defaultModel: "", defaultLevel: "", models: [], levels: [] },
   ],
@@ -104,8 +105,9 @@ function resolvePv(cfg, providerId) {
   const id = providerId || c.defaultProvider || ps[0]?.id;
   return ps.find((x) => x.id === id) ?? null;
 }
-// 只有 Claude 外壳（claude / deepseek）能把人设放进启动参数；其他家要等起来后再发。
-const embedsPersona = (pv) => pv?.id === "claude" || pv?.id === "deepseek";
+// Claude 外壳（claude / deepseek）和 Pi 能把人设放进启动参数；其他家要等起来后再发。
+// Pi 也能用 --append-system-prompt 在启动时带上人设
+const embedsPersona = (pv) => pv?.id === "claude" || pv?.id === "deepseek" || pv?.id === "pi";
 // 本地模型名只允许常见字符，防止被拼进命令里执行。
 const OLLAMA_NAME = /^[A-Za-z0-9._:\/-]+$/;
 
@@ -124,6 +126,19 @@ function buildLaunchArgv(cfg, providerId, submodel, level, persona = "") {
     const argv = ["codex"];
     if (m) argv.push("--model", m);
     if (lv) argv.push("-c", `model_reasoning_effort="${lv}"`);
+    return argv;
+  }
+  if (pv.id === "pi") {
+    // Pi：模型写成「厂家/模型」（如 deepseek/deepseek-flash），空着就用 Pi 自己设的默认模型；Key 在 Pi 里 /login 填
+    const argv = ["pi"];
+    if (m) argv.push("--model", m);
+    if (lv) argv.push("--thinking", lv);
+    const fullPrompt = [persona, chatStyle()].filter(Boolean).join("\n\n");
+    if (fullPrompt) {
+      const path = `${DATA}/personas/${hash53(fullPrompt)}.md`;
+      argv.push("--append-system-prompt", path);
+      argv.persona = { path, text: fullPrompt };
+    }
     return argv;
   }
   if (pv.id === "ollama") {
@@ -1780,6 +1795,8 @@ export default class Agents extends View {
                   ? { bg: skc("#e8f3ff"), bd: skc("#8abae8"), fg: "#1d5fa3", dot: "#2563eb" }
                   : pv.id === "codex"
                     ? { bg: "#ecfdf5", bd: "#86efac", fg: "#166534", dot: "#16a34a" }
+                  : pv.id === "pi"
+                    ? { bg: "#f1f5f9", bd: "#94a3b8", fg: "#334155", dot: "#475569" }
                     : pv.id === "ollama"
                       ? { bg: "#f3e8ff", bd: "#c4b5fd", fg: "#6b21a8", dot: "#9333ea" }
                       : { bg: "#fff1e6", bd: "#e5b892", fg: "#9c4a0d", dot: "#ea580c" };
@@ -2845,7 +2862,7 @@ export default class Agents extends View {
         if (!s) return "";
         const prog = a.program?.name;
         const pkey = (a.program?.key || "").toLowerCase();
-        if (s === prog || s.toLowerCase() === pkey || /^(claude code|agy|antigravity|codex|zsh|bash)$/i.test(s)) return "";
+        if (s === prog || s.toLowerCase() === pkey || /^(claude code|agy|antigravity|codex|pi|zsh|bash)$/i.test(s)) return "";
         if (/^[~/]|^[A-Za-z]:\\/.test(String(cand ?? "").replace(/^[^\p{L}\p{N}~/]+/u, "")) || s.includes("@")) return "";
         if (s === baseTask || s === task || task.includes(s)) return "";
         if (s === a.address || /^t[0-9a-z]{1,4}$/i.test(s)) return "";

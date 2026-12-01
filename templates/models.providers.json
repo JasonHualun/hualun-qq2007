@@ -103,5 +103,22 @@
       }
     ],
     "levels": []
+  },
+  "pi": {
+    "id": "pi",
+    "label": "Pi",
+    "defaultModel": "",
+    "defaultLevel": "medium",
+    "models": [
+      {
+        "id": "",
+        "label": "默认"
+      }
+    ],
+    "levels": [
+      "low",
+      "medium",
+      "high"
+    ]
   }
 }

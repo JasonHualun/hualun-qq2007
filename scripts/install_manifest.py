@@ -41,6 +41,8 @@ def helped_lines(data):
         "codex:npm": ("Codex（npm）", "npm uninstall -g --prefix ~/.local @openai/codex（设置在 ~/.codex）"),
         "codex:native": ("Codex（官方安装器）", "rm -f ~/.local/bin/codex，再删 ~/.codex/packages（整个 ~/.codex 是它的设置和记录）"),
         "codex:npm-tools": ("Codex（用帮装的 Node 装）", f"rm -f ~/.local/bin/codex，再删 {tools}/npm-global 里的 @openai/codex（设置在 ~/.codex）"),
+        "pi:npm": ("Pi（npm）", "npm uninstall -g --prefix ~/.local @earendil-works/pi-coding-agent（设置、Key 和聊天记录在 ~/.pi）"),
+        "pi:npm-tools": ("Pi（用帮装的 Node 装）", f"rm -f ~/.local/bin/pi，再删 {tools}/npm-global 里的 @earendil-works/pi-coding-agent（设置、Key 和聊天记录在 ~/.pi）"),
         "agy:native": ("Gemini（agy）", "rm -f ~/.local/bin/agy（设置在 ~/.gemini/antigravity-cli）"),
         "node:tools": ("Node.js（只给本插件帮装的 AI 工具用）", f"删掉 {tools} 里的 node 和 node-v*-darwin-arm64（先删上面用它装的 AI 工具）；没碰系统里的 Node"),
         # 旧版本会帮装 Ollama，记录里可能还有

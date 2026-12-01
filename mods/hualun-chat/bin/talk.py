@@ -664,6 +664,112 @@ def run_codex(pid, cwd, created_ms=0):
             msgs.append(ai)
     return {"stamp": str(os.path.getmtime(f)), "msgs": attach_media(msgs), "activity": tool_label(last_tool), "ctx": ctx}
 
+# Pi（pi-coding-agent）的会话记录：~/.pi/agent/sessions/--<工作目录>--/<时间>_<会话号>.jsonl，格式官方写在 docs/session-format.md。
+# 第一行 {"type":"session","cwd":...}；对话是 {"type":"message","message":{"role":"user|assistant|toolResult",...}}。
+def pi_sessions_root():
+    return os.environ.get("PI_CODING_AGENT_SESSION_DIR") or os.path.join(os.path.expanduser("~"), ".pi", "agent", "sessions")
+
+def find_pi_file(cwd, created_ms=0):
+    root = pi_sessions_root()
+    if not os.path.isdir(root):
+        return ""
+    start = (created_ms or 0) / 1000.0
+    want = os.path.normpath(cwd or "")
+    cands = []
+    for f in glob.glob(os.path.join(root, "*", "*.jsonl")):
+        try:
+            mt = os.path.getmtime(f)
+            if start and mt < start - 120:
+                continue
+            with open(f, encoding="utf-8") as fh:
+                head = json.loads(fh.readline() or "{}")
+        except Exception:
+            continue
+        if head.get("type") != "session":
+            continue
+        if want and os.path.normpath(str(head.get("cwd") or "")) != want:
+            continue
+        try:
+            t0 = datetime.fromisoformat(str(head.get("timestamp", "")).replace("Z", "+00:00")).timestamp()
+        except Exception:
+            t0 = mt
+        if start and t0 < start - 120:
+            continue
+        cands.append((t0, f))
+    if not cands:
+        return ""
+    cands.sort()
+    # 有开终端时间：取开终端之后最早建的那份（同目录下更晚的是别的 Pi 对话）；没有就取最新的
+    return cands[0][1] if start else cands[-1][1]
+
+def run_pi(pid, cwd, created_ms=0):
+    f = find_pi_file(cwd, created_ms)
+    if not f:
+        return {"stamp": "", "msgs": [], "activity": ""}
+    rounds = []
+    last_tool = ""
+    title = ""
+    try:
+        lines = open(f, encoding="utf-8").read().splitlines()
+    except Exception:
+        return {"stamp": "", "msgs": [], "activity": ""}
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except Exception:
+            continue
+        if e.get("type") == "session_info" and e.get("name"):
+            title = str(e.get("name"))
+            continue
+        if e.get("type") != "message":
+            continue
+        m = e.get("message") or {}
+        role = m.get("role")
+        ts_raw = e.get("timestamp", "")
+        content = m.get("content")
+        if isinstance(content, str):
+            parts = [{"type": "text", "text": content}]
+        else:
+            parts = content or []
+        if role == "user":
+            c = "\n".join(x.get("text", "") for x in parts if x.get("type") == "text")
+            q, relay_from = clean_user(c)
+            boot = is_boot_persona(c) or bool(re.search(r"你现在的固定身份是", c[:600]))
+            if not q and not boot:
+                continue
+            last_tool = ""
+            ts = to_ts(ts_raw)
+            me = None
+            if q:
+                me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": q[:2000]}
+                if relay_from:
+                    me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
+            rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
+        elif role == "assistant" and rounds:
+            ai = rounds[-1][1]
+            a = "\n".join(x.get("text", "") for x in parts if x.get("type") == "text").strip()
+            if a:
+                ai["text"].append(a[:6000])
+            for x in parts:
+                if x.get("type") == "toolCall":
+                    ai["tools"] += 1
+                    last_tool = x.get("name", "")
+            if not ai["t"]:
+                ai["t"] = hm(ts_raw)
+                t_ai = to_ts(ts_raw)
+                if t_ai:
+                    ai["ts"] = t_ai
+        if len(rounds) > 80:
+            rounds = rounds[-30:]
+    msgs = []
+    for me, ai in rounds[-30:]:
+        if me:
+            msgs.append(me)
+        if ai["text"] or ai["tools"]:
+            ai["text"] = "\n\n".join(ai["text"])
+            msgs.append(ai)
+    return {"stamp": str(os.path.getmtime(f)), "title": title, "msgs": attach_media(msgs), "activity": tool_label(last_tool)}
+
 GROUP_COLORS = ["#0b5cb8", "#7c3aed", "#b45309", "#0f766e", "#be185d", "#4338ca"]
 
 HC_RELAY = re.compile(r"<hc\b[^>]*>[\s\S]*?(</hc>|$)")
@@ -683,7 +789,7 @@ def run_group(members_json):
         _cms = int(_m.get("created_ms") or 0) / 1000.0
         _start = _cms if _cms > 0 else 0.0
         _sid = _m.get("sid") or ""
-        if _sid and not _m.get("isAgy") and not _m.get("isCodex"):
+        if _sid and not _m.get("isAgy") and not _m.get("isCodex") and not _m.get("isPi"):
             try:
                 _ts0 = [x.get("ts") for x in run_claude(_sid).get("msgs", []) if x.get("ts")]
                 if _ts0 and (_start == 0.0 or min(_ts0) < _start):
@@ -705,6 +811,8 @@ def run_group(members_json):
             res = run_agy(m.get("pid", ""), m.get("cwd", ""), int(m.get("created_ms") or 0), title_only=False)
         elif m.get("isCodex"):
             res = run_codex(m.get("pid", ""), m.get("cwd", ""), int(m.get("created_ms") or 0))
+        elif m.get("isPi"):
+            res = run_pi(m.get("pid", ""), m.get("cwd", ""), int(m.get("created_ms") or 0))
         else:
             res = run_claude(m.get("sid", "")) if m.get("sid") else {"stamp": "", "msgs": []}
         stamps.append(f"{m.get('addr')}:{res.get('stamp', '')}")
@@ -771,6 +879,11 @@ def main():
         cwd = args[2] if len(args) > 2 else ""
         cms = int(args[3]) if len(args) > 3 and args[3].isdigit() else 0
         res = run_codex(pid, cwd, cms)
+    elif mode == "pi":
+        pid = args[1] if len(args) > 1 else ""
+        cwd = args[2] if len(args) > 2 else ""
+        cms = int(args[3]) if len(args) > 3 and args[3].isdigit() else 0
+        res = run_pi(pid, cwd, cms)
     elif mode == "group":
         res = run_group(args[1] if len(args) > 1 else "[]")
     else:

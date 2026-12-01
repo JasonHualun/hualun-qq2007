@@ -59,12 +59,15 @@
 | QQ 聊天窗里看聊天记录 | ✅ | ✅ | ✅（需要 zstd） | ❌ 只能在终端视图里看 |
 | 群聊汇总里显示它的发言 | ✅ | ✅ | ✅（需要 zstd） | ❌ |
 | 在图形界面里点好友开对话时带上人设 | ✅ | ✅ | ✅ | ❌ 没有人设（用命令行 `herdr-new-chat --bot` 开、或当群成员时有） |
+| 侧栏卡片第二行显示「在聊什么」 | ✅ | ✅ | ❌ 见下 | ❌ 见下 |
 | 休眠、点一下接着聊 | ✅ | ❌ | ❌ | ❌ |
 | 电脑或 Herdr 重启后自动接回对话 | ✅（zsh；bash 要求登录 shell 是 bash） | ❌ | ❌ | ❌ |
 | 进度条、群任务清单（plan-progress） | ✅ | ❌ | ❌ | ❌ |
 | 子对话、分身、Gemini 子对话这几个 Skill | ✅ | ❌ 要本机有 claude 命令 | ❌ 同左 | ❌ 同左 |
 
 选了 Gemini（或本机已有 agy）会顺带给 Gemini 装 Flow 出图出视频技能 hualun-flow（程序来自 [hualun-hajimi-flow](https://github.com/JasonHualun/hualun-hajimi-flow)，MIT）；要自己装 [Ego 浏览器](https://lite.ego.app/) 并在里面登录 Google 账号、打开 Google Flow。最好用登 Gemini 的那个有会员订阅的账号，Flow 每月约 1000 点，新号点数很少。
+
+侧栏卡片第二行的话题，按这个顺序取：终端标题（Claude Code 自己会写）→ QQ 聊天窗读到的对话标题 → Gemini 的对话总结标题。Codex、本地模型和其他 Agent 不写终端标题，第二行就空着；想要的话，让你的 Agent 把当前话题写进终端标题（OSC 0/2 转义序列），这里会自动显示，或者照 `mods/hualun-chat/bin/talk.py` 里 Gemini 的读法给它加一个标题来源。
 
 Gemini、Codex 不能自动接回：本项目只有 Claude Code 的会话钩子（给终端贴会话号），没有给 agy、Codex 接钩子，重启后只剩一个空 shell，要自己重开。fish 等其他 shell 也不会自动接回。
 

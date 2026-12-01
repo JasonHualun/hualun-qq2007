@@ -401,7 +401,11 @@ export default class Chat extends View {
         const data = JSON.parse(r.stdout);
         const { stamp, msgs } = data;
         this.activity = data.activity || "思考回复";
-        if (data.title) this.title = data.title;
+        if (data.title) {
+          this.title = data.title;
+          const prev = shared("hualun.chatTitles") || {};
+          if (prev[addr] !== data.title) setShared("hualun.chatTitles", { ...prev, [addr]: data.title });
+        }
         const reconciled = this.reconcilePending(addr, msgs);
         // 排队消息自动发：睡着了 / 正等拍板时不发，继续排着
         this.asleep = asleepOf(g);

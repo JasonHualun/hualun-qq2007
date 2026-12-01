@@ -760,6 +760,9 @@ export default class Agents extends View {
     cx.timer.every(3600000, wtCheck);
     // Antigravity(Gemini) 自动起名：从 conversation_summaries.db 读真实总结标题（兜底取第一条用户消息），不再从终端屏幕盲抓（避免抓成 "Auto mode:"）。
     this.named = new Map();
+    // Gemini 对话的话题（卡片第二行用）：标签已被正式命名时不改名，但话题照样要取
+    this.agyTopic = new Map();
+    this.agyTopicAt = new Map();
     this.reaping = new Set();
     const talkPy = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
     const isBadName = (n) => !n || n.startsWith("/") || /^auto\s*mode:?$/i.test(n.trim()) || /^t[0-9a-z]{1,4}$/i.test(n.trim());
@@ -771,7 +774,9 @@ export default class Agents extends View {
         if (!/antigravity|agy|gemini/i.test(`${a.program?.key} ${a.program?.name}`) || !tb) continue;
         // 已被用户手动改过正经名的不动；没命名、或误命名为 /xxx / Auto mode:、或刚由本逻辑自动命名过（等待正式总结标题升级）的继续查。
         const prevAuto = this.named.get(a.tab);
-        if (tb.named && !isBadName(tb.name) && tb.name !== prevAuto) continue;
+        const keepName = tb.named && !isBadName(tb.name) && tb.name !== prevAuto;
+        if (keepName && Date.now() - (this.agyTopicAt.get(a.address) ?? 0) < 60000) continue;
+        this.agyTopicAt.set(a.address, Date.now());
         exec("hc", ["get", a.address, "--json"]).then(async (gr) => {
           const g = JSON.parse(gr.stdout);
           const pid = String(g.foreground?.pid ?? g.pid ?? "");
@@ -779,7 +784,8 @@ export default class Agents extends View {
           const cms = String(g.created_ms ?? 0);
           const tr = await exec("python3", [talkPy, "agy-title", pid, cwd, cms]);
           const title = (JSON.parse(tr.stdout).title || "").trim();
-          if (!title || title === tb.name) return;
+          if (title) this.agyTopic.set(a.address, title);
+          if (keepName || !title || title === tb.name) return;
           this.named.set(a.tab, title);
           run("tab.rename", { id: a.tab, name: title });
         }).catch(() => {});
@@ -2763,17 +2769,33 @@ export default class Agents extends View {
       const baseTask = !raw || raw === a.address || /^t[0-9a-z]{1,4}$/.test(raw) || raw === a.program?.name ? "新对话" : raw;
       const qq = isQQ();
       const task = qq ? qqName(baseTask, a.address) : baseTask;
+      // 卡片第二行：这个对话在聊什么。来源依次是终端标题（Claude Code 会自己写）、聊天窗读到的对话标题、Gemini 的对话总结标题。
+      // 别家 Agent 只要把当前话题写进终端标题（OSC 0/2），这里就会显示；过滤程序名、路径、终端号、和第一行重复的。
+      const chatTitles = shared("hualun.chatTitles") || {};
+      const pickTopic = (cand) => {
+        const s = clean(cand);
+        if (!s) return "";
+        const prog = a.program?.name;
+        const pkey = (a.program?.key || "").toLowerCase();
+        if (s === prog || s.toLowerCase() === pkey || /^(claude code|agy|antigravity|codex|zsh|bash)$/i.test(s)) return "";
+        if (/^[~/]|^[A-Za-z]:\\/.test(String(cand ?? "").replace(/^[^\p{L}\p{N}~/]+/u, "")) || s.includes("@")) return "";
+        if (s === baseTask || s === task || task.includes(s)) return "";
+        if (s === a.address || /^t[0-9a-z]{1,4}$/i.test(s)) return "";
+        return s;
+      };
+      const topic = pickTopic(a.title) || pickTopic(chatTitles[a.address]) || pickTopic(this.agyTopic?.get(a.address));
+      const rowH = qq ? (topic ? 62 : 50) : (topic ? 54 : 44);
       const dot = { blocked: "#dc2626", working: "#f59e0b", done: "#22c55e" }[a.status] ?? "#22c55e";
       return h_flex()
         .id(`ag-${a.address}`)
         .px(qq ? 7 : 8)
-        .h(qq ? 50 : 44)
+        .h(rowH)
         .flex_none()
         .rounded(qq ? 3 : 8)
         .items_center()
         .gap(9)
         .when(a.focused && !qq, (el) => el.bg(t.selected))
-        .when(a.focused && qq, (el) => gloss(el.border_1().border_color("#d69d2c"), hlTop(), hlBot(), 50))
+        .when(a.focused && qq, (el) => gloss(el.border_1().border_color("#d69d2c"), hlTop(), hlBot(), rowH))
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_hover((on, cx) => {
@@ -2798,6 +2820,7 @@ export default class Agents extends View {
           })).child(pic)))
         .child(v_flex().flex_1().min_w(0).gap(1)
           .child(div().min_w(0).truncate().text_color(idle ? t.muted : t.foreground).child(task))
+          .when(Boolean(topic), (el) => el.child(div().min_w(0).truncate().text_size(11).text_color(t.muted).child(topic)))
           .child(h_flex().min_w(0).gap(5).items_center().text_size(11).text_color(t.dim)
             .when(!qq, el => el.child(div().size(6).rounded(3).flex_none().bg(spaceColor(t, a.space)))
               .child(div().min_w(0).truncate().child(a.space_name || "")))

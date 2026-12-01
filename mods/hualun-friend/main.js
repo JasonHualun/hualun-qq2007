@@ -270,7 +270,11 @@ export default class FriendDialog extends View {
     cx.timer.after(120, () => this.nameIn.focus());
   }
 
+  // f.name/f.sig 是要显示在框里的；f.nameRaw/f.sigRaw 是原文（关掉火星文时还原用）
   fillMe(f) {
+    if (f.martian !== undefined) this.martian = f.martian;
+    this.raw = { name: f.nameRaw ?? f.name ?? "", sig: f.sigRaw ?? f.sig ?? "" };
+    this.conv = this.martian ? { name: f.name || "", sig: f.sig || "" } : { name: null, sig: null };
     this.nameIn.set_value(f.name || "");
     this.sigIn.set_value(f.sig || "");
     this.skillsIn.set_value(f.skills || "");
@@ -278,7 +282,19 @@ export default class FriendDialog extends View {
     if (f.qzoneLabel !== undefined) this.qzLabelIn.set_value(f.qzoneLabel || "");
     this.avatar = f.avatar || this.avatar;
     this.tags = [...(f.tags || [])];
-    if (f.martian !== undefined) this.martian = f.martian;
+  }
+
+  // 「转成火星文」开关：打开时框里的字直接换成火星文（还能接着改）；关掉时没改过的就还原成原文
+  toggleMartian(cx) {
+    const fields = [["name", this.nameIn], ["sig", this.sigIn]];
+    if (!this.martian) {
+      this.martian = true;
+      for (const [k, st] of fields) { this.raw[k] = st.value(); this.conv[k] = toMartian(st.value(), k); st.set_value(this.conv[k]); }
+    } else {
+      this.martian = false;
+      for (const [k, st] of fields) { if (st.value() === this.conv[k]) st.set_value(this.raw[k]); this.conv[k] = null; }
+    }
+    cx.notify();
   }
 
   addTag(cx) {
@@ -291,13 +307,15 @@ export default class FriendDialog extends View {
 
   rollMe(cx) {
     const r = randomProfile();
-    this.fillMe({ ...r });
+    const on = this.martian;
+    this.fillMe({ ...r, nameRaw: r.name, sigRaw: r.sig, name: on ? toMartian(r.name, "name") : r.name, sig: on ? toMartian(r.sig, "sig") : r.sig });
     this.error = "";
     cx.notify();
   }
 
   meForm() {
-    return { name: this.nameIn.value(), sig: this.sigIn.value(), avatar: this.avatar, tags: this.tags, skills: this.skillsIn.value(), qzoneUrl: this.qzUrlIn.value(), qzoneLabel: this.qzLabelIn.value(), martian: this.martian };
+    const rawOf = (k, st) => (this.martian && st.value() === this.conv[k] ? this.raw[k] : st.value());
+    return { name: this.nameIn.value(), sig: this.sigIn.value(), nameRaw: rawOf("name", this.nameIn), sigRaw: rawOf("sig", this.sigIn), avatar: this.avatar, tags: this.tags, skills: this.skillsIn.value(), qzoneUrl: this.qzUrlIn.value(), qzoneLabel: this.qzLabelIn.value(), martian: this.martian };
   }
 
   async writeData(rel, text) {
@@ -337,13 +355,6 @@ export default class FriendDialog extends View {
     const btn = (id, txt, click, hot) => div().id(id).h(26).px(hot ? 16 : 12).flex().items_center().rounded(3).cursor_pointer()
       .border_1().border_color(hot ? skc("#175599") : skc("#4b8bc5")).bg(hot ? skc("#2475c9") : skc("#ffffff"))
       .text_size(12).text_color(hot ? "#ffffff" : skc("#14365a")).on_click((_e, cx) => click(cx)).child(txt);
-    const preview = (v, kind) => {
-      const t = v.trim();
-      if (!t || !this.martian) return null;
-      return div().text_size(11).text_color("#9a4a00").child(`预览：${toMartian(t, kind)}`);
-    };
-    const pn = preview(this.nameIn.value(), "name");
-    const ps = preview(this.sigIn.value(), "sig");
     return v_flex().size_full().bg(skc("#eff7fe")).border_1().border_color(skc("#4b8bc5")).rounded(8).overflow_hidden()
       .child(h_flex().h(34).px(12).items_center().justify_between().bg(skc("#2f84d4")).border_b(1).border_color(skc("#17579d"))
         .child(div().text_size(12.5).font_bold().text_color("#ffffff").child(this.meFirst ? "先给自己弄张 QQ 资料卡吧" : "编辑我的资料卡"))
@@ -355,15 +366,15 @@ export default class FriendDialog extends View {
         .child(h_flex().gap(8).items_center()
           .child(div().id("me-mars").h(24).px(9).flex().items_center().rounded(4).cursor_pointer()
             .border_1().border_color("#c98a12").bg(this.martian ? "#fff3b8" : "#ffffff").text_size(11.5).font_semibold().text_color("#7a3d00")
-            .tooltip("昵称和签名保存时转成 2007 非主流火星文；原文也会留着")
-            .on_click((_e, cx) => { this.martian = !this.martian; cx.notify(); })
+            .tooltip("点一下把昵称和签名直接换成 2007 非主流火星文；再点一下变回原文")
+            .on_click((_e, cx) => this.toggleMartian(cx))
             .child(this.martian ? "☑ 转成火星文" : "☐ 转成火星文"))
           .child(div().id("me-roll").h(24).px(9).flex().items_center().rounded(4).cursor_pointer()
             .border_1().border_color(skc("#7aaed8")).bg(skc("#e6f2ff")).text_size(11.5).font_semibold().text_color(skc("#175599"))
             .hover((s) => s.bg("#cbe4ff"))
             .on_click((_e, cx) => this.rollMe(cx)).child("🎲 随机一个")))
-        .child(v_flex().gap(4).child(label("昵称")).child(box(this.nameIn)).when(Boolean(pn), (el) => el.child(pn)))
-        .child(v_flex().gap(4).child(label("个性签名")).child(box(this.sigIn)).when(Boolean(ps), (el) => el.child(ps)))
+        .child(v_flex().gap(4).child(label("昵称")).child(box(this.nameIn)))
+        .child(v_flex().gap(4).child(label("个性签名")).child(box(this.sigIn)))
         .child(v_flex().gap(5)
           .child(label("头像（经典 QQ 头像，或用自己的图片）"))
           .child(h_flex().gap(6).items_center()

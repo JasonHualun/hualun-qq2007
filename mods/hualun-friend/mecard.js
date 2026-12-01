@@ -99,8 +99,11 @@ export function meToForm(me, callName = "") {
   const m = me && typeof me === "object" && !Array.isArray(me) ? me : {};
   const s = (k) => (typeof m[k] === "string" ? m[k].trim() : "");
   return {
-    name: s("nameRaw") || s("name") || String(callName || "").trim(),
-    sig: s("sigRaw") || s("sig"),
+    // name/sig 是卡上显示的（开了火星文就是火星文），nameRaw/sigRaw 是原文
+    nameRaw: s("nameRaw") || s("name") || String(callName || "").trim(),
+    sigRaw: s("sigRaw") || s("sig"),
+    name: s("name") || (m.martian !== false ? toMartian(String(callName || "").trim(), "name") : String(callName || "").trim()),
+    sig: s("sig"),
     avatar: s("avatar") || "a1",
     tags: s("profile") ? s("profile").split(/\s*·\s*/).filter(Boolean) : [],
     skills: s("skills"),
@@ -117,10 +120,11 @@ export function formToMe(old, form) {
   const on = form.martian !== false;
   const name = t(form.name), sig = t(form.sig);
   const set = (k, v) => { if (v) base[k] = v; else delete base[k]; };
-  set("name", on ? toMartian(name, "name") : name);
-  set("nameRaw", name);
-  set("sig", on ? toMartian(sig, "sig") : sig);
-  set("sigRaw", sig);
+  // 框里是什么就存什么（火星文在编辑窗里点开关时已经转好）；原文另存
+  set("name", name);
+  set("nameRaw", t(form.nameRaw) || name);
+  set("sig", sig);
+  set("sigRaw", t(form.sigRaw) || sig);
   base.martian = on;
   set("avatar", t(form.avatar));
   const tags = (form.tags || []).map(t).filter(Boolean);

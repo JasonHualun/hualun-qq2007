@@ -19,14 +19,17 @@ ok("随机一个：字段齐全、头像合法", () => { for (let i = 0; i < 200
 ok("随机一个：可注入随机数，结果可复现", () => { let s = 1; const rng = () => (s = (s * 16807) % 2147483647) / 2147483647; const a = M.randomProfile(rng); s = 1; assert.deepEqual(M.randomProfile(rng), a); });
 ok("me.json 读写来回一致、保留其他字段", () => {
   const old = { group: "我的分组", modelLabel: "人类", unknown: 1 };
-  const me = M.formToMe(old, { name: "我爱你", sig: "你好，世界", avatar: "a9", tags: ["白羊座", " INTJ ", "白羊座", ""], skills: "剪片", qzoneUrl: "https://x.example", qzoneLabel: "", martian: true });
+  const nm = M.toMartian("我爱你", "name"), sm = M.toMartian("你好，世界", "sig");
+  const me = M.formToMe(old, { name: nm, nameRaw: "我爱你", sig: sm, sigRaw: "你好，世界", avatar: "a9", tags: ["白羊座", " INTJ ", "白羊座", ""], skills: "剪片", qzoneUrl: "https://x.example", qzoneLabel: "", martian: true });
   assert.equal(me.group, "我的分组"); assert.equal(me.unknown, 1);
-  assert.equal(me.nameRaw, "我爱你"); assert.equal(me.name, M.toMartian("我爱你", "name"));
+  assert.equal(me.nameRaw, "我爱你"); assert.equal(me.name, nm);
   assert.equal(me.profile, "白羊座 · INTJ"); assert.equal(me.qzoneLabel, undefined);
-  const f = M.meToForm(me, "大哥"); assert.equal(f.name, "我爱你"); assert.equal(f.sig, "你好，世界"); assert.deepEqual(f.tags, ["白羊座", "INTJ"]); assert.equal(f.martian, true);
+  const f = M.meToForm(me, "大哥"); assert.equal(f.name, nm); assert.equal(f.nameRaw, "我爱你"); assert.equal(f.sig, sm); assert.equal(f.sigRaw, "你好，世界"); assert.deepEqual(f.tags, ["白羊座", "INTJ"]); assert.equal(f.martian, true);
 });
 ok("关掉火星文保留原文", () => { const me = M.formToMe({}, { name: "我爱你", sig: "好", martian: false }); assert.equal(me.name, "我爱你"); assert.equal(me.martian, false); assert.equal(M.meToForm(me).martian, false); });
-ok("非法空间网址丢弃；旧 me.json 无 raw 字段也能读", () => { assert.equal(M.formToMe({}, { qzoneUrl: "javascript:1" }).qzoneUrl, undefined); assert.equal(M.meToForm({ sig: "老签名" }, "你").sig, "老签名"); assert.equal(M.meToForm(null, "阿强").name, "阿强"); });
+ok("非法空间网址丢弃；旧 me.json 无 raw 字段也能读", () => { assert.equal(M.formToMe({}, { qzoneUrl: "javascript:1" }).qzoneUrl, undefined); assert.equal(M.meToForm({ sig: "老签名" }, "你").sig, "老签名"); assert.equal(M.meToForm(null, "阿强").nameRaw, "阿强"); });
+ok("框里改过的火星文照存，原文没给就用框里的", () => { const me = M.formToMe({}, { name: "尛明改", martian: true }); assert.equal(me.name, "尛明改"); assert.equal(me.nameRaw, "尛明改"); });
+ok("新用户默认开火星文，称呼直接显示成火星文", () => { const f = M.meToForm(null, "阿强"); assert.equal(f.nameRaw, "阿强"); assert.equal(f.name, M.toMartian("阿强", "name")); });
 console.log(`全部通过：${n} 项`);
 for (const [t, k] of samples.slice(0, 6)) console.log(`  ${k}: ${t} → ${M.toMartian(t, k)}`);
 for (let i = 0; i < 3; i++) { const r = M.randomProfile(); console.log("  随机:", JSON.stringify({ ...r, nameM: M.toMartian(r.name), sigM: M.toMartian(r.sig, "sig") })); }

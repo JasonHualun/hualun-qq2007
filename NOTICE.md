@@ -40,7 +40,7 @@
 
 ## 「大肥鱼」头像
 
-`mods/hualun-agents/avatars/dafeiyu.png`（自带好友「暖阳·☆开心の大肥鱼灬」的头像）截自 YunYueSama 的项目 codex-deepseek-pet（https://github.com/YunYueSama/codex-deepseek-pet）里的角色立绘，头部居中裁剪、缩放到 128×128。按该项目的「大肥鱼项目署名许可 1.0」使用，须保留本署名；**不适用**本项目许可，登记在 `docs/assets.tsv`。
+`mods/hualun-agents/avatars/dafeiyu.png`（自带好友「暖阳·☆开心の大肥鱼灬」的头像）截自 YunYueSama 的项目 codex-deepseek-pet（https://github.com/YunYueSama/codex-deepseek-pet）里的角色立绘，头部居中裁剪、缩放到 128×128。作者：YunYueSama；经过修改（头部裁剪、缩放）。按该项目的「大肥鱼项目署名许可 1.0」使用，许可全文见 [licenses/dafeiyu-LICENSE.txt](licenses/dafeiyu-LICENSE.txt)；**不适用**本项目许可，登记在 `docs/assets.tsv`。原项目说明其角色立绘依据社区参考由 AI 生成，不授予底层角色设计及 DeepSeek 标志等第三方内容的权利。
 
 ## QQ 时代怀旧素材
 

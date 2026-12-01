@@ -1068,6 +1068,59 @@ backup_before_replace() {  # backup_before_replace <路径> <子目录>
   cp -Rp "$p" "${ORIG_BACKUP}/${sub}/"
 }
 
+# 插件目录里用户的运行时资产：重装整目录替换时先拿出来、装完原样放回去，不让 rm -rf 误清。
+#   hualun-agents/avatars/custom/（自己换的好友头像）、hualun-chat/paste/ 和 thumbs/（聊天窗粘贴的图片和缩略图）、
+#   hualun-drawer/preview.png（网页预览截图，可能是软链接）、各插件的 gpui-kit.d.ts（Herdr 的编辑器类型提示，以本机的为准），
+#   以及仓库里没有的其他文件（以后新冒出来的运行时文件也不误删）。.DS_Store、__pycache__ 不留。软链接按原样保留，不跟进去。
+# mod_assets save <插件目录> <仓库里的插件> <暂存目录>   /   mod_assets restore <插件目录> <仓库里的插件> <暂存目录>
+mod_assets() {
+  python3 - "$@" <<'PYASSET'
+import fnmatch, os, shutil, sys
+mode, dst, src, keep = sys.argv[1:5]
+name = os.path.basename(dst.rstrip("/"))
+PROTECT = {"hualun-agents": ["avatars/custom/*"], "hualun-chat": ["paste/*", "thumbs/*"], "hualun-drawer": ["preview.png"]}
+pats = PROTECT.get(name, []) + ["gpui-kit.d.ts"]
+def entries(root):
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if x != "__pycache__"]
+        for x in list(dirs):  # 指向目录的软链接当成一个条目，不跟进去
+            if os.path.islink(os.path.join(d, x)):
+                dirs.remove(x); files.append(x)
+        for f in files:
+            if f == ".DS_Store":
+                continue
+            yield os.path.relpath(os.path.join(d, f), root)
+def put(a, b):
+    os.makedirs(os.path.dirname(b), exist_ok=True)
+    if os.path.lexists(b):
+        if os.path.isdir(b) and not os.path.islink(b):
+            shutil.rmtree(b)
+        else:
+            os.remove(b)
+    if os.path.islink(a):
+        os.symlink(os.readlink(a), b)
+    else:
+        shutil.copy2(a, b)
+if mode == "save":
+    n = 0
+    for rel in entries(dst):
+        if any(fnmatch.fnmatch(rel, p) for p in pats) or not os.path.lexists(os.path.join(src, rel)):
+            put(os.path.join(dst, rel), os.path.join(keep, rel)); n += 1
+    open(os.path.join(keep, ".herdr-qq-kept"), "w").write(str(n))
+elif mode == "restore":
+    want = int(open(os.path.join(keep, ".herdr-qq-kept")).read() or 0)
+    got = 0
+    for rel in entries(keep):
+        if rel == ".herdr-qq-kept":
+            continue
+        put(os.path.join(keep, rel), os.path.join(dst, rel)); got += 1
+    if got != want:
+        sys.exit(f"放回 {got} 个，应该 {want} 个")
+else:
+    sys.exit("mod_assets: 用法不对")
+PYASSET
+}
+
 # ---------- 5. 复制插件和命令 ----------
 say ""
 say "== 安装插件和命令 =="
@@ -1077,12 +1130,18 @@ for src in "${REPO}"/mods/hualun-* "${REPO}"/mods/zh-* "${REPO}"/mods/toast-edit
   [ -d "$src" ] || continue
   name="$(basename "$src")"
   dst="${MODS_DST}/${name}"
-  # 用户自己换的好友头像在 hualun-agents/avatars/custom/，整目录替换前先拿出来，装完放回去
+  # 整目录替换前，先把用户的运行时资产拿出来，装完原样放回去（见 mod_assets）
   keep=""
-  if [ -d "${dst}/avatars/custom" ] && [ ! -L "$dst" ]; then keep="$(mktemp -d)"; cp -Rp "${dst}/avatars/custom" "${keep}/"; fi
+  if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+    keep="$(mktemp -d)"
+    mod_assets save "$dst" "$src" "$keep" || { rm -rf "$keep"; die "没能先保存 ${name} 里的个人文件，为了不丢东西，这次先不装。"; }
+  fi
   if [ -e "$dst" ] || [ -L "$dst" ]; then backup_before_replace "$dst" mods; rm -rf "$dst"; fi
   cp -R "$src" "$dst"
-  if [ -n "$keep" ]; then mkdir -p "${dst}/avatars" && cp -Rp "${keep}/custom" "${dst}/avatars/" && rm -rf "$keep"; fi
+  if [ -n "$keep" ]; then
+    mod_assets restore "$dst" "$src" "$keep" || die "${name} 里的个人文件没能放回去：原样还在 ${keep}，整个插件也备份在 ${BACKUP}/mods/ 或原版备份里。"
+    rm -rf "$keep"
+  fi
   find "$dst" \( -name .DS_Store -o -name __pycache__ \) -prune -exec rm -rf {} + 2>/dev/null || true
   record "$dst"
   say "  插件 ${name}"

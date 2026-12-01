@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hualun QQ2007 插件卸载：移除装上去的插件（含汉化版 zh-* 和 toast-edited）、命令、布局、主题、快捷键、Skill（总控、子对话、Gemini 子对话、QQ 好友管理）、
+# Hualun QQ2007 插件卸载：移除装上去的插件（含汉化版 zh-* 和 toast-edited）、命令、布局、主题、快捷键、Skill（总控、子对话、Gemini 子对话、QQ 好友管理、三个参谋视角）、
 # 接进 Claude Code 的状态栏、会话钩子和进度条插件 plan-progress、放开的 Agent 权限和自动信任的文件夹、rc 文件里的「重启后自动接回」那段、API 网关配置，保留数据文件夹和指针文件（新装默认 ~/hualun-qq2007，老用户 ~/.claude/herdr-quota）里的数据
 # 用法：./uninstall.sh [--yes] [--restore]
 #   --yes      不提问（默认不恢复旧版本）
@@ -18,7 +18,7 @@ SHARED_FILE="${HERDR_DIR}/shared.json"
 BIN_DST="${HOME}/.local/bin"
 SKILLS_ROOT="${HOME}/.claude/skills"
 PLUGIN_DST="${HOME}/.claude/mods/plan-progress"   # 自带的进度条插件装在这
-SKILL_NAMES="hualun-dispatcher herdr-subchat herdr-gemini hualun-qq-friends"
+SKILL_NAMES="hualun-dispatcher herdr-subchat herdr-gemini hualun-qq-friends mrbeast-perspective munger-perspective hualun-run-perspective"
 CC_SETTINGS="${HOME}/.claude/settings.json"
 # 数据文件夹：先看指针（~/.config/herdr-app/hualun-qq2007.json 的 dataDir），没有就用旧位置
 POINTER="${HERDR_DIR}/hualun-qq2007.json"
@@ -287,7 +287,7 @@ for sk in $SKILL_NAMES; do   # 挪空了的 Skill 目录收掉（软链接和还
     done < <(find "${SKILLS_ROOT}/${sk}" -type d -name __pycache__ -prune 2>/dev/null)
     find "${SKILLS_ROOT}/${sk}" -name .DS_Store -type f -delete 2>/dev/null || true
   fi
-  [ -d "${SKILLS_ROOT}/${sk}/scripts" ] && rmdir "${SKILLS_ROOT}/${sk}/scripts" 2>/dev/null || true
+  for sub in scripts references; do [ -d "${SKILLS_ROOT}/${sk}/${sub}" ] && rmdir "${SKILLS_ROOT}/${sk}/${sub}" 2>/dev/null || true; done
   [ -d "${SKILLS_ROOT}/${sk}" ] && rmdir "${SKILLS_ROOT}/${sk}" 2>/dev/null || true
 done
 

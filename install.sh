@@ -1098,9 +1098,9 @@ for src in "${REPO}"/bin/*; do
   say "  命令 ${name}"
 done
 
-# Skill：装到 Claude Code 的 skills 目录（总控、子对话、Gemini 子对话、QQ 好友管理），__CALLNAME__ / __HOME__ / __DATA__（数据文件夹）安装时替换
+# Skill：装到 Claude Code 的 skills 目录（总控、子对话、Gemini 子对话、QQ 好友管理、参谋智囊团的三个视角），__CALLNAME__ / __HOME__ / __DATA__（数据文件夹）安装时替换
 # 已有的同名 Skill 目录是软链接（用户自己接的版本）就不碰，免得写穿到别处
-SKILL_NAMES="hualun-dispatcher herdr-subchat herdr-gemini hualun-qq-friends"
+SKILL_NAMES="hualun-dispatcher herdr-subchat herdr-gemini hualun-qq-friends mrbeast-perspective munger-perspective hualun-run-perspective"
 say ""
 say "== 安装 Skill =="
 for sk in $SKILL_NAMES; do

@@ -30,6 +30,18 @@
 - 它**不适用**上面的 PolyForm 非商用许可，**仍按 MIT 许可**，原文见插件目录里的 `LICENSE`，另存一份在 [licenses/plan-progress-MIT.txt](licenses/plan-progress-MIT.txt)。
 - 插件带的提示音 `sounds/*.wav` 是随插件原样带的，同样按 MIT，登记在 `docs/assets.tsv`。
 
+## 参谋视角 Skill mrbeast-perspective、munger-perspective：仍按 MIT
+
+`skills/mrbeast-perspective/` 和 `skills/munger-perspective/` 是第三方 Skill，作者花叔（Huashu，GitHub：alchaincyf），来源分别是 GitHub 上的 alchaincyf/mrbeast-skill 和 alchaincyf/munger-skill 仓库（`SKILL.md` 开头记着）。本项目做了小改动（中文描述、触发条件、去掉对本机其他工具的引用），安装时装进 Claude Code，给「天机·ミ参谋智囊团灬」分组里的两个 Bot 用。
+
+- 它们**不适用**上面的 PolyForm 非商用许可，**仍按 MIT 许可**（Copyright (c) 2026 Huashu (花叔)），原文在各自目录的 `LICENSE`，另存在 [licenses/mrbeast-perspective-MIT.txt](licenses/mrbeast-perspective-MIT.txt) 和 [licenses/munger-perspective-MIT.txt](licenses/munger-perspective-MIT.txt)。
+- 同组的 `skills/hualun-run-perspective/` 是作者原创，按本项目许可。
+- 两个 Skill 都是按公开言行提炼的思考视角，不代表 MrBeast、查理·芒格本人，与他们无隶属关系。
+
+## 「大肥鱼」头像
+
+`mods/hualun-agents/avatars/dafeiyu.png`（自带好友「暖阳·☆开心の大肥鱼灬」的头像）截自 YunYueSama 的项目 codex-deepseek-pet（https://github.com/YunYueSama/codex-deepseek-pet）里的角色立绘，头部居中裁剪、缩放到 128×128。按该项目的「大肥鱼项目署名许可 1.0」使用，须保留本署名；**不适用**本项目许可，登记在 `docs/assets.tsv`。
+
 ## QQ 时代怀旧素材
 
 默认的企鹅形象、桌面宠物动画、聊天表情、好友头像和提示音，是维护者早年在网上收集的 QQ 时代怀旧素材。之所以带上，是因为本项目有意还原 2007 年前后桌面 QQ 的视觉和声音氛围。

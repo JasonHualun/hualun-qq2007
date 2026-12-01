@@ -79,7 +79,7 @@ cd hualun-qq2007
 3. 问你想让 AI 怎么称呼你（直接回车就叫「你」），写进 `数据文件夹/profile.json`。
 4. 在 `数据文件夹/` 生成配置：
    - `models.json`：可选的模型，只列你装了的 Agent
-   - `friends.json`：4 个示例 Bot（项目管家、写手、查资料、冷少·项目总控），都用默认 Agent
+   - `friends.json`：8 个自带 Bot，分三组：「★我的AI小伙伴灬」项目管家、写手小葵、查资料百事通、冷少·项目总控；「暖阳·☆成长生活圈灬」大肥鱼（陪聊）；「天机·ミ参谋智囊团灬」MrBeast 操盘手、芒格合伙人、润之军师（开工先读各自的视角 Skill：mrbeast-perspective、munger-perspective、hualun-run-perspective，随本脚本装进 `~/.claude/skills/`）。冷少用你主力 AI 的最强档，其余都用默认 Agent 的默认档
    - `bots/记忆规矩.md`：Bot 记忆本的规矩
    - `teams/班子记忆规矩.md`：拉群时群主读的班子记忆规矩
    - `quick-commands.json`：聊天窗「▶ 快捷」按钮（自带一个「查天气」示例，不要就删掉）。每项 `{"id","name","cmd","cwd"}`，点一下在后台开终端跑（适合要一直开着的服务）；加 `"once": true` 就直接跑完、把输出弹出来（适合打开网站、查天气这类），例如：

@@ -297,3 +297,4 @@ claude-plugins/plan-progress/sounds/error.wav	b3dfa066c66e3501786466b739d521c51c
 docs/screenshots/decide.png	3f6704dc3e49dd2f0b3a51784a6b8105e13d7aa560f9ac20e698cdef9bf0ce24	维护者提供	维护者本机界面截图（README 用）
 docs/screenshots/group.png	ad7b8085fc567d1821e19e93faa11be2cc4b2bb3ed7f84ab50e14abd1bf8971c	维护者提供	维护者本机界面截图（README 用）
 docs/screenshots/overview.png	b5c7fc8601b79f76cdef0e21677c492b70c01f5faa4d88b80da0873934c6e458	维护者提供	维护者本机界面截图（README 用）
+mods/hualun-agents/avatars/dafeiyu.png	a95e0f921fb981c967307320ed4cf5aa290c93043cb2d60a884fab5f46bdcde2	第三方开源	「大肥鱼」头像：截自 YunYueSama 的 codex-deepseek-pet 项目角色立绘 assets/whale/portrait.png（https://github.com/YunYueSama/codex-deepseek-pet），头部居中裁剪、缩放到 128×128；按大肥鱼项目署名许可 1.0 使用，须署名，见 NOTICE.md

@@ -302,7 +302,7 @@ def run_claude(sid):
 def agy_db_path():
     return os.path.expanduser("~/.gemini/antigravity-cli/conversation_summaries.db")
 
-def find_agy_cid(pid, cwd, created_ms=0):
+def find_agy_cid(pid, cwd, created_ms=0, guess=True):
     cands = []
     lsof_ok = False
     # 1. 用 lsof 收集该 agy 进程打开的所有 conversations/<uuid> 或 brain/<uuid>（可能同时包含子代理！）
@@ -356,7 +356,8 @@ def find_agy_cid(pid, cwd, created_ms=0):
         return cands[0]
 
     # lsof 成功执行但该进程未打开任何会话文件 → 说明是刚拉起、还没发过消息的新对话，直接返回 None，绝不按 cwd 串台读同目录其他活跃对话。
-    if lsof_ok:
+    # 已经知道会话号（侧栏贴的标签 / 启动参数）的也不猜：同一文件夹开着好几个 Gemini 时，按文件夹猜会读到别人的对话，一会儿串一会儿又好
+    if lsof_ok or not guess:
         return None
 
     # 2. 兜底：按 cwd 在 conversation_summaries.db 里找最近活跃的非子代理主对话
@@ -433,7 +434,7 @@ def first_user_cn(f):
 
 def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
     # 进程开着的会话优先（agy 里 /new 换了对话也跟得上），找不到再用启动参数 / 侧栏记下的会话号
-    cid = find_agy_cid(pid, cwd, created_ms) or sid
+    cid = find_agy_cid(pid, cwd, created_ms, guess=not sid) or sid
     if not cid:
         return {"stamp": "", "cid": "", "title": "", "msgs": []}
     title = get_agy_title(cid)
@@ -885,7 +886,7 @@ def session_of(kind, pid, cwd, created_ms=0, argv=None, hint=""):
     # 侧栏贴的标签比开终端时的命令新（原地复活、对话里换过会话），先认标签
     sid = hint or argv_session(kind, argv or [])
     if kind == "agy":
-        return find_agy_cid(pid, cwd, created_ms) or sid
+        return find_agy_cid(pid, cwd, created_ms, guess=not sid) or sid
     if kind == "codex":
         f = codex_file_of(pid, cwd, created_ms, sid)
         if not f:
@@ -938,7 +939,7 @@ def sessions_batch(items):
         argv_sid = argv_session(kind, it.get("argv") or [])
         sid = ""
         if kind == "agy":
-            sid = find_agy_cid(pid, cwd, cms) or ""
+            sid = find_agy_cid(pid, cwd, cms, guess=not hint) or ""
         elif kind == "codex":
             fs = [p for p in _open_files(pid, "/.codex/sessions/") if "rollout-" in os.path.basename(p)]
             sid = _file_sid(fs[0]) if fs else ""

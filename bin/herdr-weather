@@ -1,8 +1,57 @@
 #!/usr/bin/env python3
-"""查天气预报，输出几行中文：herdr-weather 城市名（比如 herdr-weather 上海）。
+"""查天气预报，输出几行中文：herdr-weather [城市名]。
+不写城市名：用上次记下的城市；第一次用就弹个小窗问你查哪个城市，记进 <数据文件夹>/profile.json 的 weatherCity。
+想换城市：herdr-weather --set（再弹窗问一次），或者直接 herdr-weather 城市名（只查这一次，不改记下的）。
 数据来自 Open-Meteo（免费、不用 Key）：先按城市名查经纬度，再查当前天气和 3 天预报。
 给 Herdr 聊天窗「▶ 快捷」按钮用（一次性模式，结果弹出来）。"""
-import json, sys, urllib.parse, urllib.request
+import json, os, subprocess, sys, urllib.parse, urllib.request
+
+
+def _hq_data():
+    """数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。"""
+    try:
+        with open(os.path.expanduser("~/.config/herdr-app/hualun-qq2007.json"), encoding="utf-8") as fh:
+            d = json.load(fh).get("dataDir")
+        if isinstance(d, str) and d.startswith("~/"):
+            d = os.path.expanduser("~") + d[1:]
+        if isinstance(d, str) and d.startswith("/"):
+            return d.rstrip("/") or "/"
+    except Exception:
+        pass
+    return os.path.expanduser("~/.claude/herdr-quota")
+
+
+PROFILE = os.path.join(_hq_data(), "profile.json")
+
+
+def load_profile():
+    try:
+        with open(PROFILE, encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def ask_city(old=""):
+    """快捷按钮是后台跑的、没法在终端里打字，所以用 macOS 的小窗问。点取消或空着返回空。"""
+    script = ('text returned of (display dialog "查哪个城市的天气？（以后默认查它；想换城市，终端里运行 herdr-weather --set）" '
+              f'default answer {json.dumps(old)} with title "天气预报" buttons {{"取消", "就它"}} default button "就它")')
+    try:
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=300)
+    except Exception:
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def save_city(city):
+    d = load_profile()
+    d["weatherCity"] = city
+    os.makedirs(os.path.dirname(PROFILE), exist_ok=True)
+    tmp = PROFILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(d, fh, ensure_ascii=False)
+    os.replace(tmp, PROFILE)
 
 CODES = {0: "晴", 1: "晴间多云", 2: "多云", 3: "阴", 45: "雾", 48: "雾凇", 51: "毛毛雨", 53: "毛毛雨", 55: "毛毛雨",
          56: "冻毛毛雨", 57: "冻毛毛雨", 61: "小雨", 63: "中雨", 65: "大雨", 66: "冻雨", 67: "冻雨", 71: "小雪", 73: "中雪",
@@ -16,9 +65,17 @@ def get(url):
 
 
 def main():
-    if len(sys.argv) < 2 or not sys.argv[1].strip():
-        print("用法：herdr-weather 城市名（比如 herdr-weather 上海）"); return 2
-    city = sys.argv[1].strip()
+    arg = sys.argv[1].strip() if len(sys.argv) > 1 else ""
+    saved = str(load_profile().get("weatherCity") or "").strip()
+    if arg and arg != "--set":
+        city = arg
+    elif saved and arg != "--set":
+        city = saved
+    else:
+        city = ask_city(saved)
+        if not city:
+            print("没选城市，这次先不查。下次点按钮会再问你；也可以直接运行 herdr-weather 城市名"); return 2
+        save_city(city)
     try:
         # 中文城市名要带「市」才搜得到（有的城市名不带「市」搜不到），不带就补上再试一次
         for name in (city, city + "市") if not city.endswith("市") else (city,):

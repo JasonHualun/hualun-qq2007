@@ -119,7 +119,7 @@
   <p>把要一直开着的服务，或者常跑的命令放进聊天窗「▶ 快捷」，点一下就跑，<b>不经过 AI，不花 Token</b>。清单在 <code>数据文件夹/quick-commands.json</code>：</p>
 <pre>[
   { "id": "preview", "name": "网页预览服务", "cmd": "python3 -m http.server 8080", "cwd": "~/我的网站" },
-  { "id": "weather", "name": "查天气", "cmd": "herdr-weather 北京", "once": true }
+  { "id": "weather", "name": "查天气", "cmd": "herdr-weather", "once": true }
 ]</pre>
   <ul>
     <li><code>id</code> 用小写英文；<code>name</code> 是按钮上的字；<code>cmd</code> 是要跑的命令；<code>cwd</code> 是在哪个文件夹跑。</li>

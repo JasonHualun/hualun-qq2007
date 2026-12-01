@@ -677,8 +677,11 @@ export default class Chat extends View {
         const isVid = VID.test(src);
         if (isVid) {
           const tmp = `${dir}/ql-${name.slice(0, -4)}`;
+          // qlmanage 只往已存在的文件夹里写，要先建好；它出不来（少数编码）再用 ffmpeg 截第一帧
+          await exec("mkdir", ["-p", tmp]).catch(() => {});
           await exec("qlmanage", ["-t", "-s", "160", "-o", tmp, src]).catch(() => {});
           await exec("/bin/sh", ["-c", 'f=$(ls "$1"/*.png 2>/dev/null | head -1); [ -n "$f" ] && mv "$f" "$2"; rm -rf "$1"', "sh", tmp, `${dir}/${name}`]).catch(() => {});
+          await exec("/bin/sh", ["-c", '[ -s "$1" ] || PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" ffmpeg -v error -y -i "$2" -frames:v 1 -vf scale=160:-2 "$1"', "sh", `${dir}/${name}`, src]).catch(() => {});
         } else {
           await exec("sips", ["-s", "format", "png", "-Z", "160", src, "--out", `${dir}/${name}`]).catch(() => {});
         }

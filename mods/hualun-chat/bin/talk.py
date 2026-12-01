@@ -284,7 +284,8 @@ def run_claude(sid):
                 rounds = rounds[-30:]
     msgs = []
     for me, ai in rounds[-30:]:
-        msgs.append(me)
+        if me:
+            msgs.append(me)
         if ai["text"] or ai["tools"]:
             ai["text"] = "\n\n".join(ai["text"])
             msgs.append(ai)
@@ -449,17 +450,22 @@ def run_agy(pid, cwd, created_ms=0, title_only=False):
                 continue
             et = e.get("type")
             if et == "USER_INPUT":
-                q, relay_from = clean_user(extract_agy_user_text(e.get("content", "")))
+                raw_q = extract_agy_user_text(e.get("content", ""))
+                # 开场人设（常被 hc 转发包一层 <hc from=...>）不显示，但要留这一轮，不然 AI 的第一条回复整条丢掉
+                boot = bool(re.search(r"你现在的固定身份是", raw_q[:600]))
+                q, relay_from = clean_user(raw_q)
                 media = e.get("media") or []
                 if media:
                     q = (q + f"\n[附带 {len(media)} 张图片]").strip()
-                if not q:
+                if not q and not boot:
                     continue
                 last_tool = ""
                 ts = to_ts(e.get("created_at", ""))
-                me = {"who": "me", "t": hm(e.get("created_at", "")), "ts": ts, "text": q[:2000]}
-                if relay_from:
-                    me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
+                me = None
+                if q:
+                    me = {"who": "me", "t": hm(e.get("created_at", "")), "ts": ts, "text": q[:2000]}
+                    if relay_from:
+                        me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
                 rounds.append([
                     me,
                     {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0},
@@ -483,7 +489,8 @@ def run_agy(pid, cwd, created_ms=0, title_only=False):
                 rounds = rounds[-30:]
     msgs = []
     for me, ai in rounds[-30:]:
-        msgs.append(me)
+        if me:
+            msgs.append(me)
         if ai["text"] or ai["tools"]:
             ai["text"] = "\n\n".join(ai["text"])
             msgs.append(ai)
@@ -608,13 +615,16 @@ def run_codex(pid, cwd, created_ms=0):
         if t == "message" and p.get("role") == "user":
             c = "\n".join(x.get("text", "") for x in (p.get("content") or []) if x.get("type") == "input_text")
             q, relay_from = clean_codex_user(c)
-            if not q:
+            boot = bool(re.search(r"你现在的固定身份是", c[:600]))  # 开场人设不显示，但留这一轮，免得 AI 第一条回复丢掉
+            if not q and not boot:
                 continue
             last_tool = ""
             ts = to_ts(ts_raw)
-            me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": q[:2000]}
-            if relay_from:
-                me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
+            me = None
+            if q:
+                me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": q[:2000]}
+                if relay_from:
+                    me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
             rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
         elif t == "message" and p.get("role") == "assistant" and rounds:
             ai = rounds[-1][1]
@@ -634,7 +644,8 @@ def run_codex(pid, cwd, created_ms=0):
             rounds = rounds[-30:]
     msgs = []
     for me, ai in rounds[-30:]:
-        msgs.append(me)
+        if me:
+            msgs.append(me)
         if ai["text"] or ai["tools"]:
             ai["text"] = "\n\n".join(ai["text"])
             msgs.append(ai)

@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""启动本机 QQ音乐 并自动播放指定歌单：herdr-qqmusic [歌单ID] [曲数]。
+
+默认拉取歌单 7709787690（90后怀旧|那些年我们曾唱过的歌）的前 30 首；
+未检测到本机安装 QQ音乐 时，提示并打开官方下载页；
+已安装时先将曲目倒序写入播放队列（确保第 1 首排在最前），再触发单曲自动开播。
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+DEFAULT_DISSTID = "7709787690"
+DEFAULT_NAME = "90后怀旧|那些年我们曾唱过的歌"
+DEFAULT_COUNT = 30
+MAX_COUNT = 99
+DOWNLOAD_URL = "https://y.qq.com/download/download.html"
+FALLBACK_IDS = [
+    4830150, 235839585, 295602459, 214713002, 202773258, 105905415,
+    5021972, 671376, 649285246, 212606735, 5016168, 4830161,
+    5669, 1251167, 496054946, 260678, 205357640, 273032694,
+    5211338, 4830345, 462188, 102065750, 438910555, 102636799,
+    645819, 624649, 449201, 5293866, 481456, 1333803,
+]
+
+
+def find_qqmusic():
+    """检查本机是否安装 QQ音乐，找到返回 .app 路径，否则返回空字符串。"""
+    candidates = [
+        "/Applications/QQMusic.app",
+        os.path.expanduser("~/Applications/QQMusic.app"),
+    ]
+    for path in candidates:
+        if os.path.isdir(path):
+            return path
+    try:
+        r = subprocess.run(
+            ["mdfind", 'kMDItemCFBundleIdentifier == "com.tencent.QQMusicMac"'],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        for line in r.stdout.splitlines():
+            p = line.strip()
+            if p and os.path.isdir(p):
+                return p
+    except Exception:
+        pass
+    return ""
+
+
+def is_running():
+    """判断 QQMusic 进程是否已在运行。"""
+    return (
+        subprocess.run(
+            ["pgrep", "-x", "QQMusic"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )
+
+
+def fetch_playlist(disstid, count):
+    """拉取歌单名称和前 count 个去重正整数 songid，默认歌单离线时回退内置列表。"""
+    url = (
+        "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg"
+        f"?type=1&json=1&utf8=1&onlysong=0&disstid={disstid}&format=json"
+    )
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Referer": "https://y.qq.com/",
+            "User-Agent": "Mozilla/5.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        cdlist = data.get("cdlist") or []
+        cd = cdlist[0] if cdlist else {}
+        dissname = str(cd.get("dissname") or "").strip()
+        seen = set()
+        ids = []
+        for song in cd.get("songlist") or []:
+            try:
+                sid = int(song.get("songid") or 0)
+            except (TypeError, ValueError):
+                continue
+            if sid > 0 and sid not in seen:
+                seen.add(sid)
+                ids.append(sid)
+                if len(ids) >= count:
+                    break
+        if ids:
+            return dissname or DEFAULT_NAME, ids
+    except Exception:
+        pass
+
+    if str(disstid) == DEFAULT_DISSTID:
+        return DEFAULT_NAME, FALLBACK_IDS[:count]
+    return "", []
+
+
+def open_scheme(ids):
+    """通过 qqmusicmac:// 协议向客户端传入一组待播歌曲 ID。"""
+    if not ids:
+        return
+    parts = [f"cmd_count=={len(ids)}"]
+    for i, sid in enumerate(ids):
+        parts.append(f"cmd_{i}==playsong")
+        parts.append(f"id_{i}=={sid}")
+    scheme_url = "qqmusicmac://" + "&&".join(parts)
+    subprocess.run(["open", scheme_url], check=True)
+
+
+def parse_args(argv):
+    disstid = DEFAULT_DISSTID
+    count = DEFAULT_COUNT
+    if len(argv) >= 1 and argv[0].strip():
+        disstid = argv[0].strip()
+    if len(argv) >= 2:
+        try:
+            count = int(argv[1])
+        except ValueError:
+            count = DEFAULT_COUNT
+    count = max(1, min(MAX_COUNT, count))
+    return disstid, count
+
+
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    disstid, count = parse_args(argv)
+
+    if not find_qqmusic():
+        subprocess.run(["open", DOWNLOAD_URL], check=False)
+        print("未检测到本机安装 QQ音乐，已为你打开官网下载页，装好后再点一次就能自动播放「90后怀旧」歌单")
+        return 0
+
+    name, ids = fetch_playlist(disstid, count)
+    if not ids:
+        subprocess.run(["open", "-a", "QQMusic"], check=False)
+        print(f"拉取歌单 {disstid} 失败，已为你打开 QQ音乐")
+        return 1
+
+    if not is_running():
+        subprocess.run(["open", "-a", "QQMusic"], check=True)
+        for _ in range(32):
+            if is_running():
+                break
+            time.sleep(0.25)
+        # 冷启动后等客户端完成界面与播放器初始化，避免协议消息被吞
+        time.sleep(3.5)
+
+    # QQMusic 会把每首歌插到播放队列最前，倒序传入可让歌单第 1 首排在队首
+    open_scheme(list(reversed(ids)))
+    time.sleep(2.5)
+    # 批量传入易停在暂停态，补发第 1 首触发自动开播（已入队会自动去重）
+    open_scheme([ids[0]])
+    print(f"已启动 QQ音乐，开始播放「{name}」（前 {len(ids)} 首）")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

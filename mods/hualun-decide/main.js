@@ -46,8 +46,18 @@ export default class Decide extends View {
   init(_p, cx) {
     cx.timer.every(1000, (cx) => cx.notify());
     // 多选题「改口 / 自己说」：在卡片上直接打字，点「勾好了，下一题」时一起填进去
-    this.say = InputState.new({ placeholder: "在这里写你想说的，写完点「勾好了，下一题」" });
-    this.say.on("submit", () => this.next());
+    this.say = InputState.new({ placeholder: "在这里写你想说的，写完按回车" });
+    this.say.on("submit", () => (shared("hualun.choice")?.multi ? this.next() : this.sayOne()));
+  }
+  // 单选题「改口 / 自己说」：写的话交给 hualun-agents，由它移到打字那一行、粘进去回车
+  sayOne() {
+    const c = shared("hualun.choice");
+    const text = this.say.value().trim();
+    if (!c || !text) return;
+    setShared("hualun.otherText", { addr: c.addr, text });
+    this.sayOn = false;
+    this.say.set_value("");
+    run("hualun-agents.card_say");
   }
   // 翻下一题：卡片输入框里写了话就经 shared("hualun.otherText") 交给 hualun-agents，由它粘进打字框
   next() {
@@ -67,7 +77,9 @@ export default class Decide extends View {
     let rows = 1, line = 0;
     for (const w of est) { if (line && line + 6 + w > 700) { rows++; line = w; } else line += (line ? 6 : 0) + w; }
     // 多选题最后一个带勾的选项就是「Type something」打字框
-    const otherN = c.multi ? Math.max(0, ...c.items.filter((x) => /^\[[ xX✔✓☑]\]/.test(x.label)).map((x) => x.n)) : 0;
+    // 单选题：认翻译成「改口 / 自己说」的那项（Claude 的 Type something、Gemini 的 Write-in）
+    const otherN = c.multi ? Math.max(0, ...c.items.filter((x) => /^\[[ xX✔✓☑]\]/.test(x.label)).map((x) => x.n))
+      : (c.items.find((x) => zhChoice(x.label) === "改口 / 自己说")?.n ?? 0);
     if (this.sayAddr !== c.addr) { this.sayAddr = c.addr; this.sayOn = false; this.say.set_value(""); }
     const px = 50 + rows * 32 + (otherN && this.sayOn ? 32 : 0);
     if (px !== this.px) { this.px = px; run("layout.resize", { id: "decide", px }); }
@@ -105,7 +117,7 @@ export default class Decide extends View {
     const btns = h_flex().relative().w_full().flex_wrap().gap(6)
       .children(c.items.map((x) => {
         // 接了 API 网关（DeepSeek、中转站等）的对话里，「切到自动模式」选了就会卡住（安全检查只认 Anthropic 官方接口），标出来
-        const cn = (x.n === otherN && this.sayOn ? "☑ 改口 / 自己说 ✍" : zhChoice(x.label)) + (c.gw && /auto mode/i.test(x.label) ? `（${c.gw} 上用不了，别选）` : "");
+        const cn = (x.n === otherN && this.sayOn ? (c.multi ? "☑ 改口 / 自己说 ✍" : "✍ 改口 / 自己说") : zhChoice(x.label)) + (c.gw && /auto mode/i.test(x.label) ? `（${c.gw} 上用不了，别选）` : "");
         const isNo = /^拒绝|^取消/.test(cn);
         const primary = x.n === c.cur;
         const key = x.n <= 3 ? `⌘${x.n}` : `${x.n}`;
@@ -145,7 +157,10 @@ export default class Decide extends View {
     const sayRow = otherN && this.sayOn ? h_flex().relative().w_full().h(26).px(8).gap(6).items_center().rounded(4).border_1()
       .bg(qq ? skc("#ffffff") : t.background).border_color(qq ? skc("#9cc3e6") : t.border)
       .child(div().relative().flex_none().text_size(11.5).font_semibold().text_color(qq ? skc("#175599") : t.accent).child("✍ 改口 / 自己说："))
-      .child(Input.new(this.say).flex_1().text_size(11.5).text_color(qq ? skc("#14365a") : t.foreground)) : null;
+      .child(Input.new(this.say).flex_1().text_size(11.5).text_color(qq ? skc("#14365a") : t.foreground))
+      .when(!c.multi, (el) => el.child(div().id("dc-say").relative().flex_none().h(20).px(10).flex().items_center().rounded(qq ? 3 : 6)
+        .cursor_pointer().text_size(11.5).font_semibold().bg(qq ? skc("#2475c9") : t.accent).text_color("#ffffff")
+        .hover((s) => s.opacity(0.88)).on_click(() => this.sayOne()).child("发送"))) : null;
     return box.child(head).child(nextBtn ? btns.child(nextBtn) : btns).when(Boolean(sayRow), (el) => el.child(sayRow));
   }
 }

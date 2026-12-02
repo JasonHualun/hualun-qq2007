@@ -811,6 +811,25 @@ export default class Agents extends View {
             await exec("hc", ["keys", addr, ...(otherN && now.cur === otherN ? ["up"] : []), "right"]);
           })().catch(() => notify({ title: "没翻成下一题，去终端看看", level: "warning" }));
         }
+        // 单选题「改口 / 自己说」：卡片上写好的话（hualun-decide 放进 shared hualun.otherText），移到打字那一行、粘进去、回车提交
+        if (c === "card_say" && this.choice && !this.choice.multi) {
+          const addr = this.choice.addr;
+          const said = shared("hualun.otherText");
+          setShared("hualun.otherText", null);
+          const text = said?.addr === addr ? String(said.text ?? "").trim() : "";
+          if (text) {
+            this.choice = null;
+            this.choiceAt = Date.now() + 3000;
+            (async () => {
+              const now = parseMenu(((await exec("hc", ["read", addr], { timeout: 5000 })).stdout ?? "").split("\n").slice(-50));
+              const otherN = now.items.find((x) => /tell claude what to do|type something|other|^write[- ]?in\b/i.test(String(x.label).trim()))?.n ?? 0;
+              if (!otherN) return notify({ title: "没找到「自己说」那一行，去终端看看", level: "warning" });
+              const d = otherN - (now.cur || 1);
+              if (d) await exec("hc", ["keys", addr, ...Array(Math.abs(d)).fill(d > 0 ? "down" : "up")]);
+              await exec("hc", ["send", "--force", addr, text]);
+            })().catch(() => notify({ title: "没填进去，去终端看看", level: "warning" }));
+          }
+        }
         const k = /^card_(\d)$/.exec(c);
         if (k && this.choice?.items.some((x) => x.n === Number(k[1]))) this.pick(Number(k[1]));
         cx.notify();
@@ -1302,7 +1321,7 @@ export default class Agents extends View {
         name: f.name,
         tab: f.name,
         before: new Set(terminals().map((x) => x.address)),
-        prompt: `${persona}\n\n${chatStyle()}\n\n请先简短用你的身份跟我打个招呼，确认已就位。`,
+        prompt: `${persona}\n\n${chatStyle()}\n\n以上是开场设定。现在只用你的身份简短打个招呼确认已就位，先别读文件、别调工具；等${PCALL}发来第一条消息再按设定里的规矩开工。`,
         at: Date.now(),
       };
       this.pendingPrompts.push(job);

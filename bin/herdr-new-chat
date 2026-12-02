@@ -517,7 +517,7 @@ def main():
     if prompt_text:
         first_parts.append(prompt_text)
     elif persona and not is_claude:
-        first_parts.append("请简短确认已就位。")
+        first_parts.append(f"以上是开场设定。现在只用你的身份简短打个招呼确认已就位，先别读文件、别调工具；等{CALL_NAME}发来第一条消息再按设定里的规矩开工。")
     first_msg = "\n\n".join(first_parts).strip()
 
     prompt_sent = False

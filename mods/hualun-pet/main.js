@@ -353,7 +353,10 @@ export default class Pet extends View {
       .on_click((_e, cx) => onClick(cx))
       .child(label);
 
+    // 按住企鹅拖动时告诉聊天窗「别选字」：Herdr 拖浮窗时，按键也会落到底下聊天记录上，被当成拖选文字（松手就撤）
     return v_flex().id("pet").items_center().gap(2).cursor_pointer()
+      .on_mouse_down("left", () => { setShared("hualun.petDrag", Date.now()); })
+      .on_window_mouse_up("left", () => { if (shared("hualun.petDrag")) setShared("hualun.petDrag", 0); })
       .child(h_flex().w_full().justify_end()
         .child(div().id("pet-x").px(5).rounded(8).text_size(11).text_color(t.dim).bg(t.surface + "cc")
           .hover((s) => s.text_color(t.blocked))

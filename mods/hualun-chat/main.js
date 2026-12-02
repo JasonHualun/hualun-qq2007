@@ -4,6 +4,8 @@
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile } from "herdr";
+// 正在拖桌宠企鹅：聊天记录暂时不让选字（见 hualun-pet；超过 1 分钟当作松手漏记，恢复）
+const petDragging = () => { const t = Number(shared("hualun.petDrag") || 0); return t > 0 && Date.now() - t < 60000; };
 // 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
 // DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
 let DATA = `${home()}/.claude/herdr-quota`;
@@ -1393,7 +1395,7 @@ export default class Chat extends View {
             .child(div().text_color(skc("#6f8aa4")).child(`（正在${this.activity || "思考回复"}${m.tools > 0 ? ` · 已用 ${m.tools} 次工具` : ""}）`))))
           .when(!isLiveAi && m.who === "ai" && m.tools > 0, (el) => el.child(div().text_size(11).text_color("#7d93a8").child(`用了 ${m.tools} 次工具`)))
           .when(m.who === "me" && Boolean(meDisplay), (el) => el.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
-            .child(withFind(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}`, meDisplay).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(true).raw_html(false), meDisplay, fq, fc))))
+            .child(withFind(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}`, meDisplay).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false), meDisplay, fq, fc))))
           .when(m.who === "ai" && parts.length > 0, (el) => el.child(v_flex().pl(14).gap(6).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
             .children(parts.map((pt, j) => pt.type === "code"
               ? v_flex().rounded(5).border_1().border_color(pal.codeBorder).bg(pal.codeBg).overflow_hidden()
@@ -1405,8 +1407,8 @@ export default class Chat extends View {
                       .on_click(() => this.copyText(pt.code, "已复制到剪贴板"))
                       .child("📋 复制")))
                   .child(div().px(10).py(8).text_size(Math.max(11.5, this.size - 0.5)).text_color(pal.text)
-                    .child(withFind(TextView.markdown(`cc-${sk}-${this.shown || "c"}-${i}-${j}`, pt.code).text_color(pal.text).selectable(true).raw_html(false), pt.code, fq, fc)))
-              : ((mk) => withFind(withMarks(TextView.markdown(`cm-${sk}-${this.shown || "c"}-${i}-${j}`, mk.text).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(true).raw_html(true), mk.ranges), mk.text, fq, fc))(markU(pt.text))))))
+                    .child(withFind(TextView.markdown(`cc-${sk}-${this.shown || "c"}-${i}-${j}`, pt.code).text_color(pal.text).selectable(!petDragging()).raw_html(false), pt.code, fq, fc)))
+              : ((mk) => withFind(withMarks(TextView.markdown(`cm-${sk}-${this.shown || "c"}-${i}-${j}`, mk.text).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(true), mk.ranges), mk.text, fq, fc))(markU(pt.text))))))
           .when(m.who === "ai" && docPaths(m.text).length > 0, (el) => el.child(h_flex().pl(14).pt(4).gap(6).flex_wrap()
             .children(docPaths(m.text).map((p, j) => div().id(`doc-${this.shown || "c"}-${i}-${j}`).px(8).h(24).flex().items_center().rounded(4).cursor_pointer()
               .border_1().border_color(skc("#7aaed8")).bg(skc("#e6f2ff")).text_size(11.5).font_semibold().text_color(skc("#175599"))
@@ -1493,7 +1495,7 @@ export default class Chat extends View {
                 .on_click(() => exec("open", [pic.file]).catch(() => {}))
                 .child(image(pic.thumb).size(64))))))
             .when(Boolean(pm.displayText), (el) => el.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
-              .child(TextView.markdown(`pm-${sk}-${pm.id}`, pm.displayText).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(true).raw_html(false))))
+              .child(TextView.markdown(`pm-${sk}-${pm.id}`, pm.displayText).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false))))
             .when(isFailed && Boolean(pm.error), (el) => el.child(div().id(`pm-err-${pm.id}`).pl(14).text_size(11).text_color("#c9382e")
               .when(Boolean(pm.errRaw), (d) => d.tooltip(`原始报错：${pm.errRaw}`)).child(pm.error)));
         }),
@@ -1508,7 +1510,7 @@ export default class Chat extends View {
           .child(btw.status === "asking"
             ? div().text_size(11.5).text_color(skc("#2475c9")).child(`正在回答${dotStr}`)
             : div().text_size(this.size).text_color(btw.status === "failed" ? "#c9382e" : txtColor)
-              .child(TextView.markdown(`btw-${sk}-${btw.t}-${btw.status}`, btw.a).text_color(btw.status === "failed" ? "#c9382e" : txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(true).raw_html(false)))] : []),
+              .child(TextView.markdown(`btw-${sk}-${btw.t}-${btw.status}`, btw.a).text_color(btw.status === "failed" ? "#c9382e" : txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false)))] : []),
         div().h(1)])
       : hist.child(div().text_size(12.5).text_color(skc("#6f8aa4")).child(this.note));
     const sub = !grp?.parent ? shared("hualun.chatTarget") : null;

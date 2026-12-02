@@ -116,6 +116,10 @@ const hcErr = (raw) => {
 };
 // Pi（pi-coding-agent）：Herdr 状态里 app 就是 pi；也按启动命令认
 const isPiOf = (app, g) => app === "pi" || (g.argv ?? []).some((x) => /(^|\/)pi$/.test(String(x)));
+// 本地模型（ollama run）：终端里没有 /compact，只有 /clear
+const isOllamaOf = (app, g) => /ollama/.test(app)
+  || (g.argv ?? []).some((x) => /(^|\/)ollama(\s|$)/.test(String(x)))
+  || (g.foreground?.argv ?? []).some((x) => /(^|\/)ollama(\s|$)/.test(String(x)));
 // 先 hc get 确认在干活再按 Esc；等拍板 / 空闲 / 睡着的一律不按。返回是否按了。
 async function escIfWorking(addr) {
   try {
@@ -260,6 +264,7 @@ export default class Chat extends View {
     this.pendingByAddr = new Map(); // addr -> [{ id, addr, t, text, displayText, pics, baseMeCount, status, error, isAgyTarget }]
     this.pendingSeq = 0;
     this.btwByAddr = new Map(); // addr -> { q, a, t, status }：/btw 顺便问一句，只临时显示，不进记录
+    this.compactingByAddr = new Map(); // addr -> { at }：一键压缩上下文进行中（防连点）
     this.recalledKeys = new Set();
     this.reqId = 0;
     cx.timer.every(500, (cx) => { if (this.working) { this.dots = (this.dots + 1) % 3; cx.notify(); } });
@@ -1242,6 +1247,140 @@ export default class Chat extends View {
     });
   }
 
+  // 一键压缩上下文（/compact）：覆盖 Claude / DeepSeek / Gemini(agy) / Codex / Pi；Ollama 无此命令则友好拦截。
+  compact(cx, focus = "") {
+    const grp = shared("hualun.group");
+    let targetAddr = "";
+    let targetLabel = "";
+    if (grp?.parent) {
+      const members = this.membersOf(grp);
+      if (!members || !members.length) return notify({ title: "群成员还在加载，等一两秒再试", level: "warning" });
+      const host = members.find((m) => m.isParent) || members[0];
+      targetAddr = host?.addr || grp.parent;
+      targetLabel = host?.name || this.title || "群主";
+      const atM = /^@([^\s]+)/.exec(this.input.value().trim());
+      if (atM) {
+        const hit = members.find((m) => m.name.toLowerCase() === atM[1].toLowerCase() || m.addr.toLowerCase() === atM[1].toLowerCase());
+        if (hit) {
+          targetAddr = hit.addr;
+          targetLabel = hit.name;
+        }
+      }
+    } else {
+      targetAddr = this.addr || this.target() || "";
+      targetLabel = this.title || "";
+    }
+    if (!targetAddr) return notify({ title: "先选中一个对话再压缩上下文", level: "warning" });
+    if (this.compactingByAddr.has(targetAddr)) return notify({ title: "正在压缩上下文，请稍候" });
+    this.compactingByAddr.set(targetAddr, { at: Date.now() });
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        let g;
+        try {
+          const gr = await exec("hc", ["get", targetAddr, "--json"]);
+          if (gr.code !== 0) throw new Error(hcErr(gr.stderr || gr.stdout));
+          g = JSON.parse(gr.stdout);
+        } catch (e) {
+          throw new Error(String(e?.message ?? "这个对话已经关了"));
+        }
+        if (g.state && g.state !== "live") throw new Error("这个对话已经关了");
+        if (asleepOf(g)) throw new Error(ASLEEP);
+        if (stateOf(g) === "blocked" && !retryable(g)) throw new Error("它正等你在卡片里拍板，先把卡片点完再压缩");
+        if (busyOf(g)) throw new Error("它还在干活，等这轮停下来再压缩");
+        const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
+        if (isOllamaOf(app, g)) {
+          notify({ title: "本地模型不支持压缩上下文", body: "Ollama 终端只有 /clear（清空记录），不支持 /compact", level: "warning" });
+          return;
+        }
+        const isAgy = /antigravity|agy|gemini/.test(app) || (g.argv ?? []).some((x) => x === "agy");
+        const beforeTurn = typeof g.turn === "number" ? g.turn : null;
+        const beforeStatusMs = typeof g.status_ms === "number" ? g.status_ms : null;
+        const beforeCtx = this.ctxOf(targetAddr, cx);
+        const extra = String(focus || "").trim();
+        const cmd = extra ? `/compact ${extra}` : "/compact";
+        const r = await exec("hc", ["send", ...(retryable(g) ? ["--force"] : []), targetAddr, cmd]);
+        if (r.code !== 0) throw new Error(hcErr(r.stderr || r.stdout));
+        notify({ title: "正在压缩上下文…", body: targetLabel });
+
+        await new Promise((res) => cx.timer.after(400, () => res()));
+        try {
+          const gr400 = await exec("hc", ["get", targetAddr, "--json"]);
+          const g400 = JSON.parse(gr400.stdout);
+          const sameState = (beforeTurn == null || g400.turn === beforeTurn) && (beforeStatusMs == null || g400.status_ms === beforeStatusMs);
+          if (stateOf(g400) === "idle" && sameState) {
+            if (isAgy) {
+              await exec("hc", ["keys", targetAddr, "enter"]);
+            } else {
+              const rd0 = await exec("hc", ["read", targetAddr]);
+              const tail0 = String(rd0.stdout || "").split("\n").slice(-15).join("\n");
+              if (/\/compact/i.test(tail0) && !/(Compacting|Compacted|Nothing to compact)/i.test(tail0)) {
+                await exec("hc", ["keys", targetAddr, "enter"]);
+              }
+            }
+          }
+        } catch {}
+
+        let sawWorking = false;
+        for (let i = 0; i < 60; i++) {
+          await new Promise((res) => cx.timer.after(1500, () => res()));
+          let g2;
+          try {
+            const gr2 = await exec("hc", ["get", targetAddr, "--json"]);
+            if (gr2.code !== 0) break;
+            g2 = JSON.parse(gr2.stdout);
+          } catch { break; }
+          if (busyOf(g2)) {
+            sawWorking = true;
+            continue;
+          }
+          let tail = "";
+          try {
+            const rd = await exec("hc", ["read", targetAddr]);
+            tail = String(rd.stdout || "").split("\n").slice(-20).join("\n");
+          } catch {}
+          if (/(Compacting|Summarizing conversation)/i.test(tail) && !/(Compacted|summarized|cancelled|canceled|failed|error)/i.test(tail)) {
+            sawWorking = true;
+            continue;
+          }
+          const doneText = /(Context compacted|\bCompacted\b|compacted conversation|summarized \d+|已压缩|Nothing to compact|too short to compact|No messages to compact)/i.test(tail);
+          const changed = (beforeTurn != null && typeof g2.turn === "number" && g2.turn > beforeTurn)
+            || (beforeStatusMs != null && typeof g2.status_ms === "number" && g2.status_ms > beforeStatusMs);
+          if (sawWorking || doneText || (i >= 2 && changed)) {
+            await new Promise((res) => cx.timer.after(500, () => res()));
+            this.ctxCache?.clear();
+            this.load(cx, true);
+            await new Promise((res) => cx.timer.after(700, () => res()));
+            const afterCtx = this.ctxOf(targetAddr, cx);
+            if (stateOf(g2) === "error") {
+              notify({ title: "压缩上下文失败", body: "去终端里看看具体报错", level: "warning" });
+            } else if (/(Nothing to compact|too short to compact|No messages to compact)/i.test(tail)) {
+              notify({ title: "当前对话还很短，不用压缩", body: targetLabel });
+            } else {
+              const pctNote = (beforeCtx != null && afterCtx != null && beforeCtx !== afterCtx)
+                ? `（${beforeCtx}% → ${afterCtx}%）`
+                : (afterCtx != null ? `（当前 ${afterCtx}%）` : "");
+              notify({ title: `上下文已压缩${pctNote}`, body: targetLabel });
+            }
+            return;
+          }
+          if (i >= 9 && !sawWorking) {
+            this.ctxCache?.clear();
+            this.load(cx, true);
+            notify({ title: "已发送 /compact", body: "可点右下「终端」看结果" });
+            return;
+          }
+        }
+        notify({ title: "压缩耗时较长，仍在后台运行", body: "可点右下「终端」查看进度", level: "warning" });
+      } catch (e) {
+        notify({ title: "没能压缩上下文", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
+      } finally {
+        this.compactingByAddr.delete(targetAddr);
+        cx.notify();
+      }
+    });
+  }
+
   // 读好友名单（一分钟内用缓存），按昵称 / 标签页名 / 标题找这个对话是哪个 Bot
   async botNameOf(g) {
     if (!this.friendsAt || Date.now() - this.friendsAt > 60000) {
@@ -1272,6 +1411,12 @@ export default class Chat extends View {
       if (this.isAgy || this.isCodex || this.isPi) return notify({ title: `${this.isAgy ? "Gemini" : this.isCodex ? "Codex" : "Pi"} 不支持顺便问，只有 Claude 的对话能用`, level: "warning" });
       if (raw == null) { this.input.set_value(""); this.saveDraft(); }
       this.askBtw(cx, this.addr, q);
+      return;
+    }
+    if (/^\/compact(\s|$)/i.test(text)) {
+      const focus = text.replace(/^\/compact\s*/i, "").trim();
+      if (raw == null) { this.input.set_value(""); this.saveDraft(); }
+      this.compact(cx, focus);
       return;
     }
     let to = grp?.parent || this.addr;
@@ -1671,6 +1816,8 @@ export default class Chat extends View {
               .child(div().text_color("#7a4a00").child(`${pl.done}/${pl.total}`))
               .when(Boolean(pl.note || pl.active), (b) => b.child(div().max_w(200).truncate().text_color("#9a7a3a").child(pl.note || pl.active)))))))
       : null;
+    const compactAddr = grp?.parent || this.addr;
+    const compacting = Boolean(compactAddr && this.compactingByAddr?.has(compactAddr));
     return v_flex().size_full().bg(pal.chatBg).rounded(10).border_1().border_color(pal.border).overflow_hidden()
       .on_drop((e, cx) => this.dropFiles(cx, e.paths))
       .on_key_down((e, cx) => { if (e.keystroke === "cmd-f") { cx.stop_propagation(); this.toggleFind(cx, true); } })
@@ -1697,6 +1844,8 @@ export default class Chat extends View {
         .child(div().relative().child(tbtn("ct-pic", "🖼 发图", (cx) => this.pickPic(cx))))
         .child(div().relative().child(tbtn("ct-shake", "⚡ 抖动", (cx) => this.shakeWindow() ?? this.send(cx, `（${PCALL}抖了你一下）进度怎么样了？用一两句话说说。`))))
         .child(div().relative().child(tbtn("ct-btw", "顺便问", (cx) => { if (!/^(\/btw|顺便问)/.test(this.input.value())) { this.input.set_value("顺便问：" + this.input.value()); this.saveDraft(); } cx.notify(); })))
+        .child(div().relative().child(tbtn("ct-compact", compacting ? "⏳ 压缩中" : "🗜 压缩", (cx) => this.compact(cx))
+          .tooltip("一键压缩上下文（/compact），Claude / Gemini / DeepSeek / Codex / Pi 通用")))
         .child(div().relative().child(tbtn("ct-quick", "▶ 快捷", (cx) => this.toggleQuick(cx))))
         .when(this.working, (el) => el.child(div().relative().child(div().id("ct-stop").px(7).h(21).flex().items_center().rounded(3).cursor_pointer()
           .border_1().border_color("#e58c86").bg("#fff5f5").text_size(11.5).font_semibold().text_color("#c9382e")

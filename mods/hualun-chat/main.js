@@ -3,7 +3,7 @@
 // 同时支持 Claude（~/.claude/projects/*/<会话号>.jsonl）与 Antigravity（~/.gemini/antigravity-cli/brain/<会话号>/.../transcript.jsonl）。
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, ScrollHandle, TextView } from "gpui-base";
-import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile } from "herdr";
+import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile, openOverlay } from "herdr";
 // 正在拖桌宠企鹅：聊天记录暂时不让选字（见 hualun-pet；超过 1 分钟当作松手漏记，恢复）
 const petDragging = () => { const t = Number(shared("hualun.petDrag") || 0); return t > 0 && Date.now() - t < 60000; };
 // 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
@@ -40,7 +40,7 @@ const docPaths = (t) => {
   return out.slice(0, 4);
 };
 // 本对话出现过的交付文件（传给右侧面板「协作与交付 → 本对话交付」，按对话隔离不串台）
-const DELIVER_RE = /(?:~|\/Users|\/Volumes|\/private|\/tmp)\/[^\n`*<>"|\[\]]*?\.(?:md|markdown|txt|html?|pdf|png|jpe?g|webp|gif|mp4|mov|mp3|wav|m4a|srt|csv|xlsx?|pptx?|docx?|json|js|mjs|ts|tsx|jsx|py|sh|css|ya?ml|toml)(?=$|[\s`*，。、；）)：:!！?？)#])/gi;
+const DELIVER_RE = /(?:~|\/Users|\/Volumes|\/private|\/tmp)\/[^\n`*<>"|\[\]]*?\.(?:md|markdown|txt|html?|pdf|png|jpe?g|webp|gif|mp4|mov|mp3|wav|m4a|aac|ogg|flac|srt|csv|xlsx?|pptx?|docx?|json|js|mjs|ts|tsx|jsx|py|sh|css|ya?ml|toml)(?=$|[\s`*，。、；）)：:!！?？)#])/gi;
 const chatDeliverables = (msgs) => {
   const out = [];
   const arr = Array.isArray(msgs) ? msgs : [];
@@ -251,6 +251,9 @@ export default class Chat extends View {
     this.activity = "";
     this.dots = 0;
     this.previewPic = null;
+    this.playingAudio = null;
+    this.audioSeq = 0;
+    this.audioPidFile = "/tmp/herdr-hualun-chat-audio.pid";
     this.groupPlans = [];
     this.planOpen = false;
     this.cache = new Map(); // addr -> { stamp, title, agentLabel, msgs, activity } 切对话 0 延迟秒显
@@ -607,8 +610,22 @@ export default class Chat extends View {
     });
   }
 
-  // 快捷命令：<数据文件夹>/quick-commands.json 里的 [{ id, name, cmd, cwd, once }]，点一下用 hc 后台开终端跑，不经过 AI；once 的直接跑完弹出结果。
+  // 快捷命令：<数据文件夹>/quick-commands.json 里的 [{ id, name, cmd, cwd, once }]，点一下用 hc 后台开终端跑，不经过 AI；回执统一交给 Q 宠气泡展示，点「收到」关闭。
   quickName(q, i) { return `quick-${String(q.id || `q${i}`).toLowerCase().replace(/[^a-z0-9_-]+/g, "-")}`.slice(0, 32); }
+  petQuick({ title, body = "", level = "info" }) {
+    const wasOpen = Boolean(shared("hualun.petId"));
+    const prev = Array.isArray(shared("hualun.petQuickQueue")) ? shared("hualun.petQuickQueue") : [];
+    const item = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: String(title || ""),
+      body: String(body || ""),
+      level,
+      autoClose: !wasOpen,
+      t: Date.now(),
+    };
+    setShared("hualun.petQuickQueue", [...prev.slice(-9), item]);
+    if (!wasOpen) openOverlay({ mod: "hualun-pet", kind: "window", frame: "none", key: "desk-pet", keep: false });
+  }
   toggleQuick(cx) {
     this.quickOpen = !this.quickOpen;
     if (this.quickOpen) { this.fontBar = false; this.emoji = false; }
@@ -620,7 +637,7 @@ export default class Chat extends View {
       const raw = await dread(`quick-commands.json`).catch(() => null);
       const list = raw ? JSON.parse(raw) : [];
       this.quickList = Array.isArray(list) ? list.filter((q) => q && q.name && q.cmd) : [];
-    } catch { this.quickList = []; notify({ title: "快捷命令清单格式不对", level: "warning" }); }
+    } catch { this.quickList = []; this.petQuick({ title: "快捷命令清单格式不对", level: "warning" }); }
     try {
       const ls = JSON.parse((await exec("hc", ["ls", "--json"])).stdout);
       const ts = Array.isArray(ls) ? ls : (ls.terminals ?? []);
@@ -630,15 +647,15 @@ export default class Chat extends View {
   runQuick(q, i, cx) {
     this.quickOpen = false;
     cx.notify();
-    // 一次性的（"once": true，比如打开网站、查天气）：直接跑完，把输出弹出来，不开常驻终端
+    // 一次性的（"once": true，比如打开网站、查天气）：直接跑完，把输出交给 Q 宠冒泡
     if (q.once) {
       cx.spawn(async () => {
         const cwd = String(q.cwd || "~").replace(/^~(?=\/|$)/, home());
         const r = await exec("/bin/zsh", ["-lc", `cd ${JSON.stringify(cwd)} && ${q.cmd}`], { timeout: 30000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
-        // 失败时把报错也弹出来，不然只看到「没成功」不知道为什么
+        // 失败时把报错也交给 Q 宠，不然只看到「没成功」不知道为什么
         const out = String((r.code ? (r.stderr || r.stdout) : r.stdout) ?? "").trim().slice(0, 400);
-        if (r.code) notify({ title: `「${q.name}」没成功`, body: out || undefined, level: "warning" });
-        else if (out) notify({ title: q.name, body: out });
+        if (r.code) this.petQuick({ title: `「${q.name}」没成功`, body: out, level: "warning" });
+        else if (out) this.petQuick({ title: q.name, body: out, level: "info" });
       });
       return;
     }
@@ -648,7 +665,7 @@ export default class Chat extends View {
     cx.spawn(async () => {
       const cwd = String(q.cwd || "~").replace(/^~(?=\/|$)/, home());
       const r = await exec("hc", ["run", "--bg", "--no-parent", "--json", "--name", name, "--cwd", cwd, "/bin/zsh", "-lc", q.cmd]).catch(() => ({ code: 1 }));
-      notify(r.code ? { title: `「${q.name}」没启动起来`, level: "warning" } : { title: `「${q.name}」已启动` });
+      this.petQuick(r.code ? { title: `「${q.name}」没启动起来`, level: "warning" } : { title: `「${q.name}」已启动`, level: "info" });
     });
   }
   stopQuick(q, i, cx) {
@@ -657,7 +674,7 @@ export default class Chat extends View {
     cx.spawn(async (cx) => {
       await exec("hc", ["kill", addr]).catch(() => {});
       await this.loadQuick();
-      notify({ title: `「${q.name}」已停止` });
+      this.petQuick({ title: `「${q.name}」已停止`, level: "info" });
       cx.notify();
     });
   }
@@ -759,7 +776,55 @@ export default class Chat extends View {
       .catch(() => notify({ title: "复制失败", level: "warning" }));
   }
 
-  // 聊天里下方已经渲染了图片/视频预览卡片时，把正文里对应的长路径自动藏掉，保持气泡干净。
+  stopAudio(cx) {
+    this.audioSeq++;
+    this.playingAudio = null;
+    exec("/bin/sh", ["-c", 'p=$(cat "$1" 2>/dev/null); [ -n "$p" ] && kill "$p" 2>/dev/null; rm -f "$1"', "sh", this.audioPidFile]).catch(() => {});
+    if (cx) cx.notify();
+  }
+
+  toggleAudio(cx, file) {
+    if (!file) return;
+    if (this.playingAudio === file) return this.stopAudio(cx);
+    const seq = ++this.audioSeq;
+    this.playingAudio = file;
+    cx.notify();
+    exec("/bin/sh", [
+      "-c",
+      'p=$(cat "$2" 2>/dev/null); [ -n "$p" ] && kill "$p" 2>/dev/null; rm -f "$2"; afplay "$1" </dev/null >/dev/null 2>&1 & p=$!; printf "%s" "$p" > "$2"; wait "$p"; rc=$?; rm -f "$2"; exit "$rc"',
+      "sh",
+      file,
+      this.audioPidFile,
+    ], { timeout: 600000 })
+      .then((r) => {
+        if (this.audioSeq !== seq) return;
+        this.playingAudio = null;
+        cx.notify();
+        if (r.code !== 0) exec("open", [file]).catch(() => {});
+      })
+      .catch(() => {
+        if (this.audioSeq !== seq) return;
+        this.playingAudio = null;
+        cx.notify();
+        exec("open", [file]).catch(() => {});
+      });
+  }
+
+  openLink(cx, url) {
+    const raw = String(url || "").trim();
+    if (!raw) return;
+    if (/^file:\/\//i.test(raw)) {
+      let p = raw.replace(/^file:\/\/localhost/i, "").replace(/^file:\/\//i, "").replace(/#[^#]*$/, "");
+      try { p = decodeURIComponent(p); } catch {}
+      if (p.startsWith("~/")) p = home() + p.slice(1);
+      if (/\.(wav|mp3|m4a|aac|ogg|flac)$/i.test(p)) return this.toggleAudio(cx, p);
+      exec("open", [p]).catch(() => {});
+      return;
+    }
+    exec("open", [raw]).catch(() => {});
+  }
+
+  // 聊天里下方已经渲染了图片/视频/音频预览卡片时，把正文里对应的长路径自动藏掉，保持气泡干净。
   stripMediaPaths(raw, media, isMe = false) {
     let s = String(raw || "");
     if (!s) return "";
@@ -772,15 +837,17 @@ export default class Chat extends View {
       if (h && f.startsWith(h + "/")) variants.push("~" + f.slice(h.length));
       const enc = encodeURI(f);
       if (enc !== f) variants.push(enc);
+      const spEnc = f.replace(/ /g, "%20");
+      if (spEnc !== f && spEnc !== enc) variants.push(spEnc);
       for (const v of variants) {
         const re = esc(v);
         s = s.replace(new RegExp(`!?\\[[^\\]]*\\]\\((?:file://)?${re}\\)`, "g"), "");
-        s = s.replace(new RegExp(`[ \\t]*\\[(?:图片|视频)\\][ \\t]*\`?${re}\`?`, "g"), "");
+        s = s.replace(new RegExp(`[ \\t]*\\[(?:图片|视频|音频)\\][ \\t]*\`?${re}\`?`, "g"), "");
         s = s.replace(new RegExp(`\`(?:file://)?${re}\``, "g"), "");
         s = s.replace(new RegExp(`(?:file://)?${re}`, "g"), "");
       }
     }
-    if (isMe) s = s.replace(/[ \t]*\[(?:图片|视频)\][ \t]*\/[^\s\n\r]+/g, "");
+    if (isMe) s = s.replace(/[ \t]*\[(?:图片|视频|音频)\][ \t]*\/[^\s\n\r]+/g, "");
     return s
       .replace(/[（(]\s*[）)]/g, "")
       .replace(/[ \t]+\n/g, "\n")
@@ -1395,7 +1462,7 @@ export default class Chat extends View {
             .child(div().text_color(skc("#6f8aa4")).child(`（正在${this.activity || "思考回复"}${m.tools > 0 ? ` · 已用 ${m.tools} 次工具` : ""}）`))))
           .when(!isLiveAi && m.who === "ai" && m.tools > 0, (el) => el.child(div().text_size(11).text_color("#7d93a8").child(`用了 ${m.tools} 次工具`)))
           .when(m.who === "me" && Boolean(meDisplay), (el) => el.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
-            .child(withFind(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}`, meDisplay).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false), meDisplay, fq, fc))))
+            .child(withFind(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}`, meDisplay).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)), meDisplay, fq, fc))))
           .when(m.who === "ai" && parts.length > 0, (el) => el.child(v_flex().pl(14).gap(6).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
             .children(parts.map((pt, j) => pt.type === "code"
               ? v_flex().rounded(5).border_1().border_color(pal.codeBorder).bg(pal.codeBg).overflow_hidden()
@@ -1407,8 +1474,8 @@ export default class Chat extends View {
                       .on_click(() => this.copyText(pt.code, "已复制到剪贴板"))
                       .child("📋 复制")))
                   .child(div().px(10).py(8).text_size(Math.max(11.5, this.size - 0.5)).text_color(pal.text)
-                    .child(withFind(TextView.markdown(`cc-${sk}-${this.shown || "c"}-${i}-${j}`, pt.code).text_color(pal.text).selectable(!petDragging()).raw_html(false), pt.code, fq, fc)))
-              : ((mk) => withFind(withMarks(TextView.markdown(`cm-${sk}-${this.shown || "c"}-${i}-${j}`, mk.text).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(true), mk.ranges), mk.text, fq, fc))(markU(pt.text))))))
+                    .child(withFind(TextView.markdown(`cc-${sk}-${this.shown || "c"}-${i}-${j}`, pt.code).text_color(pal.text).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)), pt.code, fq, fc)))
+              : ((mk) => withFind(withMarks(TextView.markdown(`cm-${sk}-${this.shown || "c"}-${i}-${j}`, mk.text).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(true).on_link_click((url, cx) => this.openLink(cx, url)), mk.ranges), mk.text, fq, fc))(markU(pt.text))))))
           .when(m.who === "ai" && docPaths(m.text).length > 0, (el) => el.child(h_flex().pl(14).pt(4).gap(6).flex_wrap()
             .children(docPaths(m.text).map((p, j) => div().id(`doc-${this.shown || "c"}-${i}-${j}`).px(8).h(24).flex().items_center().rounded(4).cursor_pointer()
               .border_1().border_color(skc("#7aaed8")).bg(skc("#e6f2ff")).text_size(11.5).font_semibold().text_color(skc("#175599"))
@@ -1432,13 +1499,33 @@ export default class Chat extends View {
                       .flex().items_center().justify_center().text_size(14).text_color("#ffffff").child("▶")))
                   .child(h_flex().px(7).h(22).items_center().gap(4).bg(pal.dark ? pal.codeHead : "#eef6ff").border_t(1).border_color(skc("#b5d4f0"))
                     .child(div().text_size(10.5).text_color(skc("#14365a")).truncate().child(med.name)))
-              : div().id(`med-${this.shown || "c"}-${i}-${j}`).rounded(6).overflow_hidden()
-                  .border_1().border_color(skc("#9cc3e6")).bg(skc("#f3f8fd")).cursor_pointer()
-                  .hover((s) => s.border_color(skc("#2475c9")).opacity(0.92))
-                  .tooltip(`点击查看原图：${med.name}`)
-                  .on_click(() => exec("open", [med.file]).catch(() => {}))
-                  .when(Boolean(med.thumb), (b) => b.child(image(med.thumb).h(128)))
-                  .when(!med.thumb, (b) => b.child(div().px(8).py(6).text_size(11.5).text_color(skc("#14365a")).child(`🖼 ${med.name}`)))))));
+              : med.kind === "audio"
+                ? (() => {
+                    const playing = this.playingAudio === med.file;
+                    return h_flex().id(`med-${this.shown || "c"}-${i}-${j}`).max_w(320).h(40).pl(8).pr(6).gap(8).items_center().rounded(6)
+                      .border_1().border_color(playing ? pal.primary : skc("#7aaed8"))
+                      .bg(playing ? (pal.dark ? pal.codeHead : skc("#e6f2ff")) : (pal.dark ? pal.codeBg : skc("#f3f8fd")))
+                      .cursor_pointer().hover((s) => s.border_color(pal.primary))
+                      .tooltip(playing ? `点击停止播放：${med.name}` : `点击播放音频：${med.name}`)
+                      .on_click((_e, cx) => this.toggleAudio(cx, med.file))
+                      .child(div().size(24).flex_none().rounded(12).bg(playing ? pal.primary : skc("#2475c9"))
+                        .flex().items_center().justify_center().text_size(11).text_color("#ffffff").child(playing ? "⏸" : "▶"))
+                      .child(v_flex().flex_1().min_w(0).gap(1)
+                        .child(div().text_size(11.5).font_semibold().text_color(pal.dark ? pal.text : skc("#14365a")).truncate().child(med.name))
+                        .when(playing, (b) => b.child(div().text_size(10).text_color(pal.primary).child("播放中…"))))
+                      .child(div().id(`med-open-${this.shown || "c"}-${i}-${j}`).px(5).h(22).flex_none().flex().items_center().rounded(3).cursor_pointer()
+                        .text_size(11).text_color(pal.headSub).hover((s) => s.bg(pal.dark ? "#2b3547" : skc("#dbeeff")).text_color(pal.primary))
+                        .tooltip("用系统默认程序打开")
+                        .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [med.file]).catch(() => {}); })
+                        .child("↗"));
+                  })()
+                : div().id(`med-${this.shown || "c"}-${i}-${j}`).rounded(6).overflow_hidden()
+                    .border_1().border_color(skc("#9cc3e6")).bg(skc("#f3f8fd")).cursor_pointer()
+                    .hover((s) => s.border_color(skc("#2475c9")).opacity(0.92))
+                    .tooltip(`点击查看原图：${med.name}`)
+                    .on_click(() => exec("open", [med.file]).catch(() => {}))
+                    .when(Boolean(med.thumb), (b) => b.child(image(med.thumb).h(128)))
+                    .when(!med.thumb, (b) => b.child(div().px(8).py(6).text_size(11.5).text_color(skc("#14365a")).child(`🖼 ${med.name}`)))))));
       }),
         // 群聊模式有成员正在发言时，或单聊刚发完消息 AI 还没产生条目时，显示实时动态提示
         ...(grp?.parent && this.working && this.activity
@@ -1495,7 +1582,7 @@ export default class Chat extends View {
                 .on_click(() => exec("open", [pic.file]).catch(() => {}))
                 .child(image(pic.thumb).size(64))))))
             .when(Boolean(pm.displayText), (el) => el.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
-              .child(TextView.markdown(`pm-${sk}-${pm.id}`, pm.displayText).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false))))
+              .child(TextView.markdown(`pm-${sk}-${pm.id}`, pm.displayText).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)))))
             .when(isFailed && Boolean(pm.error), (el) => el.child(div().id(`pm-err-${pm.id}`).pl(14).text_size(11).text_color("#c9382e")
               .when(Boolean(pm.errRaw), (d) => d.tooltip(`原始报错：${pm.errRaw}`)).child(pm.error)));
         }),
@@ -1510,7 +1597,7 @@ export default class Chat extends View {
           .child(btw.status === "asking"
             ? div().text_size(11.5).text_color(skc("#2475c9")).child(`正在回答${dotStr}`)
             : div().text_size(this.size).text_color(btw.status === "failed" ? "#c9382e" : txtColor)
-              .child(TextView.markdown(`btw-${sk}-${btw.t}-${btw.status}`, btw.a).text_color(btw.status === "failed" ? "#c9382e" : txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false)))] : []),
+              .child(TextView.markdown(`btw-${sk}-${btw.t}-${btw.status}`, btw.a).text_color(btw.status === "failed" ? "#c9382e" : txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url))))] : []),
         div().h(1)])
       : hist.child(div().text_size(12.5).text_color(skc("#6f8aa4")).child(this.note));
     const sub = !grp?.parent ? shared("hualun.chatTarget") : null;

@@ -112,7 +112,11 @@ export default class Pet extends View {
     this.mood = Math.max(20, Math.min(100, Number(localStorage.getItem("pet.mood") ?? 98) || 98));
     this.hudOpen = false;
     this.reply = null;      // { text, badge, anim, until }
+    this.quickQueue = [];   // 聊天窗「▶ 快捷」发来的回执队列
+    this.tempOpen = false;  // 是否因快捷回执临时叫出来的（点完「收到」自动关）
     this.initCare();
+    this.pullQuick(cx, false);
+    cx.timer.every(250, (cx) => this.pullQuick(cx, true));
     cx.timer.every(30000, (cx) => this.careTick(cx));
     // 180ms 切一帧，在所有 QQ 皮肤（动态企鹅）下刷新。
     cx.timer.every(180, (cx) => {
@@ -259,6 +263,31 @@ export default class Pet extends View {
     }
   }
 
+  pullQuick(cx, doNotify = true) {
+    const incoming = shared("hualun.petQuickQueue");
+    if (!Array.isArray(incoming) || incoming.length === 0) return;
+    setShared("hualun.petQuickQueue", []);
+    for (const m of incoming) {
+      if (!m || !m.title) continue;
+      if (m.autoClose) this.tempOpen = true;
+      this.quickQueue.push(m);
+    }
+    this.frame = 0;
+    if (doNotify) cx.notify();
+  }
+
+  ackQuick(cx) {
+    this.quickQueue.shift();
+    if (this.quickQueue.length === 0 && this.tempOpen) {
+      this.tempOpen = false;
+      setShared("hualun.petId", null);
+      closeOverlay(props().overlay);
+      return;
+    }
+    this.frame = 0;
+    cx.notify();
+  }
+
   toggleHud(cx) {
     this.hudOpen = !this.hudOpen;
     cx.notify();
@@ -314,6 +343,12 @@ export default class Pet extends View {
   }
 
   stateInfo(isQQ) {
+    // 聊天窗「▶ 快捷」发来的回执最高优且常驻，直到用户点「收到」才关闭。
+    if (this.quickQueue.length > 0) {
+      const q = this.quickQueue[0];
+      const warn = q.level === "warning" || q.level === "error";
+      return { text: q.title, hot: false, anim: warn ? "failed" : "waving", badge: warn ? "⚠" : "📌", quick: q, warn };
+    }
     // 刚点击互动按钮（喂食/K歌/逗它/睡觉）5 秒内优先播互动动作，不被「等你拍板」抢走画面。
     if (this.reply && Date.now() < this.reply.until) {
       return { text: this.reply.text, hot: false, anim: this.reply.anim || "waving", badge: this.reply.badge || "" };
@@ -341,7 +376,7 @@ export default class Pet extends View {
   render() {
     const t = theme();
     const isQQ = String(shared("hualun.skin") || "QQ冰蓝").startsWith("QQ");
-    const { text, hot, anim, badge, ask } = this.stateInfo(isQQ);
+    const { text, hot, anim, badge, ask, quick, warn } = this.stateInfo(isQQ);
     const total = FRAME_COUNTS[anim] ?? 6;
     const idx = this.frame % total;
     const sprite = `mods/hualun-pet/frames/${anim}_${idx}.png`;
@@ -353,6 +388,11 @@ export default class Pet extends View {
       .on_click((_e, cx) => onClick(cx))
       .child(label);
 
+    const bubbleBorder = hot ? t.blocked : warn ? (isQQ ? "#d97706" : t.blocked) : isQQ ? "#c9972e" : t.border;
+    const bubbleBg = hot ? t.blocked : warn ? (isQQ ? "#fff7ed" : t.surface) : isQQ ? "#fff9db" : t.surface;
+    const bubbleColor = hot ? "#ffffff" : warn ? (isQQ ? "#7c2d12" : t.foreground) : isQQ ? "#3a2808" : t.foreground;
+    const quickLines = quick?.body ? String(quick.body).split(/\r?\n/).filter((l) => l.length > 0) : [];
+
     // 按住企鹅拖动时告诉聊天窗「别选字」：Herdr 拖浮窗时，按键也会落到底下聊天记录上，被当成拖选文字（松手就撤）
     return v_flex().id("pet").items_center().gap(2).cursor_pointer()
       .on_mouse_down("left", () => { setShared("hualun.petDrag", Date.now()); })
@@ -361,19 +401,25 @@ export default class Pet extends View {
         .child(div().id("pet-x").px(5).rounded(8).text_size(11).text_color(t.dim).bg(t.surface + "cc")
           .hover((s) => s.text_color(t.blocked))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click(() => { setShared("hualun.petId", null); closeOverlay(props().overlay); }).child("×")))
+          .on_click(() => { this.quickQueue = []; this.tempOpen = false; setShared("hualun.petId", null); closeOverlay(props().overlay); }).child("×")))
       // 气泡和企鹅本体不拦截 mouse_down，按住即可自由拖动整个 Q 宠窗口。
-      .child(div().id("pet-bubble").max_w(188).px(8).py(4).rounded(8).border_1()
-        .border_color(hot ? t.blocked : isQQ ? "#c9972e" : t.border)
-        .bg(hot ? t.blocked : isQQ ? "#fff9db" : t.surface)
-        .text_size(11).text_color(hot ? "#ffffff" : isQQ ? "#3a2808" : t.foreground)
-        .on_click((_e, cx) => (hot ? run("hualun-agents.next_pending") : ask ? null : this.doPat(cx)))
-        .child(text))
-      .when(Boolean(ask), (el) => el.child(h_flex().gap(4)
+      .child(div().id("pet-bubble").max_w(quick ? 260 : 188).px(8).py(4).rounded(8).border_1()
+        .border_color(bubbleBorder)
+        .bg(bubbleBg)
+        .text_size(11).text_color(bubbleColor)
+        .on_click((_e, cx) => (quick ? null : hot ? run("hualun-agents.next_pending") : ask ? null : this.doPat(cx)))
+        .child(quick
+          ? v_flex().gap(2)
+            .child(div().font_bold().child(quick.title))
+            .children(quickLines.map((line) => div().text_size(11).child(line)))
+          : text))
+      .when(Boolean(quick), (el) => el.child(h_flex().gap(4)
+        .child(hudBtn("pet-quick-ok", this.quickQueue.length > 1 ? `收到 (${this.quickQueue.length})` : "收到", (cx) => this.ackQuick(cx)))))
+      .when(Boolean(ask && !quick), (el) => el.child(h_flex().gap(4)
         .child(hudBtn("pet-care-ok", ask[0], (cx) => this.answerCare(true, cx)))
         .child(hudBtn("pet-care-later", ask[1], (cx) => this.answerCare(false, cx)))))
       .child(div().id("pet-cat").relative()
-        .on_click((_e, cx) => (hot ? run("hualun-agents.next_pending") : this.doPat(cx)))
+        .on_click((_e, cx) => (quick ? null : hot ? run("hualun-agents.next_pending") : this.doPat(cx)))
         .child(isQQ
           ? image(sprite).w(104).h(104)
           : image("mods/hualun-pet/cat.png").w(96).h(115))

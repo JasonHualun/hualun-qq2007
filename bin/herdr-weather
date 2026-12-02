@@ -4,7 +4,7 @@
 想换城市：herdr-weather --set（再弹窗问一次），或者直接 herdr-weather 城市名（只查这一次，不改记下的）。
 数据来自 Open-Meteo（免费、不用 Key）：先按城市名查经纬度，再查当前天气和 3 天预报。
 给 Herdr 聊天窗「▶ 快捷」按钮用（一次性模式，结果弹出来）。"""
-import json, os, subprocess, sys, urllib.parse, urllib.request
+import json, os, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
 
 def _hq_data():
@@ -60,8 +60,27 @@ DAY = ["今天", "明天", "后天"]
 
 
 def get(url):
-    with urllib.request.urlopen(url, timeout=12) as r:
-        return json.load(r)
+    req = urllib.request.Request(url, headers={"User-Agent": "herdr-weather/1.0"})
+    last_err = None
+    for i in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=12) as r:
+                return json.load(r)
+        except Exception as e:
+            last_err = e
+            if i == 0:
+                time.sleep(0.5)
+    # urllib 偶发网络抖动或证书/代理切换失败时，回退系统 curl（走 macOS 原生网络栈）
+    try:
+        r = subprocess.run(
+            ["/usr/bin/curl", "-fsSL", "--max-time", "12", "-A", "herdr-weather/1.0", url],
+            capture_output=True, text=True, timeout=15,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return json.loads(r.stdout)
+    except Exception:
+        pass
+    raise last_err
 
 
 def main():

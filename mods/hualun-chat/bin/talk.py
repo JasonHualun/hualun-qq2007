@@ -43,13 +43,15 @@ BJ = ZoneInfo("Asia/Shanghai")
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 VID_EXTS = {".mp4", ".mov", ".mkv", ".webm"}
-MEDIA_QUICK_RE = re.compile(r"\.(?:png|jpe?g|webp|gif|mp4|mov|mkv|webm)\b", re.I)
+AUD_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac"}
+_MEDIA_EXT_PAT = r"png|jpe?g|webp|gif|mp4|mov|mkv|webm|wav|mp3|m4a|aac|ogg|flac"
+MEDIA_QUICK_RE = re.compile(rf"\.(?:{_MEDIA_EXT_PAT})\b", re.I)
 MEDIA_PATTERNS = [
-    re.compile(r"file://([^)\s\"'<>]+?\.(?:png|jpe?g|webp|gif|mp4|mov|mkv|webm))", re.I),
-    re.compile(r"\]\(((?:/|~/)[^)\n]+?\.(?:png|jpe?g|webp|gif|mp4|mov|mkv|webm))\)", re.I),
-    re.compile(r"`((?:/|~/)[^`\n]+?\.(?:png|jpe?g|webp|gif|mp4|mov|mkv|webm))`", re.I),
-    re.compile(r"^\[(?:图片|视频)\]\s+(.+?\.(?:png|jpe?g|webp|gif|mp4|mov|mkv|webm))\s*$", re.I | re.M),
-    re.compile(r"((?:/|~/)[^\n\"'<>`()\[\]]+?\.(?:png|jpe?g|webp|gif|mp4|mov|mkv|webm))", re.I),
+    re.compile(rf"file://([^)\s\"'<>]+?\.(?:{_MEDIA_EXT_PAT}))", re.I),
+    re.compile(rf"\]\(((?:/|~/)[^)\n]+?\.(?:{_MEDIA_EXT_PAT}))\)", re.I),
+    re.compile(rf"`((?:/|~/)[^`\n]+?\.(?:{_MEDIA_EXT_PAT}))`", re.I),
+    re.compile(rf"^\[(?:图片|视频|音频)\]\s+(.+?\.(?:{_MEDIA_EXT_PAT}))\s*$", re.I | re.M),
+    re.compile(rf"((?:/|~/)[^\n\"'<>`()\[\]]+?\.(?:{_MEDIA_EXT_PAT}))", re.I),
 ]
 THUMBS_DIR = os.path.expanduser("~/.config/herdr-app/mods/hualun-chat/thumbs")
 
@@ -102,15 +104,15 @@ def extract_media(text):
     for pat in MEDIA_PATTERNS:
         for m in pat.finditer(text):
             raw = unquote(m.group(1)).strip()
-            p = os.path.expanduser(raw)
+            p = os.path.normpath(os.path.expanduser(raw))
             if p in seen or not os.path.isfile(p):
                 continue
             ext = os.path.splitext(p)[1].lower()
-            kind = "image" if ext in IMG_EXTS else ("video" if ext in VID_EXTS else "")
+            kind = "image" if ext in IMG_EXTS else ("video" if ext in VID_EXTS else ("audio" if ext in AUD_EXTS else ""))
             if not kind:
                 continue
             seen.add(p)
-            thumb = make_thumb(p, kind)
+            thumb = "" if kind == "audio" else make_thumb(p, kind)
             found.append({"kind": kind, "file": p, "name": os.path.basename(p), "thumb": thumb})
             if len(found) >= 6:
                 return found

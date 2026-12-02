@@ -1845,7 +1845,7 @@ export default class Chat extends View {
         .child(div().relative().child(tbtn("ct-shake", "⚡ 抖动", (cx) => this.shakeWindow() ?? this.send(cx, `（${PCALL}抖了你一下）进度怎么样了？用一两句话说说。`))))
         .child(div().relative().child(tbtn("ct-btw", "顺便问", (cx) => { if (!/^(\/btw|顺便问)/.test(this.input.value())) { this.input.set_value("顺便问：" + this.input.value()); this.saveDraft(); } cx.notify(); })))
         .child(div().relative().child(tbtn("ct-compact", compacting ? "⏳ 压缩中" : "🗜 压缩", (cx) => this.compact(cx))
-          .tooltip("一键压缩上下文（/compact），Claude / Gemini / DeepSeek / Codex / Pi 通用")))
+          .tooltip("把前面的长对话整理成精简摘要，给 AI 腾脑容量、省额度，不丢重点（页面聊天记录还在；Claude / Gemini / DeepSeek / Codex / Pi 通用）")))
         .child(div().relative().child(tbtn("ct-quick", "▶ 快捷", (cx) => this.toggleQuick(cx))))
         .when(this.working, (el) => el.child(div().relative().child(div().id("ct-stop").px(7).h(21).flex().items_center().rounded(3).cursor_pointer()
           .border_1().border_color("#e58c86").bg("#fff5f5").text_size(11.5).font_semibold().text_color("#c9382e")

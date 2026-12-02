@@ -31,7 +31,7 @@ The interface, the bundled agent personas and the docs are in Chinese.
 - **Worktree watcher**: when several chats work on one git repo in separate worktrees, the ones Herdr created are cleaned up once they are merged and idle. Worktrees you created yourself are never deleted, only flagged
 - **Bring your own agent**: Claude Code, Gemini (agy), Codex or Ollama. It uses whichever you have installed. No subscription? Run Claude Code on the DeepSeek API, or on another Anthropic-compatible gateway
 - **❓ Help**: the "❓ 帮助" button in the title bar opens a one-page guide to every feature
-- **Resume after a restart**: after your Mac or Herdr restarts, the Claude chats that were open pick up again in their own terminals (not the ones you `/exit`ed, put to sleep or archived)
+- **Resume after a restart**: after your Mac or Herdr restarts, the Claude, Gemini, Codex and Pi chats that were open pick up again in their own terminals (not the ones you `/exit`ed, put to sleep or archived)
 - **Open permissions**: one question at install (Enter = yes) and the agents stop asking before every step; when a chat opens, only the folder it works in is marked trusted. Uninstall reverts it
 - Plus a desktop pet penguin, four QQ color skins, the original sound effects, and sleep / resume for idle chats
 
@@ -80,14 +80,14 @@ Useful flags:
 | Chat history in the QQ chat window | ✅ | ✅ | ✅ (needs zstd) | ❌ terminal view only |
 | Shown in group summaries | ✅ | ✅ | ✅ (needs zstd) | ❌ |
 | Persona when opened from the buddy list | ✅ | ✅ | ✅ | ❌ (works via `herdr-new-chat --bot` or as a group member) |
-| Sleep and resume | ✅ | ❌ | ❌ | ❌ |
-| Resume after a restart | ✅ (zsh; bash only if it is your login shell) | ❌ | ❌ | ❌ |
+| Sleep and resume | ✅ | ✅ | ✅ | ❌ |
+| Resume after a restart | ✅ (zsh; bash only if it is your login shell) | ✅ | ✅ (not tested yet) | ❌ |
 | Progress bars, group task list (plan-progress) | ✅ | ❌ | ❌ | ❌ |
 | Sub-chat, clone and Gemini sub-chat skills | ✅ | ❌ needs the `claude` command | ❌ same | ❌ same |
 
 Picking Gemini (or already having agy) also installs the hualun-flow skill for Gemini, which makes images and videos through Google Flow (program from [hualun-hajimi-flow](https://github.com/JasonHualun/hualun-hajimi-flow), MIT). You install the [Ego browser](https://lite.ego.app/) yourself, sign in to Google in it and open Google Flow. Use the Google account you use for Gemini: with a Google AI subscription, Flow gives about 1,000 credits a month; new free accounts get very few.
 
-Gemini and Codex chats don't come back by themselves after a restart: this project only hooks Claude Code sessions, so those terminals reopen as an empty shell. fish and other shells aren't covered either.
+Gemini, Codex and Pi chats are brought back by the sidebar plugin: for 5 minutes after Herdr starts, it finds chats lost to the restart (the terminal is there, only an empty shell is left, and that shell is newer than the chat) and resumes each one in its own terminal by its recorded session ID. Chats you `/exit`ed, put to sleep or archived are left alone; one that fails to resume goes to the sleep list so you can retry with a click. A Gemini chat with no message yet has no session ID and can't come back. Sub-chats close when their parent stops and don't come back by themselves.
 
 ## Version and feedback
 

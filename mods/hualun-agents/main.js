@@ -882,6 +882,8 @@ export default class Agents extends View {
     // Gemini / Codex / Pi 没有会话钩子：每半分钟查一次会话号贴到终端标签上（见 CLI_KINDS 上面的说明）
     cx.timer.every(30000, () => this.bindSessions());
     cx.timer.after(3000, () => this.bindSessions());
+    this.bornAt = Date.now();
+    cx.timer.every(20000, () => this.reviveLost());
     // 工作台（git worktree）兜底巡检：已合并的自动收拾；没合并、没人在用、超过 1 天的在侧栏挂一条黄条
     const wtCheck = () => exec(`${home()}/.local/bin/herdr-worktree-check`, [], { timeout: 120000 }).then((r) => {
       let d; try { d = JSON.parse(r.stdout); } catch { return; }
@@ -2292,10 +2294,67 @@ export default class Agents extends View {
           continue;
         }
         const flags = JSON.stringify(flagsOfTerm(it.kind, it.g));
-        if (sid === L["qq.session"] && L["qq.agent"] === it.kind && L["qq.pid"] === it.pid && L["qq.flags"] === flags && L["qq.cwd"] === it.cwd) continue;
-        await exec("hc", ["label", it.addr, `qq.agent=${it.kind}`, `qq.session=${sid}`, `qq.flags=${flags}`, `qq.cwd=${it.cwd}`, `qq.pid=${it.pid}`]).catch(() => {});
+        if (sid === L["qq.session"] && L["qq.agent"] === it.kind && L["qq.pid"] === it.pid && L["qq.flags"] === flags && L["qq.cwd"] === it.cwd && L["qq.at"]) continue;
+        // qq.at：贴标签的时刻。重启后接回时拿它跟终端里 shell 的启动时间比（见 reviveLost）
+        await exec("hc", ["label", it.addr, `qq.agent=${it.kind}`, `qq.session=${sid}`, `qq.flags=${flags}`, `qq.cwd=${it.cwd}`, `qq.pid=${it.pid}`, `qq.at=${Date.now()}`]).catch(() => {});
       }
     })().finally(() => { this.binding = false; });
+  }
+
+  // 重启后自动接回：Revive 只接 Claude，Gemini / Codex / Pi 和 DeepSeek（单独配置目录，Revive 不敢接）在这里接。
+  // 认「重启丢的」：终端还在、前台是空 shell、标签上有会话号，而且这个 shell 比会话开得晚（原来的程序没了，换上了新 shell）。
+  // 自己 /exit 退的：shell 是开对话前就在的那个，比会话早，不接。休眠、归档里的不接。每个 shell 只试一次；
+  // 试了 25 秒还是空 shell（接不上），放进休眠区让人点，不再悄悄消失。只在侧栏启动后 5 分钟内做。
+  reviveLost() {
+    if (this.reviving || !this.sleepReady || Date.now() - this.bornAt > 5 * 60000) return;
+    this.reviving = true;
+    (async () => {
+      for (const k of terminals()) {
+        if (k.state !== "live" || String(k.address).includes("/")) continue;
+        const L = k.labels ?? {};
+        let rec = recOfLabels(k);
+        // 重启后终端的启动命令变成了普通 shell，认不出 deepseek-code 了：Revive 记着它要 CLAUDE_CONFIG_DIR、
+        // 会话记录又在 ~/.claude-deepseek 里，就是 DeepSeek
+        if (rec && rec.agent === "claude" && !rec.ds && String(L["revive.needs"] ?? "").includes("CLAUDE_CONFIG_DIR") && UUID.test(rec.session)) {
+          const hit = await exec("/bin/sh", ["-c", 'ls "$HOME"/.claude-deepseek/projects/*/"$1".jsonl 2>/dev/null | head -1', "sh", rec.session]).then((r) => r.stdout.trim()).catch(() => "");
+          if (hit) rec = { ...rec, agent: "ds", ds: true };
+        }
+        if (!rec || (rec.agent === "claude" && !rec.ds)) continue;   // 正牌 Claude 归 Revive 管
+        if (this.sleeping.some((z) => z.session === rec.session) || this.archived.some((z) => z.session === rec.session)) continue;
+        let g;
+        try { g = JSON.parse((await exec("hc", ["get", k.address, "--json"])).stdout); } catch { continue; }
+        if (!SHELLS.includes(String(g.foreground?.name ?? "").toLowerCase()) || g.status != null || !g.pid) continue;
+        if (String(g.labels?.["qq.resumed"] ?? "") === String(g.pid)) continue;
+        const at = Number(rec.ds ? L["revive.at"] : L["qq.at"]);
+        if (!Number.isFinite(at) || at <= 0) continue;
+        let up = null;   // shell 已经跑了多久（ps 的 etime：[[天-]时:]分:秒）
+        try {
+          const e = (await exec("ps", ["-o", "etime=", "-p", String(g.pid)])).stdout.trim();
+          const m = e.match(/^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/);
+          if (m) up = (((+(m[1] ?? 0)) * 24 + (+(m[2] ?? 0))) * 60 + (+m[3])) * 60 + (+m[4]);
+        } catch {}
+        if (up == null || Date.now() - up * 1000 <= at + 2000) continue;   // shell 比会话早：是自己退的
+        await exec("hc", ["label", k.address, `qq.resumed=${g.pid}`]).catch(() => {});
+        const argv = resumeArgv(rec);
+        await trustDir(argv[0], rec.cwd ?? g.cwd);
+        const line = `cd -- '${String(rec.cwd ?? g.cwd).replace(/'/g, "'\\''")}' && ` + argv.map((w) => (/^[\w./=-]+$/.test(w) ? w : `'${w.replace(/'/g, "'\\''")}'`)).join(" ");
+        await exec("hc", ["send", k.address, line]).catch(() => {});
+        exec("/bin/sh", ["-c", 'printf "%s\n" "$1" >> "$2"', "sh", JSON.stringify({ at: new Date().toISOString(), addr: k.address, agent: rec.agent, session: rec.session, what: "重启后自动接回" }), `${DATA}/close-log.jsonl`]).catch(() => {});
+        this.cx0.timer.after(25000, () => { (async () => {
+          try {
+            const g2 = JSON.parse((await exec("hc", ["get", k.address, "--json"])).stdout);
+            if (SHELLS.includes(String(g2.foreground?.name ?? "").toLowerCase()) && g2.status == null && !this.sleeping.some((z) => z.session === rec.session)) {
+              const sp = spaces().find((s) => s.tabs.some((tb) => tb.id === L["herdr.tab"]));
+              const tb = sp?.tabs.find((x) => x.id === L["herdr.tab"]);
+              this.sleeping.push({ address: k.address, tab: L["herdr.tab"], ...rec,
+                title: (tb?.named ? tb.name : String(g2.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "重启后没接上的对话",
+                space: sp?.name, space_id: sp?.id, at: Date.now(), exited: true });
+              this.saveSleep();
+            }
+          } catch {}
+        })(); });
+      }
+    })().finally(() => { this.reviving = false; });
   }
 
   sleepIdle(cx) {

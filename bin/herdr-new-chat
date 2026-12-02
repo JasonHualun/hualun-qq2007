@@ -265,6 +265,20 @@ def human_err(raw):
     return "没发出去，去终端看看"
 
 
+def next_bot_title(ls_data, bname):
+    """没写 --title 时自动编号，跟好友列表点开的规矩一样：同一个 Bot 已经开着或休眠时，
+    找最小空缺编号（归档不占号），1 空着就用本名，否则叫「2号·本名」「3号·本名」…"""
+    pat = re.compile(r"^\s*(?:(\d+)\s*号\s*·\s*)?" + re.escape(bname) + r"\s*$")
+    names = [tb.get("name") or "" for sp in (ls_data.get("spaces") or []) for tb in (sp.get("tabs") or [])]
+    sleeping = load_json(os.path.join(HQ_DATA, "sleep.json"), []) or []
+    names += [str(z.get("title") or "") for z in sleeping if isinstance(z, dict)]
+    used = {int(m.group(1) or 1) for m in (pat.match(n) for n in names) if m}
+    n = 1
+    while n in used:
+        n += 1
+    return bname if n == 1 else f"{n}号·{bname}"
+
+
 def herdr_ls():
     r = run_cmd([find_herdr_app(), "ls"], timeout=10)
     if r.returncode != 0:
@@ -385,7 +399,7 @@ def main():
     ap.add_argument("--model", choices=list(SUPPORTED_PROVIDERS), help="模型提供商（不传则跟 Bot，再不行用 models.json 的 defaultProvider）")
     ap.add_argument("--submodel", help="子模型版本（可选）")
     ap.add_argument("--level", choices=["low", "medium", "high"], help="思考等级（可选）")
-    ap.add_argument("--title", help="标签页标题；带 --bot 时只写编号（如 2号），会显示成「2号·<Bot 本名>」，本名不会被替换")
+    ap.add_argument("--title", help="标签页标题；带 --bot 时只写编号（如 2号），会显示成「2号·<Bot 本名>」，本名不会被替换；不写就自动排下一个空着的编号")
     ap.add_argument("--prompt", help="首条提示词文本")
     ap.add_argument("--prompt-file", help="首条提示词文件路径")
     ap.add_argument("--focus", action="store_true", help="创建后切焦点到新对话（默认不抢焦点）")
@@ -440,6 +454,8 @@ def main():
         bname = bot.get("name") or ""
         t = (args.title or "").strip()
         tab_title = t if (t and bname in t) else (f"{t}·{bname}" if t else bname)
+        if not t:
+            tab_title = next_bot_title(ls_before, bname)
     else:
         tab_title = args.title or ""
 

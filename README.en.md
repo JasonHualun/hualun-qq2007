@@ -20,6 +20,7 @@ The interface, the bundled agent personas and the docs are in Chinese.
 
 - **Buddy list**: each bot is a buddy with a persona, a group, an avatar, a status message and online / away status
 - **My profile card**: click ✎ Edit on your own card to change your nickname, avatar, status message and tags, with an optional 2007-style "Martian script" makeover or a one-click random profile
+- **Local buddy space**: click the star beside your avatar to open the feed in your browser. Ask an agent buddy in a new chat to post a status in its own voice. Filter by buddy, like or unlike a post, or leave a short comment. Posts and reactions stay on your computer; no QQ account is needed.
 - **Chat window**: a QQ 2007-style chat window. Paste or drop images and videos, send emoticons, ⚡ shake the window. When a chat runs long, click 🗜 Compact: the agent condenses the earlier conversation into a summary and carries on, keeping the key points and the chat history
 - **QQ groups**: put 2–5 bots in a group. The first one becomes the host who splits the work and sums up. Includes a pinned group task list and @everyone
 - **Decision cards**: when an agent needs your confirmation, buttons pop up under the chat. Click one, or press ⌘1 / ⌘2 / ⌘3. If none fits, choose "改口 / 自己说" and type your own answer right in the card

@@ -33,7 +33,7 @@ const PERSONAL_READY = dread("personal.json").then((x) => {
 // 「我」的资料卡：读 <数据文件夹>/me.json（可选，字段都可省）：
 // { "name"（卡上昵称）, "avatar", "group", "modelLabel", "profile"（用 · 分隔的标签）, "sig", "skills", "qzoneUrl", "qzoneLabel" }
 // 另有 nameRaw / sigRaw / martian 给编辑弹窗用（原文和「转成火星文」开关）。弹窗在 hualun-friend（mecard.js）。
-// 文件不存在就只显示称呼；没填 qzoneUrl 就不显示「QQ 空间」按钮。保存后弹窗改 shared("hualun.meVer")，这里重读。
+// 头像旁的入口启动本机空间；qzoneUrl 仅保留作资料卡上的可选外部链接。保存后弹窗改 shared("hualun.meVer")，这里重读。
 let ME = {};
 const loadMe = () => dread(`me.json`).then((x) => {
   try { const j = JSON.parse(x || "{}"); ME = j && typeof j === "object" && !Array.isArray(j) ? j : {}; } catch {}
@@ -1303,6 +1303,7 @@ export default class Agents extends View {
       f.sig ? `【个性签名】${f.sig}` : "",
       f.role ? `【身份与职责】\n${f.role}` : "",
       f.output ? `【输出规范】\n${f.output}` : "",
+      `【本机好友空间】你可以用自己的口吻发一条近况；用户让你发说说时实际发表而非只起草。不要摘录私聊、路径或密钥，不替别人署名。命令参数（最后一项替换为正文）：${JSON.stringify([window()?.platform === "windows" ? "python" : "python3", home() + "/.config/herdr-app/mods/hualun-agents/bin/space.py", "--data", DATA, "--post", f.id, "--text", "说说正文"])}`,
       botMemoryBlock(f),
     ].filter(Boolean);
     const persona = parts.join("\n\n");
@@ -1804,8 +1805,8 @@ export default class Agents extends View {
         .when(Boolean(f.qzoneUrl), (el) => el.child(gloss(div().id("qq-qzone-go").h(28).px(10).flex().items_center().justify_between().rounded(5).cursor_pointer()
           .border_1().border_color("#d69d2c"), "#fff8cc", "#ffe27a", 28)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click(() => {
-            exec("open", [f.qzoneUrl]).catch(() => {});
+          .on_click((_e, cx) => {
+            cx.open_url(f.qzoneUrl);
             setShared("hualun.cardInside", false);
             if (overlayId) closeOverlay(overlayId);
           })
@@ -2597,7 +2598,29 @@ export default class Agents extends View {
     return avatarOf(a.address);
   }
 
-  // QQ 皮肤：左上角个人资料卡（悬停弹出用户专属迷你资料卡 + QQ 空间直达工作台）。
+  openLocalSpace(cx) {
+    if (this.spaceOpening) return;
+    this.spaceOpening = true;
+    cx.spawn(async (cx) => {
+      try {
+        const script = `${home()}/.config/herdr-app/mods/hualun-agents/bin/space.py`;
+        const args = ["-I", script, await DATA_READY];
+        const win = window()?.platform === "windows";
+        let result;
+        for (const [cmd, prefix] of (win ? [["python", []], ["py", ["-3"]], ["python3", []]] : [["python3", []]])) {
+          try { result = await exec(cmd, [...prefix, ...args], { timeout: 12000 }); } catch { continue; }
+          if (result.code === 0 || result.stderr) break;
+        }
+        if (!result || result.code !== 0) throw new Error(result?.stderr?.trim().split("\n").pop() || "找不到可用的 Python 3，或服务启动失败");
+        const url = result.stdout.trim();
+        if (!/^http:\/\/127\.0\.0\.1:\d+\/s\/[0-9a-f]{48}\/$/.test(url)) throw new Error("本机服务没有返回有效地址");
+        cx.open_url(url);
+      } catch (err) { notify({ title: "打不开我的空间", body: String(err.message || err).slice(0, 180), level: "warning" }); }
+      finally { this.spaceOpening = false; }
+    });
+  }
+
+  // QQ 皮肤：左上角个人资料卡。
   profile(all) {
     const pal = qqPal();
     const busy = all.filter((a) => a.status === "working").length;
@@ -2610,14 +2633,18 @@ export default class Agents extends View {
       .child(v_flex().relative().flex_1().gap(2).min_w(0)
         .child(h_flex().gap(6).items_center()
           .child(div().min_w(0).truncate().text_size(13.5).font_bold().text_color(skc("#0b2c52")).child(me.name))
-          .child(div().text_size(11).child("☀️☀️🌙⭐"))
-          .when(Boolean(me.qzoneUrl), (el) => el.child(div().id("qq-me-qzone").px(4).h(17).flex().items_center().rounded(3).cursor_pointer()
-            .bg("#fff6cc").border_1().border_color("#d69d2c").text_size(10).font_bold().text_color("#7a3d00")
-            .hover((s) => s.bg("#ffe680"))
-            .tooltip("打开我的 QQ 空间")
-            .on_click((_e, cx) => { cx.stop_propagation(); this.closeFriendCard(); exec("open", [me.qzoneUrl]).catch(() => {}); })
-            .child("★空间"))))
-        .child(div().truncate().text_size(11.5).text_color(skc("#0e2d4f")).child(`带 ${all.length} 个 AI 打工中 · ${mood}`)));
+          .child(div().text_size(11).child("☀️☀️🌙⭐")))
+        .child(h_flex().gap(5).items_center().min_w(0)
+          .child(div().id("qq-me-qzone").h(17).px(4).flex_none().flex().items_center().gap(2).rounded(3).cursor_pointer()
+            .bg("#fff5c6").border_1().border_color("#d69d2c").hover((s) => s.bg("#ffe680"))
+            .tooltip("在浏览器打开我的本机空间")
+            .on_click((_e, cx) => {
+              cx.stop_propagation(); this.closeFriendCard();
+              this.openLocalSpace(cx);
+            })
+            .child(div().text_size(13).text_color("#c57900").child("★"))
+            .child(div().text_size(10).font_bold().text_color("#764100").child("空间")))
+          .child(div().min_w(0).truncate().text_size(11.5).text_color(skc("#0e2d4f")).child(`带 ${all.length} 个 AI 打工中 · ${mood}`))));
   }
 
   // 选中项目胶囊时，「新对话」直接开在这个项目里。

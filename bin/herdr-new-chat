@@ -231,6 +231,8 @@ def build_bot_persona(bot):
         f"【个性签名】{bot['sig']}" if bot.get("sig") else "",
         f"【身份与职责】\n{bot['role']}" if bot.get("role") else "",
         f"【输出规范】\n{bot['output']}" if bot.get("output") else "",
+        "【本机好友空间】你可以用自己的口吻发一条近况；用户让你发说说时实际发表而非只起草。不要摘录私聊、路径或密钥，不替别人署名。命令参数（最后一项替换为正文）："
+        + json.dumps([sys.executable, os.path.expanduser("~/.config/herdr-app/mods/hualun-agents/bin/space.py"), "--data", HQ_DATA, "--post", bot.get("id"), "--text", "说说正文"], ensure_ascii=False),
         bot_memory_block(bot),
     ]
     return "\n\n".join(p for p in parts if p)

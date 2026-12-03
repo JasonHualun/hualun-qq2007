@@ -258,7 +258,7 @@ export default class FriendDialog extends View {
     this.skillsIn = InputState.new({ placeholder: "擅长领域，例：剪片、熬夜、讲冷笑话" });
     this.tagIn = InputState.new({ placeholder: "星座 / MBTI / 城市 / 爱好…" });
     this.tagIn.on("submit", (_e, cx) => this.addTag(cx));
-    this.qzUrlIn = InputState.new({ placeholder: "QQ 空间网址（可空，https:// 开头）" });
+    this.qzUrlIn = InputState.new({ placeholder: "资料卡上的外部链接（http:// 或 https://）" });
     this.qzLabelIn = InputState.new({ placeholder: "按钮上的字（可空，默认「★ 我的 QQ 空间」）" });
     // 主界面打开时把已读好的 me.json 直接带过来（props.me），窗口一打开就填好；没带才自己读
     const pm = p.me && typeof p.me === "object" && !Array.isArray(p.me) ? p.me : null;
@@ -402,7 +402,7 @@ export default class FriendDialog extends View {
             .child(div().flex_1().child(box(this.tagIn, "#9cc3e6")))
             .child(btn("me-tag-add", "加上", (cx) => this.addTag(cx)))))
         .child(v_flex().gap(4).child(label("擅长领域")).child(box(this.skillsIn, "#9cc3e6")))
-        .child(v_flex().gap(4).child(label("QQ 空间（可空）")).child(box(this.qzUrlIn, "#9cc3e6")).child(box(this.qzLabelIn, "#9cc3e6")))
+        .child(v_flex().gap(4).child(label("资料卡外部链接（可空，与头像旁的本机空间无关）")).child(box(this.qzUrlIn, "#9cc3e6")).child(box(this.qzLabelIn, "#9cc3e6")))
         .when(Boolean(this.error), (el) => el.child(div().text_size(11.5).text_color("#dc2626").child(this.error))))
       .child(h_flex().flex_none().px(14).py(10).border_t(1).border_color(skc("#b8d4ee")).justify_end().gap(8).items_center()
         .child(btn("me-cancel", this.meFirst ? "先跳过" : "取消", () => this.closeMe()))

@@ -2,6 +2,7 @@
 import contextlib
 import io
 import runpy
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -14,7 +15,7 @@ class WindowsPlaylist(unittest.TestCase):
         self.os.name = 'nt'
 
     def run_music(self, args):
-        with patch.dict(self.main.__globals__, os=self.os), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1] / 'bin'), *sys.path]), patch.dict(self.main.__globals__, os=self.os), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return self.main(args)
 
     def test_default_and_custom_playlist(self):

@@ -136,18 +136,8 @@ def main(argv=None):
     disstid, count = parse_args(argv)
 
     if os.name == "nt":
-        # qqmusicmac:// 是 macOS 客户端协议；Windows 打开歌单页，由用户选择播放。
-        if not disstid.isascii() or not disstid.isdigit():
-            print("歌单 ID 应为数字", file=sys.stderr)
-            return 1
-        url = f"https://y.qq.com/n/ryqq/playlist/{disstid}"
-        try:
-            os.startfile(url)
-        except OSError:
-            print(f"无法启动默认浏览器，请手动打开：{url}", file=sys.stderr)
-            return 1
-        print("已打开 QQ音乐歌单页，点「播放」开始听歌（Windows 网页版不限制曲数）")
-        return 0
+        from herdr_qqmusic_windows import open_playlist
+        return open_playlist(disstid, os.startfile)
 
     if not find_qqmusic():
         subprocess.run(["open", DOWNLOAD_URL], check=False)

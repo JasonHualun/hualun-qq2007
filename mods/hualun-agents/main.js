@@ -1288,7 +1288,7 @@ try {
   }
 
 
-  openFriendDialog(friend = null) {
+  openFriendDialog(friend = null, groups = this.friendsData?.groups) {
     const old = shared("hualun.friendOverlay");
     if (old) closeOverlay(old);
     const id = openOverlay({
@@ -1297,7 +1297,7 @@ try {
       key: "hualun-friend",
       width: 480,
       height: 0.9,
-      props: { friend, groups: this.friendsData?.groups ?? ["葬爱·ゞAI家族灬"] },
+      props: { friend, groups: groups ?? ["葬爱·ゞAI家族灬"] },
     });
     if (id) setShared("hualun.friendOverlay", id);
   }
@@ -1783,6 +1783,7 @@ try {
     ];
     return v_flex().id("qq-mini-card").w_full().rounded(8).overflow_hidden().bg(skc("#f4faff")).border_1().border_color(skc("#3c82c7"))
       .on_hover((on, cx) => {
+        if (!f.isMe) return; // 好友头像点开的 popup 由 Esc / 点外部关闭，不走悬停定时器。
         setShared("hualun.cardInside", on);
         if (!on) {
           cx.timer.after(200, () => {
@@ -1800,16 +1801,17 @@ try {
             .child(div().px(5).h(16).flex().items_center().rounded(3).bg("#ffffff33").border_1().border_color("#ffffff55")
               .text_size(9.5).text_color("#ffffff").child(badgeLabel)))
           .when(Boolean(f.group), (el) => el.child(div().min_w(0).truncate().text_size(10.5).text_color("#dceeff").child(f.group))))
-        .when(Boolean(f.isMe), (el) => el.child(div().id("qq-me-edit").relative().px(6).h(20).flex().items_center().rounded(3).cursor_pointer()
+        .child(div().id("qq-card-edit").relative().px(6).h(20).flex().items_center().rounded(3).cursor_pointer()
           .bg("#ffffff33").border_1().border_color("#ffffff88").text_size(10.5).font_bold().text_color("#ffffff")
           .hover((s) => s.bg("#ffffff55"))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click(() => {
             setShared("hualun.cardInside", false);
             if (overlayId) closeOverlay(overlayId);
-            openMeDialog(false);
+            if (f.isMe) openMeDialog(false);
+            else this.openFriendDialog(f, props()?.groups);
           })
-          .child("✎ 编辑"))))
+          .child("✎ 编辑")))
       .child(v_flex().p(10).gap(8)
         .when(Boolean(meta.sig), (el) => el.child(v_flex().px(8).py(6).gap(2).rounded(5).bg(skc("#ffffff")).border_1().border_color(skc("#c4ddf3"))
           .child(div().text_size(10).font_semibold().text_color(skc("#5b7898")).child("✦ 个性签名"))
@@ -1905,14 +1907,18 @@ try {
       }
       for (const f of members) {
         const meta = this.friendCardMeta(f);
-        const rowIdx = items.length;
         const isNew = this.freshFriends?.has(f.id);
         items.push(h_flex().id(`fr-${f.id}`).px(7).py(5).gap(8).rounded(3).items_center().cursor_pointer()
           .when(isNew, (el) => el.bg("#fff3c4").border_1().border_color("#e0a53a"))
           .hover((s) => s.bg(skc("#dbeeff")))
-          .on_hover((on, cx) => this.hoverFriendCard(f, rowIdx, on, cx))
           .on_click((_e, cx) => { this.seeFriend(f.id); this.closeFriendCard(); this.launchFriend(f, cx); })
-          .child(avatar(avaSrc(f.avatar), 30, "#22c55e"))
+          .child(div().id(`fr-profile-${f.id}`).tooltip("点击查看好友资料")
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.closeFriendCard();
+              this.cardOverlay = openOverlay({ mod: "hualun-agents", kind: "popup", at: "pointer", width: 292,
+                props: { friendCard: f, groups: data.groups } });
+            }).child(avatar(avaSrc(f.avatar), 30, "#22c55e")))
           .child(v_flex().flex_1().min_w(0).gap(2)
             .child(h_flex().gap(5).items_center()
               .child(div().min_w(0).truncate().text_size(12.5).font_semibold().text_color(skc("#0b2c52")).child(qqName(f.name, f.id)))

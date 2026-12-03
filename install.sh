@@ -125,17 +125,25 @@ ask() {
 # 指针文件里的 dataDir（必须是绝对路径；没有或不对就输出空）
 read_pointer() {
   [ -f "$POINTER" ] || return 0
-  python3 - "$POINTER" <<'PY' 2>/dev/null || true
+  local d
+  d="$(python3 - "$POINTER" <<'PY' 2>/dev/null || true
 import json, sys
 try:
     d = json.load(open(sys.argv[1], encoding="utf-8")).get("dataDir")
-    if isinstance(d, str) and d.startswith("~/"):
-        import os; d = os.path.expanduser("~") + d[1:]
-    if isinstance(d, str) and d.startswith("/") and "\n" not in d:
-        print(d.rstrip("/") or "/")
+    if isinstance(d, str) and d.strip() and "\n" not in d:
+        print(d.strip())
 except Exception:
     pass
 PY
+)"
+  [ -n "$d" ] || return 0
+  case "$d" in
+    "~/"*) d="${HOME}/${d#\~/}" ;;
+    /*) ;;                                       # POSIX 绝对路径
+    [A-Za-z]:*) ;;                              # Windows 盘符路径（如 C:/Users/me）
+    *) return 0 ;;
+  esac
+  printf '%s' "$d"
 }
 # 用户给的路径 → 绝对路径：认 ~、空格、中文；相对路径按当前文件夹算
 abs_path() {
@@ -699,6 +707,10 @@ backup_path() {  # backup_path <源路径> <备份里的相对目录>
 }
 
 # ---------- 1. 环境检查 ----------
+# Python 往标准输出写中文时，用的是系统默认编码：Windows 上是 GBK，写进 JSON 就是坏字节，
+# 插件（Node）按 UTF-8 读就是乱码。统一走 UTF-8，macOS 上本来就是 UTF-8，不受影响。
+export PYTHONIOENCODING=utf-8
+export PYTHONUTF8=1
 [ "$(uname -s)" = "Darwin" ] || die "只支持 macOS。"
 # Herdr 官网写明 macOS 版只支持 Apple 芯片。用 Rosetta 跑的终端 uname -m 会报 x86_64，再看一眼 proc_translated
 if [ "$(uname -m)" != arm64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" != 1 ]; then

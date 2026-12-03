@@ -4,12 +4,13 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import * as win from "./windows.js";
 import { checking, exec, home, readTextFile, watchFolder, agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, notify, writeTextFile, pickFolder } from "herdr";
 // 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
 // DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
 let DATA = `${home()}/.claude/herdr-quota`;
 const DATA_READY = readTextFile(`${home()}/.config/herdr-app/hualun-qq2007.json`).then((x) => {
-  try { let d = JSON.parse(x || "{}").dataDir; if (typeof d === "string" && d.startsWith("~/")) d = home() + d.slice(1); if (typeof d === "string" && d.startsWith("/")) DATA = d.replace(/\/+$/, "") || "/"; } catch {}
+  try { let d = JSON.parse(x || "{}").dataDir; if (typeof d === "string" && d.startsWith("~/")) d = home() + d.slice(1); if (typeof d === "string" && (d.startsWith("/") || /^[A-Za-z]:[\\/]/.test(d))) DATA = d.replace(/[\/]+$/, "") || d; } catch {}
   return DATA;
 }).catch(() => DATA);
 const dread = (rel) => DATA_READY.then((d) => readTextFile(`${d}/${rel}`));
@@ -201,6 +202,7 @@ const CLI_KINDS = {
   pi: { bin: "pi", exit: "/quit", resume: (id) => ["--session", id],
     vals: ["--model", "--provider", "--thinking", "--append-system-prompt", "--system-prompt", "--tools", "--models"], bools: [] },
 };
+
 const TALK = () => `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHELLS = ["zsh", "bash", "fish", "sh"];
@@ -1036,10 +1038,13 @@ export default class Agents extends View {
     const now = Date.now();
     if (now - (this.lastSoundAt[wav] ?? 0) < 1200) return;
     this.lastSoundAt[wav] = now;
-    exec("afplay", [`${home()}/.config/herdr-app/mods/hualun-qqbar/sounds/${wav}`]).catch(() => {});
+    const file = `${home()}/.config/herdr-app/mods/hualun-qqbar/sounds/${wav}`;
+    if (window()?.platform === "windows") {
+      win.playSound(file);
+    } else exec("afplay", [file]).catch(() => {});
   }
 
-  // 助手变成「等你」或「做完」时：开着音效播原版 QQ「滴滴滴」提示音；窗口不在前台再发 macOS 通知。
+  // 助手变成「等你」或「做完」时播 QQ 提示音；仅在窗口不在前台时发系统通知。
   // 群成员在后台跑、没有自己的窗口，agents() 里看不到；把它们也算上，成员在群里回话才会响。
   alertList(list = agents()) {
     const seen = new Set(list.map((a) => a.address));
@@ -1067,6 +1072,11 @@ export default class Agents extends View {
       if (!away) continue;
       const title = a.status === "blocked" ? "在等你" : "做完了";
       const body = [a.space_name, a.tab_name].filter(Boolean).join(" · ") || a.title || "Claude";
+      if (window()?.platform === "windows") {
+        // NotifyIcon 不能在 ShowBalloonTip 后立即释放，否则通知可能来不及显示。
+        win.showNotification(title, body);
+        continue;
+      }
       const esc = (s) => String(s).replace(/[\r\n]+/g, " ").replace(/["\\]/g, "\\$&");
       exec("osascript", ["-e", `display notification "${esc(body)}" with title "Herdr" subtitle "${esc(title)}"`]);
     }
@@ -1266,7 +1276,7 @@ export default class Agents extends View {
   }
 
 
-  openFriendDialog(friend = null) {
+  openFriendDialog(friend = null, groups = this.friendsData?.groups) {
     const old = shared("hualun.friendOverlay");
     if (old) closeOverlay(old);
     const id = openOverlay({
@@ -1275,7 +1285,7 @@ export default class Agents extends View {
       key: "hualun-friend",
       width: 480,
       height: 0.9,
-      props: { friend, groups: this.friendsData?.groups ?? ["葬爱·ゞAI家族灬"] },
+      props: { friend, groups: groups ?? ["葬爱·ゞAI家族灬"] },
     });
     if (id) setShared("hualun.friendOverlay", id);
   }
@@ -1761,6 +1771,7 @@ export default class Agents extends View {
     ];
     return v_flex().id("qq-mini-card").w_full().rounded(8).overflow_hidden().bg(skc("#f4faff")).border_1().border_color(skc("#3c82c7"))
       .on_hover((on, cx) => {
+        if (!f.isMe) return; // 好友头像点开的 popup 由 Esc / 点外部关闭，不走悬停定时器。
         setShared("hualun.cardInside", on);
         if (!on) {
           cx.timer.after(200, () => {
@@ -1778,16 +1789,17 @@ export default class Agents extends View {
             .child(div().px(5).h(16).flex().items_center().rounded(3).bg("#ffffff33").border_1().border_color("#ffffff55")
               .text_size(9.5).text_color("#ffffff").child(badgeLabel)))
           .when(Boolean(f.group), (el) => el.child(div().min_w(0).truncate().text_size(10.5).text_color("#dceeff").child(f.group))))
-        .when(Boolean(f.isMe), (el) => el.child(div().id("qq-me-edit").relative().px(6).h(20).flex().items_center().rounded(3).cursor_pointer()
+        .child(div().id("qq-card-edit").relative().px(6).h(20).flex().items_center().rounded(3).cursor_pointer()
           .bg("#ffffff33").border_1().border_color("#ffffff88").text_size(10.5).font_bold().text_color("#ffffff")
           .hover((s) => s.bg("#ffffff55"))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click(() => {
             setShared("hualun.cardInside", false);
             if (overlayId) closeOverlay(overlayId);
-            openMeDialog(false);
+            if (f.isMe) openMeDialog(false);
+            else this.openFriendDialog(f, props()?.groups);
           })
-          .child("✎ 编辑"))))
+          .child("✎ 编辑")))
       .child(v_flex().p(10).gap(8)
         .when(Boolean(meta.sig), (el) => el.child(v_flex().px(8).py(6).gap(2).rounded(5).bg(skc("#ffffff")).border_1().border_color(skc("#c4ddf3"))
           .child(div().text_size(10).font_semibold().text_color(skc("#5b7898")).child("✦ 个性签名"))
@@ -1883,14 +1895,18 @@ export default class Agents extends View {
       }
       for (const f of members) {
         const meta = this.friendCardMeta(f);
-        const rowIdx = items.length;
         const isNew = this.freshFriends?.has(f.id);
         items.push(h_flex().id(`fr-${f.id}`).px(7).py(5).gap(8).rounded(3).items_center().cursor_pointer()
           .when(isNew, (el) => el.bg("#fff3c4").border_1().border_color("#e0a53a"))
           .hover((s) => s.bg(skc("#dbeeff")))
-          .on_hover((on, cx) => this.hoverFriendCard(f, rowIdx, on, cx))
           .on_click((_e, cx) => { this.seeFriend(f.id); this.closeFriendCard(); this.launchFriend(f, cx); })
-          .child(avatar(avaSrc(f.avatar), 30, "#22c55e"))
+          .child(div().id(`fr-profile-${f.id}`).tooltip("点击查看好友资料")
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.closeFriendCard();
+              this.cardOverlay = openOverlay({ mod: "hualun-agents", kind: "popup", at: "pointer", width: 292,
+                props: { friendCard: f, groups: data.groups } });
+            }).child(avatar(avaSrc(f.avatar), 30, "#22c55e")))
           .child(v_flex().flex_1().min_w(0).gap(2)
             .child(h_flex().gap(5).items_center()
               .child(div().min_w(0).truncate().text_size(12.5).font_semibold().text_color(skc("#0b2c52")).child(qqName(f.name, f.id)))
@@ -3250,6 +3266,7 @@ export default class Agents extends View {
       .min_h(0)
       .bg(t.chrome)
       .border_t(1)
+      .border_r(1)
       .border_color(t.border)
       .text_size(13)
       .when(!collapsed && isQQ(), (el) => el.child(this.profile(everyone)))

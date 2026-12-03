@@ -1,6 +1,8 @@
 // 花伦：QQ 2007 皮肤的「对话」视图——把正在看的 Claude / Antigravity(Gemini) 对话画成 QQ 聊天记录，下面能直接打字发送。
 // 和终端是同一个对话：对话框右上角「对话 | 终端」切换（layout 里 main-stack 栈的 chat / main）。
 // 同时支持 Claude（~/.claude/projects/*/<会话号>.jsonl）与 Antigravity（~/.gemini/antigravity-cli/brain/<会话号>/.../transcript.jsonl）。
+import * as win from "./windows.js";
+const { isWin, readWindowsTranscript, winClaudeSession } = win;
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile, openOverlay } from "herdr";
@@ -10,10 +12,33 @@ const petDragging = () => { const t = Number(shared("hualun.petDrag") || 0); ret
 // DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
 let DATA = `${home()}/.claude/herdr-quota`;
 const DATA_READY = readTextFile(`${home()}/.config/herdr-app/hualun-qq2007.json`).then((x) => {
-  try { let d = JSON.parse(x || "{}").dataDir; if (typeof d === "string" && d.startsWith("~/")) d = home() + d.slice(1); if (typeof d === "string" && d.startsWith("/")) DATA = d.replace(/\/+$/, "") || "/"; } catch {}
+  try { let d = JSON.parse(x || "{}").dataDir; if (typeof d === "string" && d.startsWith("~/")) d = home() + d.slice(1); if (typeof d === "string" && (d.startsWith("/") || /^[A-Za-z]:[\\/]/.test(d))) DATA = d.replace(/[\/]+$/, "") || d; } catch {}
   return DATA;
 }).catch(() => DATA);
 const dread = (rel) => DATA_READY.then((d) => readTextFile(`${d}/${rel}`));
+
+
+const readTranscript = (script, ...args) => isWin() ? readWindowsTranscript(script, args) : exec("python3", [script, ...args]);
+
+// 建目录（macOS 是 mkdir -p）
+const mkDir = (dir) => isWin()
+  ? win.mkDir(dir)
+  : exec("mkdir", ["-p", dir]);
+// 缩略图：转成最长边 160 的 PNG（macOS 是 sips，Windows 用 .NET 的 System.Drawing）
+const makeThumb = (src, dst) => isWin()
+  ? win.makeThumb(src, dst)
+  : exec("sips", ["-s", "format", "png", "-Z", "160", src, "--out", dst]);
+// 视频第一帧当缩略图（macOS 先试 qlmanage 再退回 ffmpeg；Windows 只有 ffmpeg）
+const videoThumb = async (src, dst) => {
+  if (isWin()) return win.videoThumb(src, dst);
+  {
+    const tmp = `${dst}.ql`;
+    await exec("mkdir", ["-p", tmp]).catch(() => {});
+    await exec("qlmanage", ["-t", "-s", "160", "-o", tmp, src]).catch(() => {});
+    await exec("/bin/sh", ["-c", 'f=$(ls "$1"/*.png 2>/dev/null | head -1); [ -n "$f" ] && mv "$f" "$2"; rm -rf "$1"', "sh", tmp, dst]).catch(() => {});
+  }
+  await exec("/bin/sh", ["-c", '[ -s "$1" ] || PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" ffmpeg -v error -y -i "$2" -frames:v 1 -vf scale=160:-2 "$1"', "sh", dst, src]).catch(() => {});
+};
 
 // 用户称呼：读 <数据文件夹>/profile.json 的 callName，没填默认「你」。CALL 给界面用，PCALL 给发给 AI 的提示词用（默认「用户」，避免「跟你说话」指错人）。
 let CALL = "你";
@@ -115,7 +140,8 @@ const hcErr = (raw) => {
   return "没发出去，去终端看看";
 };
 // Pi（pi-coding-agent）：Herdr 状态里 app 就是 pi；也按启动命令认
-const isPiOf = (app, g) => app === "pi" || (g.argv ?? []).some((x) => /(^|\/)pi$/.test(String(x)));
+const isPiOf = (app, g) => app === "pi" || [g.foreground?.argv, g.argv].some((argv) => (argv ?? []).some((x) =>
+  /(?:^|[\\/])pi(?:\.exe|\.cmd)?$/i.test(x) || /[\\/]pi-coding-agent[\\/]dist[\\/](?:bundle[\\/])?cli\.js$/i.test(x)));
 // 本地模型（ollama run）：终端里没有 /compact，只有 /clear
 const isOllamaOf = (app, g) => /ollama/.test(app)
   || (g.argv ?? []).some((x) => /(^|\/)ollama(\s|$)/.test(String(x)))
@@ -315,7 +341,9 @@ export default class Chat extends View {
     this.input.on("submit", (_e, cx) => this.send(cx));
     this.input.on("paste_other", (_e, cx) => this.pastePic(cx));
     // 贴过的图和缩略图超过 7 天的移进废纸篓（开着时每 6 小时查一次）。
-    const clean = () => exec("/bin/sh", ["-c", 'for d in "$1/paste" "$HOME/.config/herdr-app/mods/hualun-chat/paste" "$HOME/.config/herdr-app/mods/hualun-chat/thumbs"; do [ -d "$d" ] && find "$d" -type f -mtime +7 -exec sh -c \'if [ -x /usr/bin/trash ]; then /usr/bin/trash "$@"; else mkdir -p "$HOME/.Trash" && mv -f "$@" "$HOME/.Trash/"; fi\' _ {} +; done; true', "sh", DATA]).catch(() => {});
+    const clean = () => DATA_READY.then(() => isWin()
+      ? win.cleanAttachments(DATA)
+      : exec("/bin/sh", ["-c", 'for d in "$1/paste" "$HOME/.config/herdr-app/mods/hualun-chat/paste" "$HOME/.config/herdr-app/mods/hualun-chat/thumbs"; do [ -d "$d" ] && find "$d" -type f -mtime +7 -exec sh -c \'if [ -x /usr/bin/trash ]; then /usr/bin/trash "$@"; else mkdir -p "$HOME/.Trash" && mv -f "$@" "$HOME/.Trash/"; fi\' _ {} +; done; true', "sh", DATA])).catch(() => {});
     clean();
     cx.timer.every(6 * 3600e3, () => clean());
     this.load(cx, true);
@@ -475,27 +503,29 @@ export default class Chat extends View {
           const pid = String(g.foreground?.pid ?? g.pid ?? "");
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
-          r = await exec("python3", [script, "agy", pid, cwd, cms, ...sessArgs("agy")]);
+          r = await readTranscript(script, "agy", pid, cwd, cms, ...sessArgs("agy"));
         } else if (isCodex) {
           const pid = String(g.foreground?.pid ?? g.pid ?? "");
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
-          r = await exec("python3", [script, "codex", pid, cwd, cms, ...sessArgs("codex")]);
+          r = await readTranscript(script, "codex", pid, cwd, cms, ...sessArgs("codex"));
         } else if (isPi) {
           const pid = String(g.foreground?.pid ?? g.pid ?? "");
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
-          r = await exec("python3", [script, "pi", pid, cwd, cms, ...sessArgs("pi")]);
+          r = await readTranscript(script, "pi", pid, cwd, cms, ...sessArgs("pi"));
         } else {
-          const sid = g.labels?.["revive.session"];
-          if (!sid) { this.agentLabel = nextLabel; this.title = nextTitle; this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "这个对话还没有聊天记录（支持 Claude Code / Gemini(Antigravity) / Codex / Pi 对话），点右上角「终端」看原样。"; this.publishFiles(addr, []); return; }
-          r = await exec("python3", [script, "claude", sid]);
+          const sid = g.labels?.["revive.session"] || await winClaudeSession(g);
+          if (myReq !== this.reqId) return;
+          if (!sid) { this.agentLabel = nextLabel; this.title = nextTitle; this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "还没有可读取的会话记录。点「聊天记录 / 终端」看看 Claude 是否在等你登录或确认信任目录。"; this.publishFiles(addr, []); return; }
+          const readClaude = (id) => readTranscript(script, "claude", id);
+          r = await readClaude(sid);
           // 复制老记录开的对话（--resume 老会话 --fork-session）：发第一句之前新记录文件还没写出来，先显示老的那份
           const argv = g.argv ?? [];
           const ri = argv.indexOf("--resume");
           const from = ri >= 0 && argv.includes("--fork-session") ? argv[ri + 1] : "";
           if (from && from !== sid) {
-            try { if (!(JSON.parse(r.stdout).msgs ?? []).length) r = await exec("python3", [script, "claude", from]); } catch {}
+            try { if (!(JSON.parse(r.stdout).msgs ?? []).length) r = await readClaude(from); } catch {}
           }
         }
         if (myReq !== this.reqId) return;
@@ -598,6 +628,13 @@ export default class Chat extends View {
               isCodex,
               isPi,
               sid: g.labels?.["revive.session"] || "",
+              // 不传整条人设命令（可能很长）；只把 Pi 的会话定位参数交给读取器。
+              piArgs: isPi ? [g.foreground?.argv, g.argv].map((argv) => {
+                const a = argv || [];
+                const i = a.findIndex(x => x === "--session-id" || x === "--session");
+                return i >= 0 ? ["pi", ...a.slice(i, i + 2)] : [];
+              }) : [],
+              piHint: isPi && g.labels?.["qq.agent"] === "pi" ? g.labels["qq.session"] : "",
               pid: String(g.foreground?.pid ?? g.pid ?? ""),
               cwd: String(g.foreground?.cwd ?? g.cwd ?? ""),
               created_ms: g.created_ms ?? 0,
@@ -620,7 +657,8 @@ export default class Chat extends View {
         this.title = grp.name || "QQ 群聊";
         this.agentLabel = `${enriched.length} 人在线`;
         const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
-        const r = await exec("python3", [script, "group", JSON.stringify(enriched)]);
+        const r = await readTranscript(script, "group", JSON.stringify(enriched));
+        if (r.code !== 0) throw new Error("群聊记录读取器未正常退出");
         if (myReq !== this.reqId) return;
         const data = JSON.parse(r.stdout);
         const { stamp, msgs } = data;
@@ -687,7 +725,9 @@ export default class Chat extends View {
     if (q.once) {
       cx.spawn(async () => {
         const cwd = String(q.cwd || "~").replace(/^~(?=\/|$)/, home());
-        const r = await exec("/bin/zsh", ["-lc", `cd ${JSON.stringify(cwd)} && ${q.cmd}`], { timeout: 30000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+        const r = await (isWin()
+          ? win.runQuick(q, cwd)
+          : exec("/bin/zsh", ["-lc", q.cmd], { cwd, timeout: 30000 })).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
         // 失败时把报错也交给 Q 宠，不然只看到「没成功」不知道为什么
         const out = String((r.code ? (r.stderr || r.stdout) : r.stdout) ?? "").trim().slice(0, 400);
         if (r.code) this.petQuick({ title: `「${q.name}」没成功`, body: out, level: "warning" });
@@ -717,15 +757,15 @@ export default class Chat extends View {
 
   pickPic(cx) {
     cx.spawn(async (cx) => {
-      const r = await exec("osascript", ["-e", 'POSIX path of (choose file of type {"public.image"} with prompt "选择要发给 AI 的图片")']);
+      const r = isWin() ? await win.pickPic() : await exec("osascript", ["-e", 'POSIX path of (choose file of type {"public.image"} with prompt "选择要发给 AI 的图片")']);
       const src = (r.stdout ?? "").trim();
       if (r.code !== 0 || !src) return;
       const dir = `${home()}/.config/herdr-app/mods/hualun-chat/paste`;
       const name = `${Date.now()}.png`;
       const dst = `${dir}/${name}`;
-      await exec("mkdir", ["-p", dir]);
+      await mkDir(dir);
       // 转成小尺寸 PNG 存进 mod 目录，确保 GPUI 相对路径 image() 能稳定显示缩略图；发送仍附原始路径。
-      await exec("sips", ["-s", "format", "png", "-Z", "160", src, "--out", dst]).catch(() => {});
+      await makeThumb(src, dst).catch(() => {});
       this.pics.push({ file: src, thumb: `mods/hualun-chat/paste/${name}` });
       this.saveDraft();
       cx.notify();
@@ -739,20 +779,12 @@ export default class Chat extends View {
     if (!files.length) return notify({ title: "只能拖图片或视频进来", level: "warning" });
     const dir = `${home()}/.config/herdr-app/mods/hualun-chat/paste`;
     cx.spawn(async (cx) => {
-      await exec("mkdir", ["-p", dir]);
+      await mkDir(dir);
       for (const src of files) {
         const name = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`;
         const isVid = VID.test(src);
-        if (isVid) {
-          const tmp = `${dir}/ql-${name.slice(0, -4)}`;
-          // qlmanage 只往已存在的文件夹里写，要先建好；它出不来（少数编码）再用 ffmpeg 截第一帧
-          await exec("mkdir", ["-p", tmp]).catch(() => {});
-          await exec("qlmanage", ["-t", "-s", "160", "-o", tmp, src]).catch(() => {});
-          await exec("/bin/sh", ["-c", 'f=$(ls "$1"/*.png 2>/dev/null | head -1); [ -n "$f" ] && mv "$f" "$2"; rm -rf "$1"', "sh", tmp, `${dir}/${name}`]).catch(() => {});
-          await exec("/bin/sh", ["-c", '[ -s "$1" ] || PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" ffmpeg -v error -y -i "$2" -frames:v 1 -vf scale=160:-2 "$1"', "sh", `${dir}/${name}`, src]).catch(() => {});
-        } else {
-          await exec("sips", ["-s", "format", "png", "-Z", "160", src, "--out", `${dir}/${name}`]).catch(() => {});
-        }
+        if (isVid) await videoThumb(src, `${dir}/${name}`);
+        else await makeThumb(src, `${dir}/${name}`).catch(() => {});
         this.pics.push({ file: src, thumb: `mods/hualun-chat/paste/${name}`, kind: isVid ? "视频" : "图片" });
       }
       this.saveDraft();
@@ -771,7 +803,8 @@ export default class Chat extends View {
       // 最后一下归位系统偶尔吞掉，窗口会越抖越偏，所以停一下再归位两次
       + 'delay 0.05\nset position to {x, y}\ndelay 0.05\nset position to {x, y}\n'
       + 'end tell';
-    exec("osascript", ["-e", as]).then((r) => {
+    const shake = isWin() ? win.shake() : exec("osascript", ["-e", as]);
+    shake.then((r) => {
       if (r?.code) notify({ title: "窗口抖不动：" + String(r.stderr || r.stdout || r.code).slice(0, 120), level: "warning" });
     }).catch((e) => notify({ title: "窗口抖不动：" + String(e?.message ?? e).slice(0, 120), level: "warning" }));
   }
@@ -781,12 +814,14 @@ export default class Chat extends View {
     const name = `${Date.now()}.png`;
     const file = `${dir}/${name}`;
     cx.spawn(async (cx) => {
-      await exec("mkdir", ["-p", dir]);
-      const r = await exec("osascript", ["-e", `set f to POSIX file "${file}"`, "-e", "set d to the clipboard as «class PNGf»",
+      await mkDir(dir);
+      const r = isWin() ? await win.pastePic(file) : await exec("osascript", ["-e", `set f to POSIX file "${file}"`, "-e", "set d to the clipboard as «class PNGf»",
         "-e", "set h to open for access f with write permission", "-e", "write d to h", "-e", "close access h"]);
       if (r.code !== 0) {
         // 兜底：若剪贴板里实际是文本（比如刚复制的代码块），直接读出文本插入输入框，不误报「不是图片」。
-        const tr = await exec("/bin/sh", ["-c", "LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 pbpaste"]).catch(() => ({ code: 1, stdout: "" }));
+        const tr = await (isWin()
+          ? win.pasteText()
+          : exec("/bin/sh", ["-c", "LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 pbpaste"])).catch(() => ({ code: 1, stdout: "" }));
         if (tr.code === 0 && tr.stdout) {
           this.input.replace(tr.stdout);
           this.saveDraft();

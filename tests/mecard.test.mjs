@@ -4,8 +4,8 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const M = await import(path.join(root, "mods/hualun-friend/mecard.js"));
-const py = (args) => execFileSync("python3", [path.join(root, "bin/herdr-martian"), ...args], { encoding: "utf8" }).trim();
+const M = await import(new URL("../mods/hualun-friend/mecard.js", import.meta.url));
+const py = (args) => execFileSync(process.env.PYTHON || "python3", ["-X", "utf8", path.join(root, "bin/herdr-martian"), ...args], { encoding: "utf8" }).trim();
 let n = 0; const ok = (name, fn) => { fn(); n++; console.log("✓", name); };
 
 const samples = [["不要迷恋哥，哥只是个排单的传说", "sig"], ["我爱你", "name"], ["小明", "name"], ["你说的快乐，我还在等。", "sig"], ["一个人的天涯", "name"], ["Hello 世界", "name"], ["", "name"]];

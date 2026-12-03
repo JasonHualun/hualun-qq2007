@@ -2,13 +2,13 @@
 // 持久化保存到 <数据文件夹>/friends.json；添加成功播原版 QQ 咳嗽声（cough.wav）。
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
-import { exec, home, props, closeOverlay, readTextFile, pickFolder, pickFiles, setShared, shared, notify } from "herdr";
+import { exec, home, props, closeOverlay, readTextFile, writeTextFile, pickFolder, pickFiles, setShared, shared, notify } from "herdr";
 import { toMartian, randomProfile, meToForm, formToMe } from "./mecard.js";
 // 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
 // DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
 let DATA = `${home()}/.claude/herdr-quota`;
 const DATA_READY = readTextFile(`${home()}/.config/herdr-app/hualun-qq2007.json`).then((x) => {
-  try { let d = JSON.parse(x || "{}").dataDir; if (typeof d === "string" && d.startsWith("~/")) d = home() + d.slice(1); if (typeof d === "string" && d.startsWith("/")) DATA = d.replace(/\/+$/, "") || "/"; } catch {}
+  try { let d = JSON.parse(x || "{}").dataDir; if (typeof d === "string" && d.startsWith("~/")) d = home() + d.slice(1); if (typeof d === "string" && (d.startsWith("/") || /^[A-Za-z]:[\\/]/.test(d))) DATA = d.replace(/[\/]+$/, "") || d; } catch {}
   return DATA;
 }).catch(() => DATA);
 const dread = (rel) => DATA_READY.then((d) => readTextFile(`${d}/${rel}`));
@@ -149,6 +149,7 @@ export default class FriendDialog extends View {
   async loadStore() {
     // 文件不存在时返回 null（当成空）；读出错（太大、没权限）直接抛错中止，不能当成空去覆盖。
     const raw = await dread("friends.json");
+    this.storeSnapshot = raw;
     if (!raw || !raw.trim()) return { groups: [...DEFAULT_GROUPS], friends: [] };
     // 若已有文件但解析损坏，抛错中止保存，绝不静默清空已有好友。
     const d = JSON.parse(raw);
@@ -159,12 +160,8 @@ export default class FriendDialog extends View {
   }
 
   async saveStore(data) {
-    const mk = await exec("mkdir", ["-p", `${DATA}`]);
-    if (mk.code !== 0) throw new Error(mk.stderr || "建目录失败");
-    // 原子写入：先写临时文件再 mv 替换，避免并发截断；临时文件名加随机数，同一毫秒两次保存也不撞。
-    const tmp = `${this.file}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-    const r = await exec("/bin/sh", ["-c", 'printf "%s" "$1" > "$2" && mv "$2" "$3" || { rm -f "$2"; exit 1; }', "sh", JSON.stringify(data, null, 2), tmp, this.file]);
-    if (r.code !== 0) throw new Error((r.stderr || "").trim() || "写入 friends.json 失败");
+    // 使用 Herdr 原生的快照校验和原子替换，Windows 也不用 /bin/sh 或 mv。
+    await writeTextFile(`${await DATA_READY}/friends.json`, JSON.stringify(data, null, 2), this.storeSnapshot);
     setShared("hualun.friendsVer", Date.now());
   }
 

@@ -30,8 +30,8 @@ def _hq_data():
             d = json.load(fh).get("dataDir")
         if isinstance(d, str) and d.startswith("~/"):
             d = HOME + d[1:]
-        if isinstance(d, str) and d.startswith("/"):
-            return d.rstrip("/") or "/"
+        if isinstance(d, str) and os.path.isabs(d):
+            return os.path.normpath(d)
     except Exception:
         pass
     return os.path.expanduser("~/.claude/herdr-quota")
@@ -63,12 +63,12 @@ def resolve_dir(raw, data):
         return None
     if d.startswith("~/"):
         d = HOME + d[1:]
-    if not d.startswith("/"):
+    if not os.path.isabs(d):
         return None
     d = os.path.normpath(d)
-    real = os.path.realpath(d)
-    data_real = os.path.realpath(data)
-    if real in ("/", os.path.realpath(HOME)) or real == data_real or real.startswith(data_real + os.sep):
+    real = os.path.normcase(os.path.realpath(d))
+    data_real = os.path.normcase(os.path.realpath(data))
+    if real in (os.path.dirname(real), os.path.normcase(os.path.realpath(HOME)), data_real) or real.startswith(data_real + os.sep):
         return None
     return d
 

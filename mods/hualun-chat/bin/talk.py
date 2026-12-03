@@ -796,7 +796,9 @@ def _flag_val(argv, names):
 def _cli_args(kind, argv):
     """从整条启动命令里切出这个 CLI 自己的参数（跳过外面包的 zsh -lic 之类）。"""
     for i, w in enumerate(argv or []):
-        if os.path.basename(str(w)) == kind:
+        word = str(w).replace("\\", "/")
+        if (word.rsplit("/", 1)[-1] == kind or
+                (kind == "pi" and re.search(r"(?:^|/)(?:pi\.(?:cmd|exe)|pi-coding-agent/dist/(?:bundle/)?cli\.js)$", word, re.I))):
             return [str(x) for x in argv[i + 1:]]
     return []
 
@@ -881,8 +883,10 @@ def pi_file_by_id(sid):
 def pi_file_of(pid, cwd, created_ms=0, sid=""):
     # Pi 不一直占着记录文件，还会改写自己的进程名（ps 里看不到 --session）：
     # 先认会话号（侧栏巡检贴的标签、开终端时的 --session-id / --session，巡检保证不串台），没有再按进程启动时间猜
-    start = pid_start_ms(pid)
-    return pi_file_by_id(sid) or find_pi_file(cwd, start or created_ms)
+    if sid:
+        return pi_file_by_id(sid)  # 新会话尚未落盘时宁可等，不串读同目录其他好友。
+    start = pid_start_ms(pid) if os.name != "nt" else 0
+    return find_pi_file(cwd, start or created_ms)
 
 def btw_pi(pid, cwd, cms, argv, sid, q):
     """Pi 顺便问：Pi 没有 /btw，就把当前会话分叉到临时目录、后台问一句、拿回答后删掉分叉；
@@ -1052,6 +1056,9 @@ def run_group(members_json):
 
     merged = []
     stamps = []
+    def pi_sid(m):
+        return m.get('piHint') or argv_session('pi', m.get('piArgs') or [])
+    claimed = {pi_sid(m) for m in members if m.get('isPi')} - {''}
     for idx, m in enumerate(members):
         is_parent = bool(m.get("isParent"))
         is_agy = bool(m.get("isAgy"))
@@ -1062,7 +1069,14 @@ def run_group(members_json):
         elif m.get("isCodex"):
             res = run_codex(m.get("pid", ""), m.get("cwd", ""), int(m.get("created_ms") or 0))
         elif m.get("isPi"):
-            res = run_pi(m.get("pid", ""), m.get("cwd", ""), int(m.get("created_ms") or 0))
+            sid = pi_sid(m)
+            if not sid:
+                cms = int(m.get('created_ms') or 0)
+                file = find_pi_file(m.get('cwd'), cms, exclude=claimed) if m.get('cwd') and cms else ''
+                sid = _file_sid(file) if file else ''
+            if sid:
+                claimed.add(sid)
+            res = run_pi('', '', sid=sid) if sid else {'stamp': '', 'msgs': []}
         else:
             res = run_claude(m.get("sid", "")) if m.get("sid") else {"stamp": "", "msgs": []}
         stamps.append(f"{m.get('addr')}:{res.get('stamp', '')}")
@@ -1158,4 +1172,6 @@ def main():
     print(json.dumps(res, ensure_ascii=False))
 
 if __name__ == "__main__":
+    # stdout 是 Herdr 读取的 UTF-8 JSON 管道，不是 Windows 的 GBK 控制台。
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

@@ -23,18 +23,26 @@ CC_SETTINGS="${HOME}/.claude/settings.json"
 AGY_SKILLS="${HOME}/.gemini/config/skills"   # Gemini（agy）的全局 Skill 目录，hualun-flow 装在这
 # 数据文件夹：先看指针（~/.config/herdr-app/hualun-qq2007.json 的 dataDir），没有就用旧位置
 POINTER="${HERDR_DIR}/hualun-qq2007.json"
+IS_WIN=0
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*|Windows_NT)
+  IS_WIN=1
+  . "${REPO}/platform/windows/install.sh"
+  win_prepare_uninstall || exit 1
+;; esac
 DATA="$(python3 - "$POINTER" <<'PY' 2>/dev/null || true
 import json, sys
 try:
     d = json.load(open(sys.argv[1], encoding="utf-8")).get("dataDir")
     if isinstance(d, str) and d.startswith("~/"):
         import os; d = os.path.expanduser("~") + d[1:]
-    if isinstance(d, str) and d.startswith("/") and "\n" not in d:
-        print(d.rstrip("/") or "/")
+    import os
+    if isinstance(d, str) and os.path.isabs(d) and "\n" not in d:
+        sys.stdout.write(os.path.normpath(d))
 except Exception:
     pass
 PY
 )"
+if [ "$IS_WIN" = 1 ] && [ -n "$DATA" ]; then DATA="$(win_shell_path "$DATA")"; fi
 [ -n "$DATA" ] || DATA="${HOME}/.claude/herdr-quota"
 MANIFEST="${DATA}/.herdr-qq-installed"
 FLOW_APP="${DATA}/flow-app"   # 拉下来的 Flow 程序；它的队列和作品在 ${DATA}/flow，不删
@@ -87,6 +95,7 @@ allowed() {
     case "$EXTRA_MODS" in *" ${b} "*) return 0 ;; esac
   elif [ "$d" = "$BIN_DST" ]; then
     case "$BIN_NAMES" in *" ${b} "*) return 0 ;; esac
+    if [ "$IS_WIN" = 1 ]; then win_allow_installed_command "$b"; return; fi
   elif [ "$d" = "$LAYOUTS_DST" ]; then
     case "$LAYOUT_NAMES" in *" ${b} "*) return 0 ;; esac
   elif [ "$d" = "$THEMES_DST" ]; then

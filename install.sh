@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hualun QQ2007 插件一键安装（仅 Apple 芯片的 Mac；没装 Herdr 会问你要不要帮装官方最新版）
+# Hualun QQ2007 插件一键安装（Apple 芯片的 Mac 或 Windows Git Bash；Windows 请先安装 Herdr）
 # 用法：./install.sh [--yes] [--data-dir 路径] [--install-agents 列表] [--mirror] [--call-name 名字] [--deepseek | --no-deepseek] [--deepseek-key-file 文件] [--gateway 网关地址 [--gateway-name 名字]] [--no-open-permissions]
 #   --yes              不提问，全部按默认（已有配置一律保留、不覆盖；数据放默认位置；没装 Herdr 直接帮装；不弹 AI 工具菜单、不帮装、不装 Node）
 #   --data-dir         新装时数据文件夹放这里（默认 ~/hualun-qq2007）；已经装过的照旧用原来的位置，不搬
@@ -136,18 +136,21 @@ except Exception:
     pass
 PY
 )"
+  d="${d%$'\r'}"
   [ -n "$d" ] || return 0
   case "$d" in
     "~/"*) d="${HOME}/${d#\~/}" ;;
     /*) ;;                                            # POSIX 绝对路径
-    [A-Za-z]:*) d="$(cygpath -u "$d" 2>/dev/null || printf '%s' "$d")" ;;   # Windows 盘符路径
+    [A-Za-z]:[\\/]*) [ "$IS_WIN" = 1 ] || return 0; d="$(win_shell_path "$d")" ;;
     *) return 0 ;;
   esac
   printf '%s' "$d"
 }
 # 用户给的路径 → 绝对路径：认 ~、空格、中文；相对路径按当前文件夹算
 abs_path() {
-  python3 -c 'import os,sys; print(os.path.normpath(os.path.abspath(os.path.expanduser(sys.argv[1].strip()))))' "$1"
+  local p
+  p="$(python3 -c 'import os,sys; sys.stdout.write(os.path.abspath(os.path.expanduser(sys.argv[1].strip())))' "$1")" || return
+  if [ "$IS_WIN" = 1 ]; then win_shell_path "$p"; else printf '%s' "$p"; fi
 }
 # 检查一个候选数据文件夹能不能用：是文件不行；已存在且非空要确认（--yes 或 --data-dir 明说的直接用）。返回 0 = 能用
 data_dir_ok() {  # data_dir_ok <绝对路径> <1=不用确认>
@@ -721,48 +724,23 @@ esac
 if [ "$IS_MAC" = 1 ] && [ "$(uname -m)" != arm64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" != 1 ]; then
   die "这台 Mac 是 Intel 芯片（$(uname -m)）。Herdr 的 macOS 版只支持 Apple 芯片（M1 及以后，见 https://herdr.dev ），所以本插件也装不了。"
 fi
-# Windows 上 Git Bash 一般只有 python / python3.11，没有 python3：找一个真的解释器，再补一个 python3 垫片
-WIN_PY=""
-_real_py=""
-for _c in python3 python python3.13 python3.12 python3.11; do
-  _p="$(command -v "$_c" 2>/dev/null || true)"
-  [ -n "$_p" ] || continue
-  [ "$_p" = "${BIN_DST}/python3" ] && continue   # 自己上次建的垫片不算真的解释器
-  [ -f "$_p" ] || [ ! -f "${_p}.exe" ] || _p="${_p}.exe"
-  _real_py="$_p"; break
-done
-command -v python3 >/dev/null 2>&1 || [ -n "$_real_py" ] \
-  || die "找不到 python3（插件的命令行工具需要它），请先装 Python 3.9 或更新版本。"
-python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null \
-  || "${_real_py:-python}" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' \
-  || die "python3 版本太旧（需要 3.9 或更新）。"
 HERDR_INSTALL_URL="https://releases.herdr.dev/app/install.sh"
 if [ "$IS_WIN" = 1 ]; then
-  HERDR_INSTALL_URL="https://releases.herdr.dev/app/install.ps1"
-  # Windows 版官方装在 %LOCALAPPDATA%\Programs 下；WIN_LOCALAPPDATA 是它对应的 POSIX 路径
-  WIN_LOCALAPPDATA="$(cygpath -u "${LOCALAPPDATA:-}" 2>/dev/null || printf '%s' "${LOCALAPPDATA:-}")"
-  WIN_BIN_DST="$(cygpath -m "$BIN_DST" 2>/dev/null || printf '%s' "$BIN_DST")"
-  [ -n "$_real_py" ] || die "找不到 python3（插件的命令行工具需要它），请先装 Python 3.9 或更新版本。"
-  # .cmd 包装里要写死 python 的绝对路径，cmd 不一定认 PATH 里的 python
-  WIN_PY="$(cygpath -m "$_real_py" 2>/dev/null || printf '%s' "$_real_py")"
-  # 垫片：Git Bash 里叫 python3、cmd 里叫 python3.cmd，两个都指向真的解释器，并统一 UTF-8 输出
-  mkdir -p "$BIN_DST"
-  printf '#!/bin/sh\nexport PYTHONIOENCODING=utf-8\nexport PYTHONUTF8=1\nexec "%s" "$@"\n' "$_real_py" > "${BIN_DST}/python3"
-  chmod +x "${BIN_DST}/python3"
-  printf '@echo off\r\nset PYTHONIOENCODING=utf-8\r\nset PYTHONUTF8=1\r\n"%s" %%*\r\n' "$WIN_PY" > "${BIN_DST}/python3.cmd"
-  export PATH="${BIN_DST}:${PATH}"
+  . "${REPO}/platform/windows/install.sh"
+  win_prepare
+else
+  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' || die "需要 Python 3.9 或更新版本。"
 fi
-# hc 是 Herdr 自带的命令，装在 ~/.local/bin；这个目录不在 PATH 里也能继续，最后会提示怎么加
 has_hc() {
   command -v hc >/dev/null 2>&1 && return 0
   [ -x "${BIN_DST}/hc" ] && return 0
-  if [ "$IS_WIN" = 1 ] && [ -x "${WIN_LOCALAPPDATA}/Programs/herdr-core/hc.exe" ]; then return 0; fi
+  if [ "$IS_WIN" = 1 ]; then win_has_hc; return; fi
   return 1
 }
 herdr_app_path() {
   local p
   if [ "$IS_WIN" = 1 ]; then
-    p="${WIN_LOCALAPPDATA}/Programs/herdr-app/herdr-app.exe"
+    p="$(win_app_exe)"
     [ -f "$p" ] && { printf '%s' "$p"; return 0; }
     return 0
   fi
@@ -779,7 +757,7 @@ open_app() {
   local target="$1"
   [ -n "$target" ] || return 0
   if [ "$IS_WIN" = 1 ]; then
-    powershell -NoProfile -Command "Start-Process -FilePath '$(cygpath -w "$target" 2>/dev/null || printf '%s' "$target")'" >/dev/null 2>&1 || true
+    win_open_app "$target"
   else
     open "$target" >/dev/null 2>&1 || true
   fi
@@ -792,11 +770,7 @@ ensure_herdr() {
   if [ -z "$app" ] && ! command -v herdr-app >/dev/null 2>&1 && [ ! -x "${BIN_DST}/herdr-app" ]; then
     say "== 安装 Herdr =="
     say "没找到 Herdr（本插件是装在 Herdr 里的）。可以帮你装官方最新版："
-    if [ "$IS_WIN" = 1 ]; then
-      say "  官方命令：powershell -c \"irm ${HERDR_INSTALL_URL} | iex\""
-      say "  装到 %LOCALAPPDATA%\\Programs\\herdr-app，命令放在 %LOCALAPPDATA%\\Programs\\herdr-core，不需要管理员密码。"
-      die "Windows 上不自动装 Herdr。先自己跑上面的官方命令装好、打开一次，再运行本脚本。"
-    fi
+    if [ "$IS_WIN" = 1 ]; then win_need_herdr; fi
     say "  官方命令：curl -fsSL ${HERDR_INSTALL_URL} | sh"
     say "  装到 ~/Applications/Herdr.app，命令放在 ~/.local/bin，不需要管理员密码。"
     a="$(ask '要帮你装 Herdr 吗？[Y/n]' y)"
@@ -815,7 +789,7 @@ ensure_herdr() {
   if [ -n "$app" ]; then
     open_app "$app"
   elif [ "$IS_WIN" = 1 ]; then
-    powershell -NoProfile -Command "Start-Process -FilePath 'herdr-app'" >/dev/null 2>&1 || true
+    win_open_app "$(command -v herdr-app)"
   else
     open -a Herdr >/dev/null 2>&1 || true
   fi
@@ -836,9 +810,7 @@ HERDR_TESTED="0.1.18"
 _ha="$(command -v herdr-app 2>/dev/null || true)"
 if [ -z "$_ha" ]; then
   if [ -x "${BIN_DST}/herdr-app" ]; then _ha="${BIN_DST}/herdr-app"; fi
-  if [ -z "$_ha" ] && [ "$IS_WIN" = 1 ] && [ -x "${WIN_LOCALAPPDATA}/Programs/herdr-app/herdr-app.exe" ]; then
-    _ha="${WIN_LOCALAPPDATA}/Programs/herdr-app/herdr-app.exe"
-  fi
+  if [ -z "$_ha" ] && [ "$IS_WIN" = 1 ]; then _ha="$(herdr_app_path)"; fi
 fi
 HERDR_VER="$([ -n "$_ha" ] && "$_ha" --version 2>/dev/null | awk '{print $NF}' || true)"
 if [ -n "$HERDR_VER" ] && [ "$HERDR_VER" != "$HERDR_TESTED" ]; then
@@ -846,7 +818,7 @@ if [ -n "$HERDR_VER" ] && [ "$HERDR_VER" != "$HERDR_TESTED" ]; then
 fi
 command -v ffmpeg >/dev/null 2>&1 || say "（提示：没装 ffmpeg，聊天窗里的视频不会显示缩略图，其他功能不受影响）"
 if [ "$IS_WIN" = 1 ]; then
-  if [ ! -f "/c/Program Files/Google/Chrome/Application/chrome.exe" ] && [ ! -f "/c/Program Files (x86)/Google/Chrome/Application/chrome.exe" ] && [ ! -f "${WIN_LOCALAPPDATA}/Google/Chrome/Application/chrome.exe" ]; then
+  if ! win_has_chrome; then
     say "（提示：没装 Google Chrome，抽屉里的网页预览和贴边小窗用不了，其他功能不受影响）"
   fi
 else
@@ -1179,6 +1151,7 @@ write_manifest() {  # write_manifest <backup 值>
 }
 write_manifest "$ORIG_BACKUP"
 record() { echo "$1" >> "$MANIFEST"; }
+if [ "$IS_WIN" = 1 ]; then win_record_shims; fi
 # 覆盖前备份：安装记录里有的是我们以前装的 → 放本次备份；记录里没有的是用户原有的 → 放「原版备份」，卸载时能恢复
 backup_before_replace() {  # backup_before_replace <路径> <子目录>
   local p="$1" sub="$2"
@@ -1270,6 +1243,7 @@ done
 for src in "${REPO}"/bin/*; do
   [ -f "$src" ] || continue
   name="$(basename "$src")"
+  case "$name" in *_windows.py) [ "$IS_WIN" = 1 ] || continue ;; esac
   dst="${BIN_DST}/${name}"
   if [ -e "$dst" ] || [ -L "$dst" ]; then backup_before_replace "$dst" bin; rm -f "$dst"; fi
   cp "$src" "$dst"
@@ -1277,16 +1251,7 @@ for src in "${REPO}"/bin/*; do
   record "$dst"
   say "  命令 ${name}"
   # Windows 上 cmd.exe 只认带扩展名的文件：再放一个 .cmd 包装，AI 在 cmd 里也能调这些命令
-  if [ "$IS_WIN" = 1 ]; then
-    wrap="${BIN_DST}/${name}.cmd"
-    if head -1 "$src" | grep -q "python"; then
-      printf '@echo off\r\nset PYTHONIOENCODING=utf-8\r\nset PYTHONUTF8=1\r\n"%s" "%s" %%*\r\n' "$WIN_PY" "$(cygpath -m "$dst")" > "$wrap"
-    else
-      printf '@echo off\r\n"%s" "%s" %%*\r\n' "$(cygpath -m "$(command -v bash)")" "$(cygpath -m "$dst")" > "$wrap"
-    fi
-    record "$wrap"
-    say "  命令 ${name}.cmd"
-  fi
+  if [ "$IS_WIN" = 1 ]; then win_command_wrapper "$src" "$dst"; fi
 done
 
 # Skill：装到 Claude Code 的 skills 目录（总控、子对话、Gemini 子对话、QQ 好友管理、参谋智囊团的三个视角），__CALLNAME__ / __HOME__ / __DATA__（数据文件夹）安装时替换
@@ -1446,12 +1411,8 @@ if [ "$USES_CC" = 1 ]; then
   if [ "$WANT_HOOKS" = 1 ] || [ "$WANT_PLUGIN" = 1 ]; then
     mkdir -p "$CC_DIR"
     for p in "${FOUND[@]}"; do
-      if [ "$IS_WIN" = 1 ]; then
-        # Windows 上 Claude Code 用 cmd 跑状态栏/钩子：指向 .cmd 包装（里面写死了 python 的绝对路径）
-        sl="\"${WIN_BIN_DST}/herdr-statusline.cmd\""; hk="\"${WIN_BIN_DST}/herdr-session-label.cmd\""; pl=()
-      else
-        sl='"$HOME/.local/bin/herdr-statusline"'; hk='"$HOME/.local/bin/herdr-session-label"'; pl=()
-      fi
+      sl='"$HOME/.local/bin/herdr-statusline"'; hk='"$HOME/.local/bin/herdr-session-label"'; pl=()
+      if [ "$IS_WIN" = 1 ]; then win_cc_hooks; fi
       [ "$WANT_HOOKS" = 1 ] || { sl=-; hk=-; }
       case "$p" in
         claude) d="$CC_DIR"; r="$CC_REC"; [ "$WANT_PLUGIN" = 1 ] && pl=(--plugin-dir "$PLUGIN_DST") ;;
@@ -1520,6 +1481,7 @@ if [ -d "$CFG_SRC" ]; then
   [ -f "${LAYOUTS_DST}/${LAYOUT_NAME}.json" ] && [ -f "${CFG_SRC}/layouts/${LAYOUT_NAME}.json" ] && LAYOUT_OK=1
 
   if [ -f "${CFG_SRC}/keys.json" ]; then
+    if [ "$IS_WIN" = 1 ]; then win_init_keys; fi
     if [ -f "$KEYS_FILE" ]; then
       backup_path "$KEYS_FILE" herdr-app
       # 合并：只加用户没有的键；同一个键用户已经绑了别的就不动、提示出来
@@ -1528,6 +1490,8 @@ import json, os, sys
 user_p, ours_p, rec_p = sys.argv[1:4]
 user = json.load(open(user_p, encoding="utf-8"))
 ours = json.load(open(ours_p, encoding="utf-8"))
+if not isinstance(user, dict):
+    sys.exit("keys.json 顶层不是键位分组对象，保留原文件，不合并快捷键。")
 try:
     rec = json.load(open(rec_p, encoding="utf-8"))
 except Exception:
@@ -1597,12 +1561,10 @@ switch_layout() {  # switch_layout <布局名>
   ha="$(command -v herdr-app 2>/dev/null || true)"
   if [ -z "$ha" ]; then
     if [ -x "${BIN_DST}/herdr-app" ]; then ha="${BIN_DST}/herdr-app"; fi
-    if [ -z "$ha" ] && [ "$IS_WIN" = 1 ] && [ -x "${WIN_LOCALAPPDATA}/Programs/herdr-app/herdr-app.exe" ]; then
-      ha="${WIN_LOCALAPPDATA}/Programs/herdr-app/herdr-app.exe"
-    fi
+    if [ -z "$ha" ] && [ "$IS_WIN" = 1 ]; then ha="$(herdr_app_path)"; fi
   fi
   # Windows 上 herdr-app.sock 不是真正的 unix socket，-S 判不出来；Herdr 开着就试一次，失败再写 shared.json
-  if { [ -S "${HERDR_DIR}/herdr-app.sock" ] || [ "$IS_WIN" = 1 ]; } && [ -n "$ha" ]; then
+  if { [ -S "${HERDR_DIR}/herdr-app.sock" ] || { [ "$IS_WIN" = 1 ] && [ -e "${HERDR_DIR}/herdr-app.sock" ]; }; } && [ -n "$ha" ]; then
     if "$ha" do layout.switch "{\"name\":\"${name}\"}" >/dev/null 2>&1; then
       say "  已切到「${name}」布局"; return 0
     fi
@@ -1658,8 +1620,10 @@ if [ "$PATH_OK" = 0 ]; then
   say "     然后重开终端。"
   step=$((step+1))
 fi
-say "  ${step}. 想要窗口抖动：打开「系统设置 → 隐私与安全性 → 辅助功能」，给 Herdr 打开权限。"
-step=$((step+1))
+if [ "$IS_MAC" = 1 ]; then
+  say "  ${step}. 想要窗口抖动：打开「系统设置 → 隐私与安全性 → 辅助功能」，给 Herdr 打开权限。"
+  step=$((step+1))
+fi
 say "  ${step}. 完全退出并重新打开 Herdr，插件才会生效。"
 if [ -n "$NEXT_STEPS" ]; then
   step=$((step+1))

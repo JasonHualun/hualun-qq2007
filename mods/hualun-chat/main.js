@@ -17,6 +17,21 @@ const dread = (rel) => DATA_READY.then((d) => readTextFile(`${d}/${rel}`));
 
 // Windows 上没有 osascript / sips / pbpaste / qlmanage，这几件事改用 PowerShell 干。
 const isWin = () => window()?.platform === "windows";
+// Windows 的 SessionStart 钩子有时没贴 revive.session。只认当前前台 Claude
+// 自己登记的 PID + 工作目录，不按「最近一份记录」猜（同目录可同时开多个好友）。
+async function winClaudeSession(g) {
+  const fg = g.foreground;
+  if (!isWin() || !/^claude(?:\.exe)?$/i.test(fg?.name || "") || !Number.isSafeInteger(fg.pid) || fg.pid <= 0) return "";
+  const norm = (p) => String(p || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const cwd = norm(fg.cwd || g.cwd);
+  for (const dir of [".claude", ".claude-deepseek"]) {
+    try {
+      const meta = JSON.parse(await readTextFile(`${home()}/${dir}/sessions/${fg.pid}.json`));
+      if (meta.pid === fg.pid && cwd && norm(meta.cwd) === cwd && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(meta.sessionId)) return meta.sessionId;
+    } catch {}
+  }
+  return "";
+}
 const psQuote = (s) => `'${String(s).replace(/['\u2018-\u201b]/g, "'$&")}'`;
 const winPS = (script, timeout = 20000, cwd) => exec("powershell", ["-NoProfile", "-STA", "-Command", "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n" + script], { timeout, ...(cwd ? { cwd } : {}) });
 // 建目录（macOS 是 mkdir -p）
@@ -501,15 +516,17 @@ foreach ($dir in @(${[DATA + "/paste", home() + "/.config/herdr-app/mods/hualun-
           const cms = String(g.created_ms ?? 0);
           r = await exec("python3", [script, "pi", pid, cwd, cms, ...sessArgs("pi")]);
         } else {
-          const sid = g.labels?.["revive.session"];
-          if (!sid) { this.agentLabel = nextLabel; this.title = nextTitle; this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "这个对话还没有聊天记录（支持 Claude Code / Gemini(Antigravity) / Codex / Pi 对话），点右上角「终端」看原样。"; this.publishFiles(addr, []); return; }
-          r = await exec("python3", [script, "claude", sid]);
+          const sid = g.labels?.["revive.session"] || await winClaudeSession(g);
+          if (myReq !== this.reqId) return;
+          if (!sid) { this.agentLabel = nextLabel; this.title = nextTitle; this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "还没有可读取的会话记录。点「聊天记录 / 终端」看看 Claude 是否在等你登录或确认信任目录。"; this.publishFiles(addr, []); return; }
+          const readClaude = (id) => exec(isWin() ? "python" : "python3", ["-X", "utf8", script, "claude", id]);
+          r = await readClaude(sid);
           // 复制老记录开的对话（--resume 老会话 --fork-session）：发第一句之前新记录文件还没写出来，先显示老的那份
           const argv = g.argv ?? [];
           const ri = argv.indexOf("--resume");
           const from = ri >= 0 && argv.includes("--fork-session") ? argv[ri + 1] : "";
           if (from && from !== sid) {
-            try { if (!(JSON.parse(r.stdout).msgs ?? []).length) r = await exec("python3", [script, "claude", from]); } catch {}
+            try { if (!(JSON.parse(r.stdout).msgs ?? []).length) r = await readClaude(from); } catch {}
           }
         }
         if (myReq !== this.reqId) return;

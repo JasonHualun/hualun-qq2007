@@ -85,11 +85,15 @@ READONLY_FLAGS = [
     "--disallowedTools", "Edit", "Write", "NotebookEdit",
     "--settings", json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": os.path.expanduser("~/.local/bin/herdr-readonly-guard")}]}]}}),
 ]
+# Pi 没有 Claude Code 的 --disallowedTools / --settings 钩子，只读只能用 Pi 自己的工具开关：卸掉改文件的工具
+PI_READONLY_FLAGS = ["--exclude-tools", "edit,write"]
 
 
 def is_readonly_argv(argv):
     argv = [str(x) for x in (argv or [])]
-    return any("herdr-readonly-guard" in x for x in argv) or any(argv[i] == "--permission-mode" and i + 1 < len(argv) and argv[i + 1] in ("plan", "dontAsk") for i in range(len(argv)))
+    if any("herdr-readonly-guard" in x for x in argv) or any(argv[i] == "--permission-mode" and i + 1 < len(argv) and argv[i + 1] in ("plan", "dontAsk") for i in range(len(argv))):
+        return True
+    return any(argv[i] in ("--exclude-tools", "-xt") and i + 1 < len(argv) and any(t in argv[i + 1] for t in ("edit", "write")) for i in range(len(argv)))
 
 
 def short_group(name):
@@ -442,7 +446,22 @@ def main():
             seen_no[bid] += 1
             nick = f"{short_group(group_name)}·{seen_no[bid]}号·{nick}"
         editable = i in can_edit
-        perm_text = "能改文件" if editable else ("只能看" if is_claude else "只能看（这个模型管不住，实际能改）")
+        if editable:
+            perm_text = "能改文件"
+        elif provider == "pi":
+            perm_text = "只能看（卸了改文件的工具，命令没拦住）"
+        elif is_claude:
+            perm_text = "只能看"
+        else:
+            perm_text = "只能看（这个模型管不住，实际能改）"
+        if editable:
+            perm_line = "【群里的权限】你能改文件、跑命令，动手前先跟群主说一声。"
+        elif provider == "pi":
+            perm_line = ("【群里的权限】你只能看、只能讨论：能读文件、上网查，能用 hc send / hc read / hc wait / hc ls / hc get 传话和看进度；"
+                         "改文件的工具已经卸掉，不要改文件、也不要绕道去写。需要动手就告诉群主。")
+        else:
+            perm_line = ("【群里的权限】你只能看、只能讨论：能读文件、上网查，能用 hc send / hc read / hc wait / hc ls / hc get 传话和看进度；"
+                         "不能改文件、不能跑别的命令（会被直接拒绝，别想办法绕）。需要动手就告诉群主。")
         persona_parts = [
             f"你现在的固定身份是「{bot.get('name', '')}」。",
             f"【身份与职责】\n{bot['role']}" if bot.get("role") else "",
@@ -453,18 +472,19 @@ def main():
                 f"收到群主或{CALL_NAME}的任务/讨论邀请时认真回应；完成后务必执行 hc send {host_addr} \"<你的核心结果或文件路径>\" 汇报给群主。"
                 + (f"你在群里的名字是「{nick}」。" if nick != bot.get("name") else "")
             ),
-            ("【群里的权限】你能改文件、跑命令，动手前先跟群主说一声。" if editable else
-             "【群里的权限】你只能看、只能讨论：能读文件、上网查，能用 hc send / hc read / hc wait / hc ls / hc get 传话和看进度；"
-             "不能改文件、不能跑别的命令（会被直接拒绝，别想办法绕）。需要动手就告诉群主。"),
+            perm_line,
         ]
         kid_persona = "\n\n".join(p for p in persona_parts if p)
         try:
             argv = build_launch_argv(pv, bot.get("submodel"), bot.get("level"), kid_persona if is_claude else "")
-            if not editable and is_claude:
+            if not editable and provider in ("claude", "deepseek"):
                 # 门卫不在时 Claude Code 会把钩子出错当成放行，所以先确认它在，不在就不拉这个成员
                 if not os.access(os.path.expanduser("~/.local/bin/herdr-readonly-guard"), os.X_OK):
                     raise CliError("只读门卫 ~/.local/bin/herdr-readonly-guard 不在或不能执行，没法保证只读；重新运行 ./install.sh 后再拉群，或用 --can-edit")
                 argv = argv[:1] + READONLY_FLAGS + argv[1:]
+            elif not editable and provider == "pi":
+                # Pi 没有钩子，只能卸掉 edit/write 两个工具（bash 仍能跑命令，管不住的部分在 perm_text 里写明）
+                argv = argv[:1] + PI_READONLY_FLAGS + argv[1:]
         except CliError as e:
             failed.append({"bot": bot.get("id"), "name": bot.get("name"), "error": str(e)})
             continue

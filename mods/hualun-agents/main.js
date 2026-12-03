@@ -201,6 +201,8 @@ const CLI_KINDS = {
   pi: { bin: "pi", exit: "/quit", resume: (id) => ["--session", id],
     vals: ["--model", "--provider", "--thinking", "--append-system-prompt", "--system-prompt", "--tools", "--models"], bools: [] },
 };
+// 将路径和通知正文作为数据传给 PowerShell，不拼入可执行文本（也保留中文和引号）。
+const psLiteral = (s) => "(-join [char[]]@(" + String(s).split("").map((c) => c.charCodeAt(0)).join(",") + "))";
 const TALK = () => `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHELLS = ["zsh", "bash", "fish", "sh"];
@@ -1036,10 +1038,14 @@ export default class Agents extends View {
     const now = Date.now();
     if (now - (this.lastSoundAt[wav] ?? 0) < 1200) return;
     this.lastSoundAt[wav] = now;
-    exec("afplay", [`${home()}/.config/herdr-app/mods/hualun-qqbar/sounds/${wav}`]).catch(() => {});
+    const file = `${home()}/.config/herdr-app/mods/hualun-qqbar/sounds/${wav}`;
+    if (window()?.platform === "windows") {
+      exec("powershell", ["-NoProfile", "-NonInteractive", "-Command",
+        `(New-Object System.Media.SoundPlayer(${psLiteral(file)})).PlaySync()`]).catch(() => {});
+    } else exec("afplay", [file]).catch(() => {});
   }
 
-  // 助手变成「等你」或「做完」时：开着音效播原版 QQ「滴滴滴」提示音；窗口不在前台再发 macOS 通知。
+  // 助手变成「等你」或「做完」时播 QQ 提示音；仅在窗口不在前台时发系统通知。
   // 群成员在后台跑、没有自己的窗口，agents() 里看不到；把它们也算上，成员在群里回话才会响。
   alertList(list = agents()) {
     const seen = new Set(list.map((a) => a.address));
@@ -1067,6 +1073,22 @@ export default class Agents extends View {
       if (!away) continue;
       const title = a.status === "blocked" ? "在等你" : "做完了";
       const body = [a.space_name, a.tab_name].filter(Boolean).join(" · ") || a.title || "Claude";
+      if (window()?.platform === "windows") {
+        // NotifyIcon 不能在 ShowBalloonTip 后立即释放，否则通知可能来不及显示。
+        const script = `$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Windows.Forms
+$icon = New-Object System.Windows.Forms.NotifyIcon
+try {
+  $icon.Icon = [System.Drawing.SystemIcons]::Information
+  $icon.Visible = $true
+  $icon.ShowBalloonTip(3000, ${psLiteral("Herdr · " + title)}, ${psLiteral(body.slice(0, 255))}, [System.Windows.Forms.ToolTipIcon]::Info)
+  Start-Sleep -Seconds 4
+} finally { $icon.Dispose() }`;
+        const fallback = () => notify({ title, body });
+        exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { timeout: 10000 })
+          .then((r) => { if (r.code !== 0) fallback(); }, fallback);
+        continue;
+      }
       const esc = (s) => String(s).replace(/[\r\n]+/g, " ").replace(/["\\]/g, "\\$&");
       exec("osascript", ["-e", `display notification "${esc(body)}" with title "Herdr" subtitle "${esc(title)}"`]);
     }

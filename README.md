@@ -112,6 +112,8 @@ node tests/mecard.test.mjs         # 资料卡火星文、随机、读写
 
 改版本号时同时改三处：`VERSION`、`CHANGELOG.md`、`mods/hualun-qqbar/help.html` 底部。
 
+加了用户看得见的新功能（不是修 bug、不是改内部规矩），同一次提交里把 `README.md` 和 `README.en.md`「能做什么」一起补上。
+
 ## 许可
 
 作者：花伦。代码、脚本和文档采用 [PolyForm Noncommercial 1.0.0](LICENSE)：**个人用、学习、二改、免费分享都可以，禁止商用**；分享时保留 LICENSE 和作者署名。它不是 OSI 认定的开源许可，准确说是「源码公开、非商用」。

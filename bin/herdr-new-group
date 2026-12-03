@@ -269,6 +269,9 @@ def build_launch_argv(pv, submodel=None, level=None, persona=""):
             argv += ["--model", m]
         if lv:
             argv += ["--thinking", lv]
+        # 开的时候就定好会话号：同一目录同一秒拉进来好几个 Pi 时，按时间猜会几个成员认到同一份记录
+        import uuid
+        argv += ["--session-id", str(uuid.uuid4())]
         full_prompt = "\n\n".join(x for x in (persona, HERDR_CHAT_STYLE) if x)
         if full_prompt:
             import hashlib

@@ -3272,6 +3272,7 @@ try {
       .min_h(0)
       .bg(t.chrome)
       .border_t(1)
+      .border_r(1)
       .border_color(t.border)
       .text_size(13)
       .when(!collapsed && isQQ(), (el) => el.child(this.profile(everyone)))

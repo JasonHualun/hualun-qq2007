@@ -80,8 +80,8 @@ def data_dir():
             v = json.load(f).get("dataDir")
         if isinstance(v, str) and v.startswith("~/"):
             v = HOME + v[1:]
-        if isinstance(v, str) and (v.startswith("/") or (len(v) > 2 and v[1] == ":")):
-            d = v.rstrip("/\\") or v
+        if isinstance(v, str) and os.path.isabs(v):
+            d = os.path.normpath(v)
     except Exception:
         pass
     return d

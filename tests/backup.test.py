@@ -33,7 +33,7 @@ class BackupTest(unittest.TestCase):
             json.dump({"backup": backup}, f)
 
     def run_it(self):
-        env = {"HOME": self.home, "PATH": "/usr/bin:/bin", "HUALUN_BACKUP_TEST_TRASH": "1"}
+        env = {"HOME": self.home, "USERPROFILE": self.home, "PATH": "/usr/bin:/bin", "HUALUN_BACKUP_TEST_TRASH": "1"}
         return subprocess.run([sys.executable, "-I", SCRIPT], env=env, capture_output=True, text=True)
 
     def days(self, root):

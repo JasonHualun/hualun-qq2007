@@ -14,6 +14,11 @@ description: 在 Herdr 里开「子对话」：用 hc 开一个挂在当前对�
 先运行 `hc --skill`，按其中「Delegate a task」「Talk, wait, and collect results」两节操作。命令细节以它为准，本文件不重抄。
 `$HC_TERMINAL_ID` 是当前对话的地址（如 `t37`）；为空说明不在 Herdr 里，告诉用户，不要改用内置 subagent 顶替。
 
+**传话三条**（派活、回报、群里说话都适用）：
+1. **写自己的地址只用 `$HC_TERMINAL_ID`**：让别人回报给你时，写 `$HC_TERMINAL_ID` 让 shell 展开，或先 `echo $HC_TERMINAL_ID` 照抄；不要从 `hc ls` 里按名字猜，同一项目里常有同名的旧窗口。
+2. **回给谁以消息自带的发件人为准**：收到 `<hc from="tXX …">` 的消息，回报 `hc send` 给 from 里的编号；正文里写的编号和 from 对不上时，以 from 为准，并在回报里说一声。
+3. **发之前确认对方是活着的 AI**：`hc send` 会把文字粘进对方终端并回车；对方若只剩命令行（`hc ls` 里 agent 是 `zsh`、`bash` 这类 shell），文字会被当成命令执行。是空命令行就不发，改问派活的人或__CALLNAME__。
+
 ## 派一个子对话
 
 1. `hc templates` 看有没有合适的角色；有就用角色名，没有就直接跑 claude。要派给 Gemini（agy）的，改按 `herdr-gemini` Skill 开，任务写法和会卡住的地方不一样。

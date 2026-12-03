@@ -1,7 +1,7 @@
 // 花伦：QQ 2007 皮肤的「对话」视图——把正在看的 Claude / Antigravity(Gemini) 对话画成 QQ 聊天记录，下面能直接打字发送。
 // 和终端是同一个对话：对话框右上角「对话 | 终端」切换（layout 里 main-stack 栈的 chat / main）。
 // 同时支持 Claude（~/.claude/projects/*/<会话号>.jsonl）与 Antigravity（~/.gemini/antigravity-cli/brain/<会话号>/.../transcript.jsonl）。
-import { View, div, image } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile, openOverlay } from "herdr";
 // 正在拖桌宠企鹅：聊天记录暂时不让选字（见 hualun-pet；超过 1 分钟当作松手漏记，恢复）
@@ -245,6 +245,7 @@ export default class Chat extends View {
     this.note = "读取中…";
     this.size = Number(localStorage.getItem("chat.size") ?? 13) || 13;
     this.color = localStorage.getItem("chat.color") || "#112233";
+    this.showHidden = localStorage.getItem("chat.showHidden") === "1";
     this.bold = localStorage.getItem("chat.bold") === "1";
     this.fontBar = false;
     this.emoji = false;
@@ -1552,6 +1553,25 @@ export default class Chat extends View {
     cx.notify();
   }
 
+  // 独立于消息滚动区：上层是对方的形象，下层是自己的形象。
+  showRail(pal) {
+    const card = (self) => {
+      const color = self ? (pal.dark ? "#7eafda" : "#91bfea") : (pal.dark ? "#cb90b7" : "#e6a9cc");
+      return v_flex().flex_1().min_h(0).overflow_hidden()
+        .child(gloss(h_flex().h(22).px(8).items_center().flex_none().border_b(1).border_color(pal.border),
+          pal.headTop, pal.headBot, 22)
+          .child(div().relative().text_size(11.5).font_semibold().text_color(pal.headText).child(self ? "▾  我的形象" : "▾  对方形象")))
+        .child(v_flex().flex_1().min_h(0).items_center().justify_center().overflow_hidden()
+          .bg(pal.dark ? pal.codeBg : (self ? "#edf6ff" : "#fff4fa"))
+          .child(svg(`mods/hualun-chat/show/${self ? "self" : "friend"}.svg`).w(self ? 56 : 74).h(self ? 96 : 128).text_color(color))
+          .child(div().w(self ? 38 : 50).h(3).rounded(2).bg(color).opacity(0.4)))
+        .child(h_flex().h(20).px(6).items_center().justify_center().flex_none().bg(pal.msgBg)
+          .child(div().text_size(10.5).text_color(pal.headSub).truncate().child(self ? CALL : (this.agentLabel || "AI 好友"))));
+    };
+    return v_flex().w(136).flex_none().min_h(0).bg(pal.chatBg).border_l(1).border_color(pal.border)
+      .child(card(false)).child(div().h(1).flex_none().bg(pal.border)).child(card(true));
+  }
+
   render(cx) {
     const grp = shared("hualun.group");
     const wantKey = grp?.parent ? `grp:${grp.parent}` : this.target();
@@ -1751,6 +1771,7 @@ export default class Chat extends View {
     // 上下文占比交给底栏（hualun-quota）显示
     const ctx = this.ctxOf(grp?.parent || sub?.addr || this.addr, cx);
     if (shared("hualun.ctxPct") !== ctx) setShared("hualun.ctxPct", ctx);
+    const canShow = !grp?.parent && this.showRoom;
     const head = gloss(h_flex().h(30).flex_none().px(10).gap(8).items_center().border_b(1).border_color(pal.border), pal.headTop, pal.headBot, 30)
       .text_size(12)
       .when(Boolean(grp?.parent), (el) => el.child(div().relative().flex_none().px(5).h(17).flex().items_center().rounded(2)
@@ -1771,6 +1792,11 @@ export default class Chat extends View {
       .when(Boolean(sub?.addr), (el) => el.child(div().id("chh-exitsub").relative().flex_none().h(22).px(8).flex().items_center().rounded(3).cursor_pointer()
         .bg("#fff3b8").border_1().border_color("#c98a12").text_size(11.5).text_color("#7a3d00").hover((s) => s.opacity(0.85))
         .on_click((_e, cx) => { setShared("hualun.chatTarget", null); cx.notify(); }).child("返回主对话")))
+      .when(Boolean(canShow), (el) => el.child(div().relative().child(tbtn("chh-show", this.showHidden ? "展开QQ秀" : "收起QQ秀", (cx) => {
+        this.showHidden = !this.showHidden;
+        localStorage.setItem("chat.showHidden", this.showHidden ? "1" : "0");
+        cx.notify();
+      }))))
       .child(div().id("chh-panel").relative().flex_none().h(22).px(8).flex().items_center().rounded(3).cursor_pointer()
         .bg(pal.msgBg).border_1().border_color(pal.btnBorder).text_size(11.5).text_color(pal.btnText).hover((s) => s.opacity(0.85))
         .on_click(() => run("hualun-agents.drawer")).child("右侧面板"));
@@ -1818,10 +1844,7 @@ export default class Chat extends View {
       : null;
     const compactAddr = grp?.parent || this.addr;
     const compacting = Boolean(compactAddr && this.compactingByAddr?.has(compactAddr));
-    return v_flex().size_full().bg(pal.chatBg).rounded(10).border_1().border_color(pal.border).overflow_hidden()
-      .on_drop((e, cx) => this.dropFiles(cx, e.paths))
-      .on_key_down((e, cx) => { if (e.keystroke === "cmd-f") { cx.stop_propagation(); this.toggleFind(cx, true); } })
-      .child(head)
+    const conversation = v_flex().flex_1().min_w(0).min_h(0)
       .when(Boolean(groupBar), (el) => el.child(groupBar))
       .when(Boolean(planBar), (el) => el.child(planBar))
       .when(this.findOpen, (el) => el.child(h_flex().id("chat-find").mx(8).mt(4).px(6).h(28).gap(4).items_center().rounded(3)
@@ -1929,5 +1952,15 @@ export default class Chat extends View {
           .child(div().id("ct-send").h(24).px(14).flex().items_center().rounded(3).border_1().border_color(pal.primaryDark).bg(pal.primary)
             .text_size(12).text_color("#ffffff").cursor_pointer().hover((s) => s.opacity(0.85))
             .on_click((_e, cx) => this.send(cx)).child("发送(S)"))));
+    return v_flex().size_full().bg(pal.chatBg).rounded(10).border_1().border_color(pal.border).overflow_hidden()
+      .on_size_change(({ width }, cx) => {
+        const room = width >= 680;
+        if (room !== this.showRoom) { this.showRoom = room; cx.notify(); }
+      })
+      .on_drop((e, cx) => this.dropFiles(cx, e.paths))
+      .on_key_down((e, cx) => { if (e.keystroke === "cmd-f") { cx.stop_propagation(); this.toggleFind(cx, true); } })
+      .child(head)
+      .child(h_flex().flex_1().min_h(0).child(conversation)
+        .when(Boolean(canShow && !this.showHidden), (el) => el.child(this.showRail(pal))));
   }
 }

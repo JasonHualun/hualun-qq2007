@@ -1,10 +1,11 @@
 // 花伦：QQ 2007 皮肤的「对话」视图——把正在看的 Claude / Antigravity(Gemini) 对话画成 QQ 聊天记录，下面能直接打字发送。
 // 和终端是同一个对话：对话框右上角「对话 | 终端」切换（layout 里 main-stack 栈的 chat / main）。
 // 同时支持 Claude（~/.claude/projects/*/<会话号>.jsonl）与 Antigravity（~/.gemini/antigravity-cli/brain/<会话号>/.../transcript.jsonl）。
-import { readWindowsTranscript } from "./windows.js";
+import * as win from "./windows.js";
+const { isWin, readWindowsTranscript, winClaudeSession } = win;
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, ScrollHandle, TextView } from "gpui-base";
-import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile, openOverlay, window } from "herdr";
+import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile, openOverlay } from "herdr";
 // 正在拖桌宠企鹅：聊天记录暂时不让选字（见 hualun-pet；超过 1 分钟当作松手漏记，恢复）
 const petDragging = () => { const t = Number(shared("hualun.petDrag") || 0); return t > 0 && Date.now() - t < 60000; };
 // 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
@@ -16,48 +17,20 @@ const DATA_READY = readTextFile(`${home()}/.config/herdr-app/hualun-qq2007.json`
 }).catch(() => DATA);
 const dread = (rel) => DATA_READY.then((d) => readTextFile(`${d}/${rel}`));
 
-// Windows 上没有 osascript / sips / pbpaste / qlmanage，这几件事改用 PowerShell 干。
-const isWin = () => window()?.platform === "windows";
-// Windows 的 SessionStart 钩子有时没贴 revive.session。只认当前前台 Claude
-// 自己登记的 PID + 工作目录，不按「最近一份记录」猜（同目录可同时开多个好友）。
-async function winClaudeSession(g) {
-  const fg = g.foreground;
-  if (!isWin() || !/^claude(?:\.exe)?$/i.test(fg?.name || "") || !Number.isSafeInteger(fg.pid) || fg.pid <= 0) return "";
-  const norm = (p) => String(p || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-  const cwd = norm(fg.cwd || g.cwd);
-  for (const dir of [".claude", ".claude-deepseek"]) {
-    try {
-      const meta = JSON.parse(await readTextFile(`${home()}/${dir}/sessions/${fg.pid}.json`));
-      if (meta.pid === fg.pid && cwd && norm(meta.cwd) === cwd && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(meta.sessionId)) return meta.sessionId;
-    } catch {}
-  }
-  return "";
-}
+
 const readTranscript = (script, ...args) => isWin() ? readWindowsTranscript(script, args) : exec("python3", [script, ...args]);
-const psQuote = (s) => `'${String(s).replace(/['\u2018-\u201b]/g, "'$&")}'`;
-const winPS = (script, timeout = 20000, cwd) => exec("powershell", ["-NoProfile", "-STA", "-Command", "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n" + script], { timeout, ...(cwd ? { cwd } : {}) });
+
 // 建目录（macOS 是 mkdir -p）
 const mkDir = (dir) => isWin()
-  ? winPS(`New-Item -ItemType Directory -Force -Path ${psQuote(dir)} | Out-Null`)
+  ? win.mkDir(dir)
   : exec("mkdir", ["-p", dir]);
 // 缩略图：转成最长边 160 的 PNG（macOS 是 sips，Windows 用 .NET 的 System.Drawing）
 const makeThumb = (src, dst) => isWin()
-  ? winPS(`Add-Type -AssemblyName System.Drawing
-$img = [System.Drawing.Image]::FromFile(${psQuote(src)})
-$w = $img.Width; $h = $img.Height
-$s = [Math]::Min(1.0, 160.0 / [Math]::Max($w, $h))
-$nw = [Math]::Max(1, [int]($w * $s)); $nh = [Math]::Max(1, [int]($h * $s))
-$bmp = New-Object System.Drawing.Bitmap $nw, $nh
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.InterpolationMode = 'HighQualityBicubic'
-$g.DrawImage($img, 0, 0, $nw, $nh)
-$g.Dispose()
-$bmp.Save(${psQuote(dst)}, [System.Drawing.Imaging.ImageFormat]::Png)
-$bmp.Dispose(); $img.Dispose()`)
+  ? win.makeThumb(src, dst)
   : exec("sips", ["-s", "format", "png", "-Z", "160", src, "--out", dst]);
 // 视频第一帧当缩略图（macOS 先试 qlmanage 再退回 ffmpeg；Windows 只有 ffmpeg）
 const videoThumb = async (src, dst) => {
-  if (isWin()) return exec("ffmpeg", ["-v", "error", "-y", "-i", src, "-frames:v", "1", "-vf", "scale=160:-2", dst]).catch(() => {});
+  if (isWin()) return win.videoThumb(src, dst);
   {
     const tmp = `${dst}.ql`;
     await exec("mkdir", ["-p", tmp]).catch(() => {});
@@ -338,15 +311,7 @@ export default class Chat extends View {
     this.input.on("paste_other", (_e, cx) => this.pastePic(cx));
     // 贴过的图和缩略图超过 7 天的移进废纸篓（开着时每 6 小时查一次）。
     const clean = () => DATA_READY.then(() => isWin()
-      ? winPS(`Add-Type -AssemblyName Microsoft.VisualBasic
-$cutoff = (Get-Date).AddDays(-7)
-foreach ($dir in @(${[DATA + "/paste", home() + "/.config/herdr-app/mods/hualun-chat/paste", home() + "/.config/herdr-app/mods/hualun-chat/thumbs"].map(psQuote).join(", ")})) {
-  if (Test-Path -LiteralPath $dir -PathType Container) {
-    Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.LastWriteTime -lt $cutoff } | ForEach-Object {
-      [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($_.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin')
-    }
-  }
-}`)
+      ? win.cleanAttachments(DATA)
       : exec("/bin/sh", ["-c", 'for d in "$1/paste" "$HOME/.config/herdr-app/mods/hualun-chat/paste" "$HOME/.config/herdr-app/mods/hualun-chat/thumbs"; do [ -d "$d" ] && find "$d" -type f -mtime +7 -exec sh -c \'if [ -x /usr/bin/trash ]; then /usr/bin/trash "$@"; else mkdir -p "$HOME/.Trash" && mv -f "$@" "$HOME/.Trash/"; fi\' _ {} +; done; true', "sh", DATA])).catch(() => {});
     clean();
     cx.timer.every(6 * 3600e3, () => clean());
@@ -507,12 +472,12 @@ foreach ($dir in @(${[DATA + "/paste", home() + "/.config/herdr-app/mods/hualun-
           const pid = String(g.foreground?.pid ?? g.pid ?? "");
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
-          r = await exec("python3", [script, "agy", pid, cwd, cms, ...sessArgs("agy")]);
+          r = await readTranscript(script, "agy", pid, cwd, cms, ...sessArgs("agy"));
         } else if (isCodex) {
           const pid = String(g.foreground?.pid ?? g.pid ?? "");
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
-          r = await exec("python3", [script, "codex", pid, cwd, cms, ...sessArgs("codex")]);
+          r = await readTranscript(script, "codex", pid, cwd, cms, ...sessArgs("codex"));
         } else if (isPi) {
           const pid = String(g.foreground?.pid ?? g.pid ?? "");
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
@@ -730,7 +695,7 @@ foreach ($dir in @(${[DATA + "/paste", home() + "/.config/herdr-app/mods/hualun-
       cx.spawn(async () => {
         const cwd = String(q.cwd || "~").replace(/^~(?=\/|$)/, home());
         const r = await (isWin()
-          ? winPS(`$env:Path = ${psQuote(home() + "/.local/bin;")} + $env:Path\n${q.cmd}\nif (!$?) { exit 1 }`, 30000, cwd)
+          ? win.runQuick(q, cwd)
           : exec("/bin/zsh", ["-lc", q.cmd], { cwd, timeout: 30000 })).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
         // 失败时把报错也交给 Q 宠，不然只看到「没成功」不知道为什么
         const out = String((r.code ? (r.stderr || r.stdout) : r.stdout) ?? "").trim().slice(0, 400);
@@ -761,13 +726,7 @@ foreach ($dir in @(${[DATA + "/paste", home() + "/.config/herdr-app/mods/hualun-
 
   pickPic(cx) {
     cx.spawn(async (cx) => {
-      const r = isWin() ? await winPS(`Add-Type -AssemblyName System.Windows.Forms
-$d = New-Object System.Windows.Forms.OpenFileDialog
-try {
-  $d.Title = '选择要发给 AI 的图片'
-  $d.Filter = '图片|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.heic;*.heif;*.bmp;*.tif;*.tiff'
-  if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.FileName) }
-} finally { $d.Dispose() }`, 300000) : await exec("osascript", ["-e", 'POSIX path of (choose file of type {"public.image"} with prompt "选择要发给 AI 的图片")']);
+      const r = isWin() ? await win.pickPic() : await exec("osascript", ["-e", 'POSIX path of (choose file of type {"public.image"} with prompt "选择要发给 AI 的图片")']);
       const src = (r.stdout ?? "").trim();
       if (r.code !== 0 || !src) return;
       const dir = `${home()}/.config/herdr-app/mods/hualun-chat/paste`;
@@ -813,28 +772,7 @@ try {
       // 最后一下归位系统偶尔吞掉，窗口会越抖越偏，所以停一下再归位两次
       + 'delay 0.05\nset position to {x, y}\ndelay 0.05\nset position to {x, y}\n'
       + 'end tell';
-    const shake = isWin() ? winPS(`Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class Shake {
-  public struct Rect { public int Left, Top, Right, Bottom; }
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
-  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, uint flags);
-  [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
-}
-'@
-$p = Get-Process -Name Herdr,herdr-app -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-if (!$p) { throw '找不到 Herdr 窗口' }
-$h = $p.MainWindowHandle
-if ([Shake]::IsZoomed($h)) { exit 0 }
-$r = New-Object 'Shake+Rect'
-if (![Shake]::GetWindowRect($h, [ref]$r)) { throw '读取窗口位置失败' }
-try {
-  foreach ($dx in 12,-12,10,-10,7,-7,4,-4) {
-    if (![Shake]::SetWindowPos($h, [IntPtr]::Zero, ($r.Left + $dx), $r.Top, 0, 0, 21)) { throw '移动窗口失败' }
-    Start-Sleep -Milliseconds 30
-  }
-} finally { [void][Shake]::SetWindowPos($h, [IntPtr]::Zero, $r.Left, $r.Top, 0, 0, 21) }`) : exec("osascript", ["-e", as]);
+    const shake = isWin() ? win.shake() : exec("osascript", ["-e", as]);
     shake.then((r) => {
       if (r?.code) notify({ title: "窗口抖不动：" + String(r.stderr || r.stdout || r.code).slice(0, 120), level: "warning" });
     }).catch((e) => notify({ title: "窗口抖不动：" + String(e?.message ?? e).slice(0, 120), level: "warning" }));
@@ -846,15 +784,12 @@ try {
     const file = `${dir}/${name}`;
     cx.spawn(async (cx) => {
       await mkDir(dir);
-      const r = isWin() ? await winPS(`Add-Type -AssemblyName System.Windows.Forms
-$img = [System.Windows.Forms.Clipboard]::GetImage()
-if (!$img) { exit 1 }
-try { $img.Save(${psQuote(file)}, [System.Drawing.Imaging.ImageFormat]::Png) } finally { $img.Dispose() }`) : await exec("osascript", ["-e", `set f to POSIX file "${file}"`, "-e", "set d to the clipboard as «class PNGf»",
+      const r = isWin() ? await win.pastePic(file) : await exec("osascript", ["-e", `set f to POSIX file "${file}"`, "-e", "set d to the clipboard as «class PNGf»",
         "-e", "set h to open for access f with write permission", "-e", "write d to h", "-e", "close access h"]);
       if (r.code !== 0) {
         // 兜底：若剪贴板里实际是文本（比如刚复制的代码块），直接读出文本插入输入框，不误报「不是图片」。
         const tr = await (isWin()
-          ? winPS("Add-Type -AssemblyName System.Windows.Forms; [Console]::Write([System.Windows.Forms.Clipboard]::GetText())")
+          ? win.pasteText()
           : exec("/bin/sh", ["-c", "LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 pbpaste"])).catch(() => ({ code: 1, stdout: "" }));
         if (tr.code === 0 && tr.stdout) {
           this.input.replace(tr.stdout);

@@ -20,12 +20,12 @@ The interface, the bundled agent personas and the docs are in Chinese.
 
 - **Buddy list**: each bot is a buddy with a persona, a group, an avatar, a status message and online / away status
 - **My profile card**: click ✎ Edit on your own card to change your nickname, avatar, status message and tags, with an optional 2007-style "Martian script" makeover or a one-click random profile
-- **Chat window**: a QQ 2007-style chat window. Paste or drop images and videos, send emoticons, ⚡ shake the window
+- **Chat window**: a QQ 2007-style chat window. Paste or drop images and videos, send emoticons, ⚡ shake the window. When a chat runs long, click 🗜 Compact: the agent condenses the earlier conversation into a summary and carries on, keeping the key points and the chat history
 - **QQ groups**: put 2–5 bots in a group. The first one becomes the host who splits the work and sums up. Includes a pinned group task list and @everyone
-- **Decision cards**: when an agent needs your confirmation, buttons pop up under the chat. Click one, or press ⌘1 / ⌘2 / ⌘3
+- **Decision cards**: when an agent needs your confirmation, buttons pop up under the chat. Click one, or press ⌘1 / ⌘2 / ⌘3. If none fits, choose "改口 / 自己说" and type your own answer right in the card
 - **Sub-chats and clones**: an agent can open sub-chats that hang under it, do a piece of work and report back. You can also open a second copy of the same bot
 - **Memory notebook**: each bot keeps its own `MEMORY.md`, so it remembers your preferences across conversations
-- **Quick buttons**: put commands you run often (a preview server, a weather check) under "▶ 快捷" in the chat window. They run directly, with no AI involved and no tokens spent
+- **Quick buttons**: put commands you run often (a preview server, a weather check, QQ Music playing a 90s nostalgia playlist) under "▶ 快捷" in the chat window. They run directly, with no AI involved and no tokens spent, and the pet penguin pops up a bubble with the result
 - **Project dispatcher buddy**: a built-in "project lead" bot that breaks a job into tasks, assigns them to other bots, and checks the results. Other bots offer to hand big jobs to it. **Give it the strongest model you have** (the installer defaults it to your main agent's top model: Opus for Claude, V4 Pro for DeepSeek). On first use it surveys which agents and models you have and what each is good at, and shows you the notes before saving them
 - **Usage bar**: the bottom bar shows how much of your Claude / Gemini subscription is left, what you spent today, and how full the current context is
 - **Worktree watcher**: when several chats work on one git repo in separate worktrees, the ones Herdr created are cleaned up once they are merged and idle. Worktrees you created yourself are never deleted, only flagged
@@ -33,7 +33,7 @@ The interface, the bundled agent personas and the docs are in Chinese.
 - **❓ Help**: the "❓ 帮助" button in the title bar opens a one-page guide to every feature
 - **Resume after a restart**: after your Mac or Herdr restarts, the Claude, Gemini, Codex and Pi chats that were open pick up again in their own terminals (not the ones you `/exit`ed, put to sleep or archived)
 - **Open permissions**: one question at install (Enter = yes) and the agents stop asking before every step; when a chat opens, only the folder it works in is marked trusted. Uninstall reverts it
-- Plus a desktop pet penguin, four QQ color skins, the original sound effects, and sleep / resume for idle chats
+- Plus a desktop pet penguin that reminds you to drink water and stretch, four QQ color skins, the original sound effects, and sleep / resume for idle chats
 
 ## Requirements
 

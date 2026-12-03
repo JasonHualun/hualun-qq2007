@@ -716,6 +716,13 @@ export default class Agents extends View {
     this.bootAt = Date.now();
     // 顶部项目筛选：null = 全部；showNew = 展开「新对话」项目列表。
     this.filter = localStorage.getItem("filter") || null;
+    // 拖动排序与群置顶，记在本机：会话顺序、群顺序、置顶的群（好友顺序直接存 friends.json）
+    const lsArr = (k) => { try { const v = JSON.parse(localStorage.getItem(k) ?? "[]"); return Array.isArray(v) ? v : []; } catch { return []; } };
+    this.sessOrder = lsArr("sessOrder");
+    this.grpOrder = lsArr("grpOrder");
+    this.grpPins = lsArr("grpPins");
+    this.dragView = {};
+    this.drag = null;
     // Herdr 每次启动会把设置窗口重写回英文，这里再汉化一遍（bin/zh-frame.py）。
     exec("python3", [`${home()}/.config/herdr-app/mods/hualun-agents/bin/zh-frame.py`]).catch(() => {});
     readTextFile(`${home()}/.config/herdr-app/settings.json`).then((x) => { try { applySkin(JSON.parse(x).theme); } catch {} cx.notify(); });
@@ -1498,9 +1505,13 @@ export default class Agents extends View {
   // QQ 皮肤：左侧「👥 群聊」视图（自动成群列表 + 手动拉好友建群）
   groupsView(t, allAgents, allTerms, cx) {
     // 有新消息的群浮到最上面，越新越靠前；没新消息的保持原顺序。
-    const grps = this.autoGroups(allAgents, allTerms).map((g, i) => ({ g, i, u: this.grpUnread(g) }))
+    // 置顶的群永远在最上面；拖过顺序的按拖的排，没拖过的新群照旧按新消息浮上来。
+    const grps0 = this.autoGroups(allAgents, allTerms).map((g, i) => ({ g, i, u: this.grpUnread(g) }))
       .sort((x, y) => (y.u.last?.at ?? 0) - (x.u.last?.at ?? 0) || x.i - y.i)
-      .map(({ g, u }) => ({ ...g, unread: u }));
+      .map(({ g, u }) => ({ ...g, unread: u, pinned: this.grpPins.includes(g.parent) }));
+    const gkey = (g) => g.parent;
+    const grps = [...this.byOrder(grps0.filter((g) => g.pinned), gkey, this.grpOrder), ...this.byOrder(grps0.filter((g) => !g.pinned), gkey, this.grpOrder)];
+    (this.dragView ??= {}).grp = grps.map(gkey);
     const activeGrp = shared("hualun.group");
     const friends = this.friendsData?.friends ?? [];
     const selList = this.grpSelected ?? [];
@@ -1582,6 +1593,8 @@ export default class Agents extends View {
           return (on ? gloss(h_flex().id(`grp-${i}`).px(9).py(7).gap(6).rounded(3).items_center().cursor_pointer().border_1().border_color("#d69d2c"), hlTop(), hlBot(), 50)
             : h_flex().id(`grp-${i}`).px(9).py(7).gap(6).rounded(3).items_center().cursor_pointer().bg(skc("#ffffff")).border_1().border_color(skc("#b5d4f0")).hover((s) => s.bg(skc("#dbeeff"))))
             .tooltip(tipLines)
+            .when(true, (el) => this.dragRow(el, "grp", g.parent, g.pinned ? "pin" : "rest"))
+            .on_hover((h, cx) => { if (h) this.grpHover = g.parent; else if (this.grpHover === g.parent) this.grpHover = null; cx.notify(); })
             .on_click((_e, cx) => { this.openGroup(g); cx.notify(); })
             .child(v_flex().relative().flex_1().min_w(0).gap(2)
               .child(h_flex().gap(5).items_center()
@@ -1597,9 +1610,81 @@ export default class Agents extends View {
                   .child(`${qqName(g.unread.who?.name ?? "群成员")}：有新消息 · ${new Date(g.unread.last.at + 8 * 3600000).toISOString().slice(11, 16)}`)
                 : div().min_w(0).truncate().text_size(11).text_color(skc("#5b7898"))
                   .child(g.desc || g.members.map((m) => m.name).join(" · "))))
+            .when(g.pinned || this.grpHover === g.parent, (el) => el.child(div().id(`grp-pin-${i}`).flex_none().p(2).rounded(3).cursor_pointer()
+              .text_color(g.pinned ? "#c2410c" : skc("#5b7898")).hover((s) => s.bg(skc("#dbeeff")))
+              .tooltip(g.pinned ? "取消置顶" : "置顶")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { cx.stop_propagation(); this.toggleGrpPin(g.parent); cx.notify(); })
+              .child(svg(`mods/workspace-chrome/${g.pinned && this.grpHover === g.parent ? "pin-off" : "pin"}.svg`).size(12))))
             .when(g.unread?.n > 0, (el) => el.child(div().flex_none().px(5).h(16).rounded(8).flex().items_center()
               .bg(g.unread.hot ? "#e5534b" : "#e68a00").text_size(10).font_bold().text_color("#ffffff").child(String(g.unread.n))));
         })));
+  }
+
+  // ---- 拖动排序（会话、好友、群聊通用）：按住一行，移到另一行上松手，就挪到那一行的位置 ----
+  // kind 分列表；sec 是分区（会话按分区、群按置顶与否），会话和群只能在同一分区里挪，好友可以拖进别的分类。
+  dragRow(el, kind, key, sec = "") {
+    const d = this.drag;
+    const view = this.dragView?.[kind] ?? [];
+    const crossOk = kind === "fr";
+    const isTarget = d && d.kind === kind && d.key !== key && d.over === key && (crossOk || d.sec === sec);
+    const down = isTarget && view.indexOf(key) > view.indexOf(d.key);
+    return el
+      .on_mouse_down("left", () => { this.drag = { kind, key, sec, over: null, overSec: "" }; })
+      .on_mouse_move((e, cx) => {
+        const dd = this.drag;
+        if (!dd || dd.kind !== kind || e.pressed_button !== "left") return;
+        const over = dd.key === key ? null : key;
+        if (dd.over !== over) { dd.over = over; dd.overSec = sec; cx.notify(); }
+      })
+      .when(Boolean(isTarget), (x) => (down ? x.border_b(2) : x.border_t(2)).border_color("#e68a00"));
+  }
+
+  endDrag(cx) {
+    const d = this.drag;
+    this.drag = null;
+    if (!d) return;
+    if (!d.over || d.over === d.key) return cx.notify();
+    if (d.kind !== "fr" && d.sec !== d.overSec) {
+      notify({ title: d.kind === "grp" ? "置顶的群和没置顶的群之间不能拖，先点📌置顶或取消" : "只能在同一个分区里拖动换位置", level: "warning" });
+      return cx.notify();
+    }
+    const view = this.dragView?.[d.kind] ?? [];
+    const from = view.indexOf(d.key), to = view.indexOf(d.over);
+    if (from < 0 || to < 0) return cx.notify();
+    const next = [...view];
+    next.splice(from, 1);
+    next.splice(to, 0, d.key);
+    if (d.kind === "sess") {
+      // 没显示出来的（别的项目筛掉的）原样接在后面，不丢它们的顺序
+      this.sessOrder = [...next, ...this.sessOrder.filter((x) => !next.includes(x))];
+      localStorage.setItem("sessOrder", JSON.stringify(this.sessOrder));
+    } else if (d.kind === "grp") {
+      this.grpOrder = next;
+      localStorage.setItem("grpOrder", JSON.stringify(next));
+    } else if (d.kind === "fr") {
+      const pos = new Map(next.map((id, i) => [id, i]));
+      this.saveFriendsData((data) => {
+        const f = data.friends.find((x) => x.id === d.key);
+        if (!f) return false;
+        if (d.overSec && (f.group || "★我的AI小伙伴灬") !== d.overSec) f.group = d.overSec;
+        data.friends = data.friends.map((x, i) => ({ x, i }))
+          .sort((a, b) => (pos.get(a.x.id) ?? 1e9) - (pos.get(b.x.id) ?? 1e9) || a.i - b.i).map(({ x }) => x);
+        return "";
+      }, cx);
+    }
+    cx.notify();
+  }
+
+  // 已有顺序的排在后面按顺序走；没拖过的（新冒出来的）排在前面，保持原来的先后
+  byOrder(arr, keyOf, order) {
+    const oi = new Map(order.map((x, i) => [x, i]));
+    return [...arr.filter((a) => !oi.has(keyOf(a))), ...arr.filter((a) => oi.has(keyOf(a))).sort((x, y) => oi.get(keyOf(x)) - oi.get(keyOf(y)))];
+  }
+
+  toggleGrpPin(parent) {
+    this.grpPins = this.grpPins.includes(parent) ? this.grpPins.filter((x) => x !== parent) : [parent, ...this.grpPins];
+    localStorage.setItem("grpPins", JSON.stringify(this.grpPins));
   }
 
   // 改 friends.json：先读磁盘上最新的，在它上面改（mutate），再原子写回；不拿内存里的旧数据整份覆盖，
@@ -1865,6 +1950,7 @@ export default class Agents extends View {
     const groups = [...data.groups];
     for (const f of data.friends) if (f.group && !groups.includes(f.group)) groups.push(f.group);
     const items = [];
+    const frView = [];
     for (const g of groups) {
       const gid = `fgrp-${g}`;
       const members = data.friends.filter((f) => (f.group || "★我的AI小伙伴灬") === g);
@@ -1895,10 +1981,12 @@ export default class Agents extends View {
         const meta = this.friendCardMeta(f);
         const rowIdx = items.length;
         const isNew = this.freshFriends?.has(f.id);
+        frView.push(f.id);
         items.push(h_flex().id(`fr-${f.id}`).px(7).py(5).gap(8).rounded(3).items_center().cursor_pointer()
           .when(isNew, (el) => el.bg("#fff3c4").border_1().border_color("#e0a53a"))
           .hover((s) => s.bg(skc("#dbeeff")))
           .on_hover((on, cx) => this.hoverFriendCard(f, rowIdx, on, cx))
+          .when(true, (el) => this.dragRow(el, "fr", f.id, g))
           .on_click((_e, cx) => { this.seeFriend(f.id); this.closeFriendCard(); this.launchFriend(f, cx); })
           .child(avatar(avaSrc(f.avatar), 30, "#22c55e"))
           .child(v_flex().flex_1().min_w(0).gap(2)
@@ -1930,6 +2018,7 @@ export default class Agents extends View {
             .child("编辑")));
       }
     }
+    (this.dragView ??= {}).fr = frView;
     return v_flex().flex_1().min_h(0)
       .child(h_flex().px(10).pb(6).gap(5).items_center().justify_between().flex_none()
         .child(div().text_size(11).font_medium().text_color(skc("#174370")).child(`好友 · ${data.friends.length} 位`))
@@ -2943,9 +3032,18 @@ export default class Agents extends View {
     const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => RANK[kidStatus(s.t, this.listed)] ?? 0))]));
     const rankOf = (a) => urgency.get(a.address);
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
+    // 拖过的顺序在各自分区里生效（置顶区、按状态或按项目的分区）
+    const secOf = (a) => (a.pinned ? "pin" : byPriority ? `sec-${rankOf(a) || RANK.idle}` : `sp-${a.space}`);
+    const secMap = new Map();
+    for (const a of [...list.filter((a) => a.pinned), ...list.filter((a) => !a.pinned)]) {
+      if (!secMap.has(secOf(a))) secMap.set(secOf(a), []);
+      secMap.get(secOf(a)).push(a);
+    }
+    list = [...secMap.values()].flatMap((arr) => this.byOrder(arr, (a) => a.address, this.sessOrder));
+    this.sessSec = new Map(list.map((a) => [a.address, secOf(a)]));
+    (this.dragView ??= {}).sess = list.map((a) => a.address);
     const pinned = list.filter((a) => a.pinned);
     const rest = list.filter((a) => !a.pinned);
-    list = [...pinned, ...rest];
     setAgentOrder(list.map((a) => a.address));
 
     const withKids = (a, i) => {
@@ -3127,6 +3225,7 @@ export default class Agents extends View {
         .gap(9)
         .when(a.focused && !qq, (el) => el.bg(t.selected))
         .when(a.focused && qq, (el) => gloss(el.border_1().border_color("#d69d2c"), hlTop(), hlBot(), rowH))
+        .when(!collapsed, (el) => this.dragRow(el, "sess", a.address, this.sessSec?.get(a.address) ?? ""))
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_hover((on, cx) => {
@@ -3263,6 +3362,7 @@ export default class Agents extends View {
       .border_r(1)
       .border_color(t.border)
       .text_size(13)
+      .on_window_mouse_up("left", (_e, cx) => this.endDrag(cx))
       .when(!collapsed && isQQ(), (el) => el.child(this.profile(everyone)))
       .when(Boolean(qqNav), (el) => el.child(qqNav))
       .when(!collapsed && isQQ() && this.qqTab === "friends", (el) => el.child(this.friendsView(t, cx)))

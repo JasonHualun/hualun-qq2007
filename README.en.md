@@ -23,7 +23,8 @@ The interface, the bundled agent personas and the docs are in Chinese.
 - **Buddy list**: each bot is a buddy with a persona, a group, an avatar, a status message and online / away status
 - **My profile card**: click ✎ Edit on your own card to change your nickname, avatar, status message and tags, with an optional 2007-style "Martian script" makeover or a one-click random profile
 - **Chat window**: a QQ 2007-style chat window. Paste or drop images and videos, send emoticons, ⚡ shake the window. When a chat runs long, click 🗜 Compact: the agent condenses the earlier conversation into a summary and carries on, keeping the key points and the chat history
-- **QQ groups**: put 2–5 bots in a group. The first one becomes the host who splits the work and sums up. Includes a pinned group task list and @everyone; in a free-discussion group, whatever you say goes to every member
+- **QQ groups**: put 2–5 bots in a group. The first one becomes the host who splits the work and sums up. Includes a pinned group task list and @everyone; in a free-discussion group, whatever you say goes to every member; groups can be 📌 pinned
+- **Drag to reorder**: drag chats, buddies and groups to rearrange them; drop a buddy into another group to move it there
 - **Decision cards**: when an agent needs your confirmation, buttons pop up under the chat. Click one, or press ⌘1 / ⌘2 / ⌘3. If none fits, choose "改口 / 自己说" and type your own answer right in the card
 - **Sub-chats and clones**: an agent can open sub-chats that hang under it, do a piece of work and report back. You can also open a second copy of the same bot
 - **Memory notebook**: each bot keeps its own `MEMORY.md`, so it remembers your preferences across conversations

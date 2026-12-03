@@ -1557,7 +1557,7 @@ export default class Chat extends View {
   showRail(pal) {
     const card = (self) => {
       const color = self ? (pal.dark ? "#7eafda" : "#91bfea") : (pal.dark ? "#cb90b7" : "#e6a9cc");
-      return v_flex().flex_1().min_h(0).overflow_hidden()
+      return v_flex().flex_1().flex_grow(self ? 1 : 2).min_h(0).overflow_hidden()
         .child(gloss(h_flex().h(22).px(8).items_center().flex_none().border_b(1).border_color(pal.border),
           pal.headTop, pal.headBot, 22)
           .child(div().relative().text_size(11.5).font_semibold().text_color(pal.headText).child(self ? "▾  我的形象" : "▾  对方形象")))
@@ -1960,7 +1960,8 @@ export default class Chat extends View {
       .on_drop((e, cx) => this.dropFiles(cx, e.paths))
       .on_key_down((e, cx) => { if (e.keystroke === "cmd-f") { cx.stop_propagation(); this.toggleFind(cx, true); } })
       .child(head)
-      .child(h_flex().flex_1().min_h(0).child(conversation)
+      // h_flex 默认垂直居中；两列必须撑满行高，聊天记录才能伸展、输入区才能贴底。
+      .child(h_flex().flex_1().min_h(0).items_stretch().child(conversation)
         .when(Boolean(canShow && !this.showHidden), (el) => el.child(this.showRail(pal))));
   }
 }

@@ -201,7 +201,38 @@ const parseBtw = (screen, q) => {
   }
   return { done: true, text: out.trim() };
 };
-const normMsg = (s) => String(s || "").replace(/\r\n/g, "\n").trim().slice(0, 1800);
+// Gemini（agy 1.5.22）自带 /btw，小框每行前面一道「┃」：第一行「┃ /btw 问题」，空一行「┃」，
+// 回答行是「┃   回答」，最后一行「┃ Tab to expand · … · Enter/Esc to dismiss」；还在答时是「┃ ⣻  Generating...」。
+// 回答长了会折起来，底行写「Tab to expand」，要先按 Tab 展开再抓（返回 expand: true）。
+const parseBtwAgy = (screen, q) => {
+  const lines = String(screen || "").split("\n");
+  let f = -1;
+  for (let k = lines.length - 1; k >= 0 && k >= lines.length - 80; k--) if (/^\s*┃.*(to dismiss|Generating)/.test(lines[k])) { f = k; break; }
+  if (f < 0) return null;
+  let st = -1;
+  for (let k = f; k >= 0; k--) if (/^\s*┃\s*\/btw\s/.test(lines[k])) { st = k; break; }
+  if (st < 0) return null;
+  const head = (q || "").replace(/\s+/g, "").slice(0, 8);
+  if (head && !lines.slice(st, st + 3).join("").replace(/[┃\s]+/g, "").includes(head)) return null;
+  if (/Generating/.test(lines[f]) || !/to dismiss/.test(lines[f])) return { done: false };
+  if (/Tab to expand/.test(lines[f])) return { done: false, expand: true };
+  const body = lines.slice(st + 1, f).map((l) => l.replace(/^\s*┃ ?/, ""));
+  const gap = body.findIndex((l) => !l.trim());   // 问题本身折了几行，到第一行空行为止都算问题
+  const ans = body.slice(gap < 0 ? 0 : gap + 1);
+  // 屏宽按最长那条分隔线算（聊天记录里还有短的分隔线，不能拿来量）
+  const cols = Math.max(0, ...lines.filter((l) => /^─{20,}/.test(l.trim())).map((l) => dispW(l.trim()))) || 200;
+  let out = "";
+  let prev = null;
+  for (const raw of ans) {
+    const t = raw.replace(/^ {2}/, "").replace(/\s+$/, "");
+    if (prev == null) out = t;
+    else if (dispW(prev) + 6 >= cols - 6 && t) out += (/[A-Za-z0-9,.]$/.test(prev) && /^[A-Za-z0-9]/.test(t) ? " " : "") + t;
+    else out += "\n" + t;
+    prev = raw.replace(/\s+$/, "");
+  }
+  return { done: true, text: out.trim() };
+};
+const normMsg =(s) => String(s || "").replace(/\r\n/g, "\n").trim().slice(0, 1800);
 const meSig = (m) => `${m?.t || ""}\u0000${normMsg(m?.text)}`;
 const findNewStart = (realMe, baseMeCount, baseTail) => {
   if (!baseTail || !baseTail.length) return 0;
@@ -1204,7 +1235,8 @@ export default class Chat extends View {
   }
 
   // /btw：不排队、不打断，直接贴进终端；每秒读一次屏幕，等小框答完把回答抓回来，再按 Esc 关掉小框。
-  askBtw(cx, addr, q) {
+  // kind：claude（含 DeepSeek）和 agy（Gemini）用 CLI 自带的 /btw 小框；pi 没有 /btw，交给 talk.py 分叉会话后台问。
+  askBtw(cx, addr, q, kind = "claude") {
     const item = { q, a: "", t: nowHM(), status: "asking" };
     this.btwByAddr.set(addr, item);
     this.pinBottom(cx);
@@ -1213,18 +1245,39 @@ export default class Chat extends View {
       try {
         // Bot 正弹着选择题卡片等用户点时，打字会被当成回答卡片，hc 会拦下；先查一下，给句人话
         const waitingCard = "它正弹着选择题卡片等你拍板，先把卡片点完再顺便问";
+        let g = null;
         try {
-          const g = JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout);
-          if (String(g.status?.state ?? "") === "blocked" && !retryable(g)) throw new Error(waitingCard);
-          if (asleepOf(g)) throw new Error(ASLEEP);
+          g = JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout);
+          if (kind !== "pi" && String(g.status?.state ?? "") === "blocked" && !retryable(g)) throw new Error(waitingCard);
+          if (kind !== "pi" && asleepOf(g)) throw new Error(ASLEEP);
         } catch (e) { if ([waitingCard, ASLEEP].includes(String(e?.message))) throw e; }
+        if (kind === "pi") {
+          // 不往终端里打字：分叉一份会话到临时目录问完就删，主线照常干活
+          const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
+          const r = await exec("python3", [script, "btw-pi", String(g?.foreground?.pid ?? g?.pid ?? ""), String(g?.foreground?.cwd ?? g?.cwd ?? ""),
+            String(g?.created_ms ?? 0), JSON.stringify([g?.foreground?.argv ?? [], g?.argv ?? []]),
+            g?.labels?.["qq.agent"] === "pi" ? String(g?.labels?.["qq.session"] ?? "") : "", q]);
+          if (this.btwByAddr.get(addr) !== item) return;
+          let res = null;
+          try { res = JSON.parse(r.stdout); } catch {}
+          if (!res?.ok) throw new Error(res?.error || "没答出来，去终端里看看");
+          item.a = res.text;
+          item.status = "done";
+          this.pinBottom(cx);
+          cx.notify();
+          return;
+        }
+        const agy = kind === "agy";
         const r = await exec("hc", ["send", ...(await forceIfRetry(addr)), addr, `/btw ${q}`]);
         if (r.code !== 0) throw new Error(/blocked|dialog/.test(`${r.stderr}${r.stdout}`) ? waitingCard : "没发出去，去终端里看看");
+        let expanded = false;
         for (let k = 0; k < 120; k++) {
           await new Promise((res) => cx.timer.after(1000, () => res()));
           if (this.btwByAddr.get(addr) !== item) return;
           const rd = await exec("hc", ["read", addr]);
-          const got = parseBtw(rd.stdout, q);
+          const got = agy ? parseBtwAgy(rd.stdout, q) : parseBtw(rd.stdout, q);
+          // Gemini 回答长了会折起来：按一次 Tab 展开，下一秒再抓
+          if (got?.expand && !expanded) { expanded = true; await exec("hc", ["keys", addr, "tab"]); continue; }
           if (got?.done) {
             item.a = got.text || "（没抓到回答内容，去终端里看看）";
             item.status = "done";
@@ -1232,7 +1285,7 @@ export default class Chat extends View {
             cx.notify();
             // 小框还开着才按 Esc，免得误按到正在干活的 Bot 身上把它打断
             const rd2 = await exec("hc", ["read", addr]);
-            if (/Esc to close/.test(String(rd2.stdout || "").split("\n").slice(-20).join("\n"))) await exec("hc", ["keys", addr, "esc"]);
+            if ((agy ? /┃.*to dismiss/ : /Esc to close/).test(String(rd2.stdout || "").split("\n").slice(-30).join("\n"))) await exec("hc", ["keys", addr, "esc"]);
             return;
           }
         }
@@ -1408,9 +1461,10 @@ export default class Chat extends View {
     if (!grp?.parent && /^(\/btw(\s|$)|顺便问[：:\s])/.test(text)) {
       const q = text.replace(/^(\/btw|顺便问)[：:\s]*/, "").trim();
       if (!q) return notify({ title: "在「顺便问：」后面写上要问的话", level: "warning" });
-      if (this.isAgy || this.isCodex || this.isPi) return notify({ title: `${this.isAgy ? "Gemini" : this.isCodex ? "Codex" : "Pi"} 不支持顺便问，只有 Claude 的对话能用`, level: "warning" });
+      // Codex 自带的是 /side（开一整个临时分支对话，不是小框），暂未接；本机 Codex 账号当前跑不起模型，没法实测
+      if (this.isCodex) return notify({ title: "Codex 暂不支持顺便问，Claude、Gemini、Pi 的对话能用", level: "warning" });
       if (raw == null) { this.input.set_value(""); this.saveDraft(); }
-      this.askBtw(cx, this.addr, q);
+      this.askBtw(cx, this.addr, q, this.isAgy ? "agy" : this.isPi ? "pi" : "claude");
       return;
     }
     if (/^\/compact(\s|$)/i.test(text)) {

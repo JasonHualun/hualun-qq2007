@@ -5,6 +5,7 @@
 #   talk.py agy-title <pid> <cwd> [created_ms]  只取 Antigravity 自动生成的对话标题
 #   talk.py agy|codex|pi <pid> <cwd> [created_ms] [argv_json] [session]  读记录；启动参数里的会话号 / 侧栏贴的会话号优先
 #   talk.py sids '<json: [{addr, kind, pid, cwd, cms, argv, hint}]>'  侧栏一次查全部终端的会话号（互相排除，不串台）
+#   talk.py btw-pi <pid> <cwd> <created_ms> <argv_json> <session> <问题>  Pi 顺便问（分叉到临时目录问完即删）
 #   talk.py sid agy|codex|pi <pid> <cwd> [created_ms] [argv_json] [session]  只查这个对话的会话号（侧栏休眠、归档、复活用）
 import json, re, sys, glob, os, sqlite3, subprocess, hashlib, shutil
 from datetime import datetime
@@ -883,6 +884,37 @@ def pi_file_of(pid, cwd, created_ms=0, sid=""):
     start = pid_start_ms(pid)
     return pi_file_by_id(sid) or find_pi_file(cwd, start or created_ms)
 
+def btw_pi(pid, cwd, cms, argv, sid, q):
+    """Pi 顺便问：Pi 没有 /btw，就把当前会话分叉到临时目录、后台问一句、拿回答后删掉分叉；
+    原会话一个字不动，终端里正在干的活也不打断（2026-12 实测 pi 1.7.0）。"""
+    import tempfile
+    f = pi_file_of(pid, cwd, cms, sid)
+    if not f:
+        return {"ok": False, "error": "没找到这个 Pi 对话的记录，先跟它聊一句再顺便问"}
+    cands = argv if argv and all(isinstance(x, list) for x in argv) else [argv or []]
+    ca = next((c for c in (_cli_args("pi", x) for x in cands) if c), [])
+    extra = []
+    for n in ("--model", "--provider", "--thinking"):
+        v = _flag_val(ca, [n])
+        if v:
+            extra += [n, v]
+    pi = shutil.which("pi") or os.path.expanduser("~/.local/bin/pi")
+    tmp = tempfile.mkdtemp(prefix="pi-btw-")
+    prompt = "（顺便问一句：只回答下面的问题，不改文件、不接着干主线的活）\n" + q
+    try:
+        r = subprocess.run([pi, "-p", "--fork", f, "--session-dir", tmp, *extra, "--tools", "read,grep,find,ls", prompt],
+                           cwd=cwd if cwd and os.path.isdir(cwd) else None, capture_output=True, text=True, timeout=170)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "等了快三分钟没答完，换个短点的问题再试"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200]}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    text = (r.stdout or "").strip()
+    if r.returncode != 0 or not text:
+        return {"ok": False, "error": ((r.stderr or "").strip()[-200:] or "没答出来")}
+    return {"ok": True, "text": text}
+
 def session_of(kind, pid, cwd, created_ms=0, argv=None, hint=""):
     """这个对话现在的会话号；还没有（比如 Gemini 新对话一句话都没说）返回空。hint：侧栏上次记下的会话号。"""
     # 侧栏贴的标签比开终端时的命令新（原地复活、对话里换过会话），先认标签
@@ -1115,6 +1147,10 @@ def main():
         except Exception:
             items = []
         res = sessions_batch([x for x in items if isinstance(x, dict) and x.get("kind") in ("agy", "codex", "pi")])
+    elif mode == "btw-pi":
+        # talk.py btw-pi <pid> <cwd> <created_ms> <argv_json> <session> <问题>
+        pid, cwd, cms, argv, hint = tail(args[1:6])
+        res = btw_pi(pid, cwd, cms, argv, hint or argv_session("pi", argv), args[6] if len(args) > 6 else "")
     elif mode == "group":
         res = run_group(args[1] if len(args) > 1 else "[]")
     else:

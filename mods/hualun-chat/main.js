@@ -1515,6 +1515,8 @@ export default class Chat extends View {
       // 成员表必须是「当前这个群」的；切群后、刚打开群还没加载完时不发，输入框也不清空，免得发错群或丢消息
       const members = this.membersOf(grp);
       if (!members || !members.length) return notify({ title: "群成员还在加载，等一两秒再发", level: "warning" });
+      // 自由探讨群：不点 @ 直接说话也发给全体（大哥 2026-12-03 定）；主持人群照旧只发群主
+      if (this.groupMode === "free" && !text.startsWith("@")) text = `@全体成员 ${text}`;
       // 支持 @全体成员：一键广播给群里全部 Agent！
       if (/^@全体成员\b/.test(text)) {
         const body = text.replace(/^@全体成员\s*/, "").trim();
@@ -1869,7 +1871,7 @@ export default class Chat extends View {
           .child(div().id("gm-all").px(7).h(19).flex().items_center().rounded(3).cursor_pointer()
             .border_1().border_color("#d69d2c").bg("#fff3b8").text_size(11).font_semibold().text_color("#7a3d00")
             .hover((s) => s.bg("#ffe680"))
-            .tooltip("发给群里全部成员（平时不点则只发给群主省 Token）")
+            .tooltip(this.groupMode === "free" ? "发给群里全部成员（自由探讨群不点也是发给全部成员）" : "发给群里全部成员（平时不点则只发给群主省 Token）")
             .on_click((_e, cx) => {
               if (!this.input.value().startsWith("@全体成员")) { this.input.set_value("@全体成员 " + this.input.value()); this.saveDraft(); }
               cx.notify();

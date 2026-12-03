@@ -1179,11 +1179,11 @@ export default class Agents extends View {
           for (const m of spawned) {
             if (!m.isClaude) {
               const initMsg = gJob.mode === "free"
-                ? `${m.persona}\n\n${chatStyle()}\n\n【全群花名册（自由探讨模式）】\n${rosterLines}\n\n规则：等群主或${PCALL}抛题后开始；每次只发一条，用 hc send <对方终端号> 互相讨论，每人最多 3 条；说完最后一条用 hc send ${t.address} "我的结论：……" 交给群主。先不用发言，静候开题。`
+                ? `${m.persona}\n\n${chatStyle()}\n\n【全群花名册（自由探讨模式）】\n${rosterLines}\n\n规则：${PCALL}在群里说的话会直接发给每个人，闲聊就直接回一句；${PCALL}或群主抛了题再开始讨论，每次只发一条，用 hc send <对方终端号> 互相讨论，每人最多 3 条；说完最后一条用 hc send ${t.address} "我的结论：……" 交给群主。先不用发言，静候开题。`
                 : `${m.persona}\n\n${chatStyle()}\n\n已入群，先不用发言，等群主（${t.address}）或${PCALL}点名再回复。`;
               cx.spawn(async (cx) => { await sendWhenReady(cx, m.addr, initMsg, m.name); });
             } else if (gJob.mode === "free") {
-              const freeNote = `【全群花名册（自由探讨模式）】\n${rosterLines}\n\n规则：等群主（${t.address}）或${PCALL}抛题后再发言；用 hc send <对方终端号> 与其他成员直接讨论，一次只发一条、每人最多 3 条；说完最后一条用 hc send ${t.address} "我的结论：……" 交给群主。现在先静候开题，不要回复本条。`;
+              const freeNote = `【全群花名册（自由探讨模式）】\n${rosterLines}\n\n规则：${PCALL}在群里说的话会直接发给每个人，闲聊就直接回一句；${PCALL}或群主（${t.address}）抛了题再讨论：用 hc send <对方终端号> 与其他成员直接讨论，一次只发一条、每人最多 3 条；说完最后一条用 hc send ${t.address} "我的结论：……" 交给群主。现在先静候开题，不要回复本条。`;
               cx.spawn(async (cx) => { await sendWhenReady(cx, m.addr, freeNote, m.name); });
             }
           }
@@ -1203,7 +1203,7 @@ export default class Agents extends View {
                 `【QQ 群成员已就位 · 自由探讨模式】`,
                 rosterLines,
                 `【群主控场纪律】`,
-                `1. 本群为自由圆桌探讨：${PCALL}抛题后，你把题目和花名册用 hc send 发给各位成员，宣布开始自由探讨（成员之间直接 hc send 互发，每人最多 3 条，说完交结论给你）。`,
+                `1. 本群为自由圆桌探讨：${PCALL}在群里说的话会同时直接发给你和每位成员，不用你再转发；${PCALL}抛题后，你宣布开始自由探讨（成员之间直接 hc send 互发，每人最多 3 条，说完交结论给你）。`,
                 `2. 你用 hc wait --children all 盯控进度；若超过条数或在原地打转就叫停，最后汇总「共识、分歧、你的建议」交${PCALL}拍板。`,
                 `3. 如果是${PCALL}布置的多步骤执行任务，有 plan-progress 进度条工具就先用它建计划（点亮群顶部「📌 群任务清单」），没有就在群里列个简短清单；遇到方向/品味/风险关卡等${PCALL}拍板。`,
                 ...(this.teamRuleOk ? [`【班子记忆】先读 ${DATA}/teams/班子记忆规矩.md，按它判断这件活要不要建班子记忆、读哪本。`] : []),

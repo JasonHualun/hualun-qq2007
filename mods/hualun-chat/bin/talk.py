@@ -795,7 +795,9 @@ def _flag_val(argv, names):
 def _cli_args(kind, argv):
     """从整条启动命令里切出这个 CLI 自己的参数（跳过外面包的 zsh -lic 之类）。"""
     for i, w in enumerate(argv or []):
-        if os.path.basename(str(w)) == kind:
+        word = str(w).replace("\\", "/")
+        if (word.rsplit("/", 1)[-1] == kind or
+                (kind == "pi" and re.search(r"(?:^|/)(?:pi\.(?:cmd|exe)|pi-coding-agent/dist/(?:bundle/)?cli\.js)$", word, re.I))):
             return [str(x) for x in argv[i + 1:]]
     return []
 
@@ -880,8 +882,10 @@ def pi_file_by_id(sid):
 def pi_file_of(pid, cwd, created_ms=0, sid=""):
     # Pi 不一直占着记录文件，还会改写自己的进程名（ps 里看不到 --session）：
     # 先认会话号（侧栏巡检贴的标签、开终端时的 --session-id / --session，巡检保证不串台），没有再按进程启动时间猜
-    start = pid_start_ms(pid)
-    return pi_file_by_id(sid) or find_pi_file(cwd, start or created_ms)
+    if sid:
+        return pi_file_by_id(sid)  # 新会话尚未落盘时宁可等，不串读同目录其他好友。
+    start = pid_start_ms(pid) if os.name != "nt" else 0
+    return find_pi_file(cwd, start or created_ms)
 
 def session_of(kind, pid, cwd, created_ms=0, argv=None, hint=""):
     """这个对话现在的会话号；还没有（比如 Gemini 新对话一句话都没说）返回空。hint：侧栏上次记下的会话号。"""
@@ -1122,4 +1126,6 @@ def main():
     print(json.dumps(res, ensure_ascii=False))
 
 if __name__ == "__main__":
+    # stdout 是 Herdr 读取的 UTF-8 JSON 管道，不是 Windows 的 GBK 控制台。
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

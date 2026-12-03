@@ -165,7 +165,8 @@ const hcErr = (raw) => {
   return "没发出去，去终端看看";
 };
 // Pi（pi-coding-agent）：Herdr 状态里 app 就是 pi；也按启动命令认
-const isPiOf = (app, g) => app === "pi" || (g.argv ?? []).some((x) => /(^|\/)pi$/.test(String(x)));
+const isPiOf = (app, g) => app === "pi" || [g.foreground?.argv, g.argv].some((argv) => (argv ?? []).some((x) =>
+  /(?:^|[\\/])pi(?:\.exe|\.cmd)?$/i.test(x) || /[\\/]pi-coding-agent[\\/]dist[\\/](?:bundle[\\/])?cli\.js$/i.test(x)));
 // 本地模型（ollama run）：终端里没有 /compact，只有 /clear
 const isOllamaOf = (app, g) => /ollama/.test(app)
   || (g.argv ?? []).some((x) => /(^|\/)ollama(\s|$)/.test(String(x)))
@@ -514,7 +515,7 @@ foreach ($dir in @(${[DATA + "/paste", home() + "/.config/herdr-app/mods/hualun-
           const pid = String(g.foreground?.pid ?? g.pid ?? "");
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
-          r = await exec("python3", [script, "pi", pid, cwd, cms, ...sessArgs("pi")]);
+          r = await exec(isWin() ? "python" : "python3", [script, "pi", pid, cwd, cms, ...sessArgs("pi")]);
         } else {
           const sid = g.labels?.["revive.session"] || await winClaudeSession(g);
           if (myReq !== this.reqId) return;

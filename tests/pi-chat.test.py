@@ -32,6 +32,15 @@ class PiChat(unittest.TestCase):
                 return json.loads(raw.decode('utf8'))['msgs']
             self.assertEqual(messages(wanted)[-1]['text'], '收到 🐳')
             self.assertEqual(messages(str(uuid.uuid4())), [])
+            # 群主与成员在同一目录：按显式 ID 读，刚启动的成员不能把群主回复再显示一次。
+            members = [{'addr': 'host', 'name': '群主', 'isParent': True, 'isPi': True, 'cwd': root,
+                        'piArgs': [['pi', '--session-id', wanted]]},
+                       {'addr': 'kid', 'name': '成员', 'isPi': True, 'cwd': root,
+                        'piHint': str(uuid.uuid4())}]
+            raw = subprocess.check_output([sys.executable, str(TALK), 'group', json.dumps(members)],
+                                         env=dict(os.environ, PI_CODING_AGENT_SESSION_DIR=root, PYTHONIOENCODING='gbk'))
+            replies = [(m['sender'], m['text']) for m in json.loads(raw)['msgs'] if m['who'] == 'ai']
+            self.assertEqual(replies, [('群主', '收到 🐳')])
 
 
 if __name__ == '__main__':

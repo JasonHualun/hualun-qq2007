@@ -1024,6 +1024,9 @@ def run_group(members_json):
 
     merged = []
     stamps = []
+    def pi_sid(m):
+        return m.get('piHint') or argv_session('pi', m.get('piArgs') or [])
+    claimed = {pi_sid(m) for m in members if m.get('isPi')} - {''}
     for idx, m in enumerate(members):
         is_parent = bool(m.get("isParent"))
         is_agy = bool(m.get("isAgy"))
@@ -1034,7 +1037,14 @@ def run_group(members_json):
         elif m.get("isCodex"):
             res = run_codex(m.get("pid", ""), m.get("cwd", ""), int(m.get("created_ms") or 0))
         elif m.get("isPi"):
-            res = run_pi(m.get("pid", ""), m.get("cwd", ""), int(m.get("created_ms") or 0))
+            sid = pi_sid(m)
+            if not sid:
+                cms = int(m.get('created_ms') or 0)
+                file = find_pi_file(m.get('cwd'), cms, exclude=claimed) if m.get('cwd') and cms else ''
+                sid = _file_sid(file) if file else ''
+            if sid:
+                claimed.add(sid)
+            res = run_pi('', '', sid=sid) if sid else {'stamp': '', 'msgs': []}
         else:
             res = run_claude(m.get("sid", "")) if m.get("sid") else {"stamp": "", "msgs": []}
         stamps.append(f"{m.get('addr')}:{res.get('stamp', '')}")

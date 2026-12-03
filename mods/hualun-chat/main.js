@@ -1,6 +1,7 @@
 // 花伦：QQ 2007 皮肤的「对话」视图——把正在看的 Claude / Antigravity(Gemini) 对话画成 QQ 聊天记录，下面能直接打字发送。
 // 和终端是同一个对话：对话框右上角「对话 | 终端」切换（layout 里 main-stack 栈的 chat / main）。
 // 同时支持 Claude（~/.claude/projects/*/<会话号>.jsonl）与 Antigravity（~/.gemini/antigravity-cli/brain/<会话号>/.../transcript.jsonl）。
+import { readWindowsTranscript } from "./windows.js";
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile, openOverlay, window } from "herdr";
@@ -32,6 +33,7 @@ async function winClaudeSession(g) {
   }
   return "";
 }
+const readTranscript = (script, ...args) => isWin() ? readWindowsTranscript(script, args) : exec("python3", [script, ...args]);
 const psQuote = (s) => `'${String(s).replace(/['\u2018-\u201b]/g, "'$&")}'`;
 const winPS = (script, timeout = 20000, cwd) => exec("powershell", ["-NoProfile", "-STA", "-Command", "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n" + script], { timeout, ...(cwd ? { cwd } : {}) });
 // 建目录（macOS 是 mkdir -p）
@@ -515,12 +517,12 @@ foreach ($dir in @(${[DATA + "/paste", home() + "/.config/herdr-app/mods/hualun-
           const pid = String(g.foreground?.pid ?? g.pid ?? "");
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
-          r = await exec(isWin() ? "python" : "python3", [script, "pi", pid, cwd, cms, ...sessArgs("pi")]);
+          r = await readTranscript(script, "pi", pid, cwd, cms, ...sessArgs("pi"));
         } else {
           const sid = g.labels?.["revive.session"] || await winClaudeSession(g);
           if (myReq !== this.reqId) return;
           if (!sid) { this.agentLabel = nextLabel; this.title = nextTitle; this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "还没有可读取的会话记录。点「聊天记录 / 终端」看看 Claude 是否在等你登录或确认信任目录。"; this.publishFiles(addr, []); return; }
-          const readClaude = (id) => exec(isWin() ? "python" : "python3", ["-X", "utf8", script, "claude", id]);
+          const readClaude = (id) => readTranscript(script, "claude", id);
           r = await readClaude(sid);
           // 复制老记录开的对话（--resume 老会话 --fork-session）：发第一句之前新记录文件还没写出来，先显示老的那份
           const argv = g.argv ?? [];
@@ -630,6 +632,13 @@ foreach ($dir in @(${[DATA + "/paste", home() + "/.config/herdr-app/mods/hualun-
               isCodex,
               isPi,
               sid: g.labels?.["revive.session"] || "",
+              // 不传整条人设命令（可能很长）；只把 Pi 的会话定位参数交给读取器。
+              piArgs: isPi ? [g.foreground?.argv, g.argv].map((argv) => {
+                const a = argv || [];
+                const i = a.findIndex(x => x === "--session-id" || x === "--session");
+                return i >= 0 ? ["pi", ...a.slice(i, i + 2)] : [];
+              }) : [],
+              piHint: isPi && g.labels?.["qq.agent"] === "pi" ? g.labels["qq.session"] : "",
               pid: String(g.foreground?.pid ?? g.pid ?? ""),
               cwd: String(g.foreground?.cwd ?? g.cwd ?? ""),
               created_ms: g.created_ms ?? 0,
@@ -652,7 +661,8 @@ foreach ($dir in @(${[DATA + "/paste", home() + "/.config/herdr-app/mods/hualun-
         this.title = grp.name || "QQ 群聊";
         this.agentLabel = `${enriched.length} 人在线`;
         const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
-        const r = await exec("python3", [script, "group", JSON.stringify(enriched)]);
+        const r = await readTranscript(script, "group", JSON.stringify(enriched));
+        if (r.code !== 0) throw new Error("群聊记录读取器未正常退出");
         if (myReq !== this.reqId) return;
         const data = JSON.parse(r.stdout);
         const { stamp, msgs } = data;

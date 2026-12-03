@@ -1370,7 +1370,7 @@ export default class Agents extends View {
       for (let i = segs.length - 2; i > 0 && !exist; i--) exist = spaces().find((x) => x.name === segs[i]);
       exist = exist || spaces().find((x) => x.name === name);
       if (exist) run("tab.new", { space: exist.id, folder, argv, name: f.name });
-      else { if (job) job.tab = null; run("space.new", { name, folder, argv, ...(/^\d+号·/.test(f.name) ? { tab: f.name } : {}) }); }
+      else run("space.new", { name, folder, argv, tab: f.name });
     } else {
       run("tab.new", { argv, name: f.name });
     }

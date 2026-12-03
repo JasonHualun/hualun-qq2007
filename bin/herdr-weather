@@ -14,8 +14,8 @@ def _hq_data():
             d = json.load(fh).get("dataDir")
         if isinstance(d, str) and d.startswith("~/"):
             d = os.path.expanduser("~") + d[1:]
-        if isinstance(d, str) and d.startswith("/"):
-            return d.rstrip("/") or "/"
+        if isinstance(d, str) and (d.startswith("/") or (len(d) > 2 and d[1] == ":")):
+            return d.rstrip("/\\") or d
     except Exception:
         pass
     return os.path.expanduser("~/.claude/herdr-quota")

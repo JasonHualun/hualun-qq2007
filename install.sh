@@ -139,8 +139,8 @@ PY
   [ -n "$d" ] || return 0
   case "$d" in
     "~/"*) d="${HOME}/${d#\~/}" ;;
-    /*) ;;                                       # POSIX 绝对路径
-    [A-Za-z]:*) ;;                              # Windows 盘符路径（如 C:/Users/me）
+    /*) ;;                                            # POSIX 绝对路径
+    [A-Za-z]:*) d="$(cygpath -u "$d" 2>/dev/null || printf '%s' "$d")" ;;   # Windows 盘符路径
     *) return 0 ;;
   esac
   printf '%s' "$d"
@@ -707,23 +707,65 @@ backup_path() {  # backup_path <源路径> <备份里的相对目录>
 }
 
 # ---------- 1. 环境检查 ----------
-# Python 往标准输出写中文时，用的是系统默认编码：Windows 上是 GBK，写进 JSON 就是坏字节，
-# 插件（Node）按 UTF-8 读就是乱码。统一走 UTF-8，macOS 上本来就是 UTF-8，不受影响。
+# Python 的标准输出在 Windows 上默认是 GBK：中文会被写成 GBK 字节，插件（Node）按 UTF-8 读就是乱码。统一走 UTF-8。
 export PYTHONIOENCODING=utf-8
 export PYTHONUTF8=1
-[ "$(uname -s)" = "Darwin" ] || die "只支持 macOS。"
+# macOS（Apple 芯片）和 Windows 都支持：Herdr 两边都有官方版，配置目录（~/.config/herdr-app）也一样
+IS_MAC=0; IS_WIN=0
+case "$(uname -s)" in
+  Darwin) IS_MAC=1 ;;
+  MINGW*|MSYS*|CYGWIN*|Windows_NT) IS_WIN=1 ;;
+esac
+[ "$IS_MAC" = 1 ] || [ "$IS_WIN" = 1 ] || die "只支持 macOS 和 Windows。"
 # Herdr 官网写明 macOS 版只支持 Apple 芯片。用 Rosetta 跑的终端 uname -m 会报 x86_64，再看一眼 proc_translated
-if [ "$(uname -m)" != arm64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" != 1 ]; then
+if [ "$IS_MAC" = 1 ] && [ "$(uname -m)" != arm64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" != 1 ]; then
   die "这台 Mac 是 Intel 芯片（$(uname -m)）。Herdr 的 macOS 版只支持 Apple 芯片（M1 及以后，见 https://herdr.dev ），所以本插件也装不了。"
 fi
-command -v python3 >/dev/null 2>&1 || die "找不到 python3（插件的命令行工具需要它），可运行 xcode-select --install 安装。"
-python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' \
-  || die "python3 版本太旧（需要 3.9 或更新），当前：$(python3 -V 2>&1)"
+# Windows 上 Git Bash 一般只有 python / python3.11，没有 python3：找一个真的解释器，再补一个 python3 垫片
+WIN_PY=""
+_real_py=""
+for _c in python3 python python3.13 python3.12 python3.11; do
+  _p="$(command -v "$_c" 2>/dev/null || true)"
+  [ -n "$_p" ] || continue
+  [ "$_p" = "${BIN_DST}/python3" ] && continue   # 自己上次建的垫片不算真的解释器
+  [ -f "$_p" ] || [ ! -f "${_p}.exe" ] || _p="${_p}.exe"
+  _real_py="$_p"; break
+done
+command -v python3 >/dev/null 2>&1 || [ -n "$_real_py" ] \
+  || die "找不到 python3（插件的命令行工具需要它），请先装 Python 3.9 或更新版本。"
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null \
+  || "${_real_py:-python}" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' \
+  || die "python3 版本太旧（需要 3.9 或更新）。"
 HERDR_INSTALL_URL="https://releases.herdr.dev/app/install.sh"
+if [ "$IS_WIN" = 1 ]; then
+  HERDR_INSTALL_URL="https://releases.herdr.dev/app/install.ps1"
+  # Windows 版官方装在 %LOCALAPPDATA%\Programs 下；WIN_LOCALAPPDATA 是它对应的 POSIX 路径
+  WIN_LOCALAPPDATA="$(cygpath -u "${LOCALAPPDATA:-}" 2>/dev/null || printf '%s' "${LOCALAPPDATA:-}")"
+  WIN_BIN_DST="$(cygpath -m "$BIN_DST" 2>/dev/null || printf '%s' "$BIN_DST")"
+  [ -n "$_real_py" ] || die "找不到 python3（插件的命令行工具需要它），请先装 Python 3.9 或更新版本。"
+  # .cmd 包装里要写死 python 的绝对路径，cmd 不一定认 PATH 里的 python
+  WIN_PY="$(cygpath -m "$_real_py" 2>/dev/null || printf '%s' "$_real_py")"
+  # 垫片：Git Bash 里叫 python3、cmd 里叫 python3.cmd，两个都指向真的解释器，并统一 UTF-8 输出
+  mkdir -p "$BIN_DST"
+  printf '#!/bin/sh\nexport PYTHONIOENCODING=utf-8\nexport PYTHONUTF8=1\nexec "%s" "$@"\n' "$_real_py" > "${BIN_DST}/python3"
+  chmod +x "${BIN_DST}/python3"
+  printf '@echo off\r\nset PYTHONIOENCODING=utf-8\r\nset PYTHONUTF8=1\r\n"%s" %%*\r\n' "$WIN_PY" > "${BIN_DST}/python3.cmd"
+  export PATH="${BIN_DST}:${PATH}"
+fi
 # hc 是 Herdr 自带的命令，装在 ~/.local/bin；这个目录不在 PATH 里也能继续，最后会提示怎么加
-has_hc() { command -v hc >/dev/null 2>&1 || [ -x "${BIN_DST}/hc" ]; }
+has_hc() {
+  command -v hc >/dev/null 2>&1 && return 0
+  [ -x "${BIN_DST}/hc" ] && return 0
+  if [ "$IS_WIN" = 1 ] && [ -x "${WIN_LOCALAPPDATA}/Programs/herdr-core/hc.exe" ]; then return 0; fi
+  return 1
+}
 herdr_app_path() {
   local p
+  if [ "$IS_WIN" = 1 ]; then
+    p="${WIN_LOCALAPPDATA}/Programs/herdr-app/herdr-app.exe"
+    [ -f "$p" ] && { printf '%s' "$p"; return 0; }
+    return 0
+  fi
   # HERDR_QQ_APP_DIRS 仅测试用（只认这一个目录）：在假 HOME 里测试时不让它看到真机 /Applications 里的 Herdr
   if [ -n "${HERDR_QQ_APP_DIRS:-}" ]; then set -- "$HERDR_QQ_APP_DIRS"; else set -- "${HOME}/Applications" /Applications; fi
   for p in "$@"; do
@@ -731,6 +773,16 @@ herdr_app_path() {
     [ -d "$p" ] && { printf '%s' "$p"; return 0; }
   done
   return 0
+}
+# 打开应用：macOS 用 open，Windows 用 PowerShell 的 Start-Process
+open_app() {
+  local target="$1"
+  [ -n "$target" ] || return 0
+  if [ "$IS_WIN" = 1 ]; then
+    powershell -NoProfile -Command "Start-Process -FilePath '$(cygpath -w "$target" 2>/dev/null || printf '%s' "$target")'" >/dev/null 2>&1 || true
+  else
+    open "$target" >/dev/null 2>&1 || true
+  fi
 }
 # 没装 Herdr：问一句，用官方命令装最新版；装好（或早就装了但没打开过）就打开一次，等配置目录和 hc 出现
 # 官方安装脚本把 Herdr.app 放进 ~/Applications、herdr-app / herdr-core / hc 放进 ~/.local/bin，不用 sudo
@@ -740,6 +792,11 @@ ensure_herdr() {
   if [ -z "$app" ] && ! command -v herdr-app >/dev/null 2>&1 && [ ! -x "${BIN_DST}/herdr-app" ]; then
     say "== 安装 Herdr =="
     say "没找到 Herdr（本插件是装在 Herdr 里的）。可以帮你装官方最新版："
+    if [ "$IS_WIN" = 1 ]; then
+      say "  官方命令：powershell -c \"irm ${HERDR_INSTALL_URL} | iex\""
+      say "  装到 %LOCALAPPDATA%\\Programs\\herdr-app，命令放在 %LOCALAPPDATA%\\Programs\\herdr-core，不需要管理员密码。"
+      die "Windows 上不自动装 Herdr。先自己跑上面的官方命令装好、打开一次，再运行本脚本。"
+    fi
     say "  官方命令：curl -fsSL ${HERDR_INSTALL_URL} | sh"
     say "  装到 ~/Applications/Herdr.app，命令放在 ~/.local/bin，不需要管理员密码。"
     a="$(ask '要帮你装 Herdr 吗？[Y/n]' y)"
@@ -755,7 +812,13 @@ ensure_herdr() {
     app="$(herdr_app_path)"
   fi
   say "正在打开 Herdr，等它第一次启动生成配置（最多等 ${limit} 秒）..."
-  if [ -n "$app" ]; then open "$app" >/dev/null 2>&1 || true; else open -a Herdr >/dev/null 2>&1 || true; fi
+  if [ -n "$app" ]; then
+    open_app "$app"
+  elif [ "$IS_WIN" = 1 ]; then
+    powershell -NoProfile -Command "Start-Process -FilePath 'herdr-app'" >/dev/null 2>&1 || true
+  else
+    open -a Herdr >/dev/null 2>&1 || true
+  fi
   while [ ! -d "$HERDR_DIR" ] || ! has_hc; do
     if [ "$waited" -ge "$limit" ]; then
       die "等了 ${limit} 秒还没看到 ${HERDR_DIR} 和 hc 命令。请手动打开一次 Herdr，等窗口出来后再运行本脚本。"
@@ -770,13 +833,25 @@ if [ ! -d "$HERDR_DIR" ] || ! has_hc; then ensure_herdr; fi
 write_pointer
 # 界面汉化插件（zh-*）是照 Herdr 0.1.18 自带插件改的；版本不一样不拦，只提醒
 HERDR_TESTED="0.1.18"
-_ha="$(command -v herdr-app 2>/dev/null || true)"; [ -n "$_ha" ] || { [ -x "${BIN_DST}/herdr-app" ] && _ha="${BIN_DST}/herdr-app"; }
+_ha="$(command -v herdr-app 2>/dev/null || true)"
+if [ -z "$_ha" ]; then
+  if [ -x "${BIN_DST}/herdr-app" ]; then _ha="${BIN_DST}/herdr-app"; fi
+  if [ -z "$_ha" ] && [ "$IS_WIN" = 1 ] && [ -x "${WIN_LOCALAPPDATA}/Programs/herdr-app/herdr-app.exe" ]; then
+    _ha="${WIN_LOCALAPPDATA}/Programs/herdr-app/herdr-app.exe"
+  fi
+fi
 HERDR_VER="$([ -n "$_ha" ] && "$_ha" --version 2>/dev/null | awk '{print $NF}' || true)"
 if [ -n "$HERDR_VER" ] && [ "$HERDR_VER" != "$HERDR_TESTED" ]; then
   warn "你的 Herdr 是 ${HERDR_VER}，本插件是照 ${HERDR_TESTED} 做的：大部分功能照常，个别汉化过的标签栏、面板可能对不上或显示英文。遇到了请回报 Issue。"
 fi
 command -v ffmpeg >/dev/null 2>&1 || say "（提示：没装 ffmpeg，聊天窗里的视频不会显示缩略图，其他功能不受影响）"
-[ -d "/Applications/Google Chrome.app" ] || say "（提示：没装 Google Chrome，抽屉里的网页预览和贴边小窗用不了，其他功能不受影响）"
+if [ "$IS_WIN" = 1 ]; then
+  if [ ! -f "/c/Program Files/Google/Chrome/Application/chrome.exe" ] && [ ! -f "/c/Program Files (x86)/Google/Chrome/Application/chrome.exe" ] && [ ! -f "${WIN_LOCALAPPDATA}/Google/Chrome/Application/chrome.exe" ]; then
+    say "（提示：没装 Google Chrome，抽屉里的网页预览和贴边小窗用不了，其他功能不受影响）"
+  fi
+else
+  [ -d "/Applications/Google Chrome.app" ] || say "（提示：没装 Google Chrome，抽屉里的网页预览和贴边小窗用不了，其他功能不受影响）"
+fi
 if ! command -v zstd >/dev/null 2>&1 \
    && ! python3 -c 'from compression import zstd' >/dev/null 2>&1 \
    && ! python3 -c 'import zstandard' >/dev/null 2>&1; then
@@ -1201,6 +1276,17 @@ for src in "${REPO}"/bin/*; do
   chmod +x "$dst"
   record "$dst"
   say "  命令 ${name}"
+  # Windows 上 cmd.exe 只认带扩展名的文件：再放一个 .cmd 包装，AI 在 cmd 里也能调这些命令
+  if [ "$IS_WIN" = 1 ]; then
+    wrap="${BIN_DST}/${name}.cmd"
+    if head -1 "$src" | grep -q "python"; then
+      printf '@echo off\r\nset PYTHONIOENCODING=utf-8\r\nset PYTHONUTF8=1\r\n"%s" "%s" %%*\r\n' "$WIN_PY" "$(cygpath -m "$dst")" > "$wrap"
+    else
+      printf '@echo off\r\n"%s" "%s" %%*\r\n' "$(cygpath -m "$(command -v bash)")" "$(cygpath -m "$dst")" > "$wrap"
+    fi
+    record "$wrap"
+    say "  命令 ${name}.cmd"
+  fi
 done
 
 # Skill：装到 Claude Code 的 skills 目录（总控、子对话、Gemini 子对话、QQ 好友管理、参谋智囊团的三个视角），__CALLNAME__ / __HOME__ / __DATA__（数据文件夹）安装时替换
@@ -1333,7 +1419,8 @@ if [ "$USES_CC" = 1 ]; then
       case "$a" in y|Y|yes) WANT_PLUGIN=1 ;; *) say "  跳过进度条插件。" ;; esac
     fi
   fi
-  if [ "$HAS_CLAUDE" = 1 ] && [ "$WANT_HOOKS" = 1 ]; then
+  # Windows 上不接「重启后自动接回」：那段是 macOS 登录 shell（zshrc / bash_profile）的约定
+  if [ "$HAS_CLAUDE" = 1 ] && [ "$WANT_HOOKS" = 1 ] && [ "$IS_WIN" != 1 ]; then
     RC_FILES=("${ZDOTDIR:-$HOME}/.zshrc")
     if [ "$(basename "${SHELL:-}")" = bash ]; then
       # macOS 上 Herdr 开的 bash 是登录 shell：只读 .bash_profile、.bash_login、.profile 里先找到的那个，不读 .bashrc
@@ -1359,7 +1446,12 @@ if [ "$USES_CC" = 1 ]; then
   if [ "$WANT_HOOKS" = 1 ] || [ "$WANT_PLUGIN" = 1 ]; then
     mkdir -p "$CC_DIR"
     for p in "${FOUND[@]}"; do
-      sl='"$HOME/.local/bin/herdr-statusline"'; hk='"$HOME/.local/bin/herdr-session-label"'; pl=()
+      if [ "$IS_WIN" = 1 ]; then
+        # Windows 上 Claude Code 用 cmd 跑状态栏/钩子：指向 .cmd 包装（里面写死了 python 的绝对路径）
+        sl="\"${WIN_BIN_DST}/herdr-statusline.cmd\""; hk="\"${WIN_BIN_DST}/herdr-session-label.cmd\""; pl=()
+      else
+        sl='"$HOME/.local/bin/herdr-statusline"'; hk='"$HOME/.local/bin/herdr-session-label"'; pl=()
+      fi
       [ "$WANT_HOOKS" = 1 ] || { sl=-; hk=-; }
       case "$p" in
         claude) d="$CC_DIR"; r="$CC_REC"; [ "$WANT_PLUGIN" = 1 ] && pl=(--plugin-dir "$PLUGIN_DST") ;;
@@ -1503,8 +1595,14 @@ fi
 switch_layout() {  # switch_layout <布局名>
   local name="$1" ha=""
   ha="$(command -v herdr-app 2>/dev/null || true)"
-  [ -n "$ha" ] || { [ -x "${BIN_DST}/herdr-app" ] && ha="${BIN_DST}/herdr-app"; }
-  if [ -S "${HERDR_DIR}/herdr-app.sock" ] && [ -n "$ha" ]; then
+  if [ -z "$ha" ]; then
+    if [ -x "${BIN_DST}/herdr-app" ]; then ha="${BIN_DST}/herdr-app"; fi
+    if [ -z "$ha" ] && [ "$IS_WIN" = 1 ] && [ -x "${WIN_LOCALAPPDATA}/Programs/herdr-app/herdr-app.exe" ]; then
+      ha="${WIN_LOCALAPPDATA}/Programs/herdr-app/herdr-app.exe"
+    fi
+  fi
+  # Windows 上 herdr-app.sock 不是真正的 unix socket，-S 判不出来；Herdr 开着就试一次，失败再写 shared.json
+  if { [ -S "${HERDR_DIR}/herdr-app.sock" ] || [ "$IS_WIN" = 1 ]; } && [ -n "$ha" ]; then
     if "$ha" do layout.switch "{\"name\":\"${name}\"}" >/dev/null 2>&1; then
       say "  已切到「${name}」布局"; return 0
     fi

@@ -9,7 +9,7 @@ import { exec, home, focused, terminals, theme, notify, run, layout, nextCommand
 // 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
 let DATA = `${home()}/.claude/herdr-quota`;
 const DATA_READY = readTextFile(`${home()}/.config/herdr-app/hualun-qq2007.json`).then((x) => {
-  try { let d = JSON.parse(x || "{}").dataDir; if (typeof d === "string" && d.startsWith("~/")) d = home() + d.slice(1); if (typeof d === "string" && d.startsWith("/")) DATA = d.replace(/\/+$/, "") || "/"; } catch {}
+  try { let d = JSON.parse(x || "{}").dataDir; if (typeof d === "string" && d.startsWith("~/")) d = home() + d.slice(1); if (typeof d === "string" && (d.startsWith("/") || /^[A-Za-z]:[\\/]/.test(d))) DATA = d.replace(/[\/]+$/, "") || d; } catch {}
   return DATA;
 }).catch(() => DATA);
 const dread = (rel) => DATA_READY.then((d) => readTextFile(`${d}/${rel}`));

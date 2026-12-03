@@ -4,6 +4,8 @@
 
 > 作者：花伦 · 免费公开源码 · **可以二改，禁止商用**（[PolyForm Noncommercial 1.0.0](LICENSE)）
 >
+> Windows 适配由 RinKokawa 协助维护。
+>
 > 非官方怀旧项目，与腾讯、QQ、Herdr 无隶属、授权或背书关系。详见 [NOTICE.md](NOTICE.md)。
 
 把 [Herdr](https://herdr.dev) 变成一个 2007 年风格的 QQ：你的每个 AI Agent 都是一个好友，有头像、人设和个性签名，能单聊、拉群、开子对话、互相派活，还能抖动窗口催进度。
@@ -38,6 +40,7 @@
 ## 要求
 
 - **Apple 芯片（M1 及以后）的 Mac**：Herdr 的 macOS 版只支持 Apple 芯片，Intel Mac 装不了
+- **或 Windows（已在 Windows 10 实测）**：先装好 Windows 版 Herdr 并打开一次，再装 Git for Windows 和 Python 3，在 Git Bash 里运行 `bash install.sh`；验收范围和没测到的地方见 [docs/WINDOWS-ACCEPTANCE.md](docs/WINDOWS-ACCEPTANCE.md)
 - Herdr：没装也行，安装脚本会问一句，帮你用官方命令装最新版并打开一次
 - 一个 AI Agent 命令行：Claude Code、DeepSeek（借 Claude Code 外壳）、Gemini（agy）、Codex、Pi 或 Ollama（本地模型要先 `ollama pull` 一个模型）
   - 没装的，安装脚本会列出来让你勾，勾哪个装哪个（都装在你自己的用户目录，不要管理员密码）；登录、填 Key 由你自己来。Ollama 不帮装，自己装好、下了模型，安装脚本会自动接上

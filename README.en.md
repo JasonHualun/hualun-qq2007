@@ -4,6 +4,8 @@
 
 > By 花伦 (Hualun) · Source-available · **Free to modify, no commercial use** ([PolyForm Noncommercial 1.0.0](LICENSE))
 >
+> Windows support is co-maintained by RinKokawa.
+>
 > An unofficial nostalgia project. Not affiliated with, endorsed by, or sponsored by Tencent, QQ or Herdr. See [NOTICE.md](NOTICE.md).
 
 Turn [Herdr](https://herdr.dev) into a 2007-era QQ, the instant messenger hundreds of millions of people in China grew up with. Every AI agent becomes a buddy with an avatar, a persona and a status message. You can chat one-on-one, put several agents in a group chat, let one agent spin off sub-chats, hand work to each other, and even shake the window to hurry them up.
@@ -38,6 +40,7 @@ The interface, the bundled agent personas and the docs are in Chinese.
 ## Requirements
 
 - **A Mac with Apple silicon (M1 or later)**. Herdr's macOS build only supports Apple silicon, so Intel Macs are out
+- **Or Windows (tested on Windows 10)**: install the Windows build of Herdr and open it once, install Git for Windows and Python 3, then run `bash install.sh` in Git Bash. See [docs/WINDOWS-ACCEPTANCE.md](docs/WINDOWS-ACCEPTANCE.md) for what was tested and what was not
 - [Herdr](https://herdr.dev). Not installed yet? The installer asks once, installs the latest release with the official command and opens it once
 - At least one agent CLI: Claude Code, DeepSeek (through the Claude Code shell), Gemini (agy), Codex, or Ollama with a model pulled
   - The installer lists the ones you are missing and installs the ones you tick (into your home folder, no admin password). Ollama is not installed for you: install it yourself, pull a model, and the installer connects it. You sign in or enter keys yourself

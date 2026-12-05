@@ -457,7 +457,7 @@ export default class Chat extends View {
         this.note = hit.msgs.length ? "" : "还没有聊天记录。";
         this.publishFiles(addr, hit.msgs);
         const pendingLen = (this.pendingByAddr.get(addr) || []).length;
-        if (hit.msgs.length || pendingLen) cx.timer.after(40, () => this.scroll.scroll_to_item(this.msgs.length + pendingLen));
+        if (hit.msgs.length || pendingLen) this.pinBottom(cx);
       } else {
         this.msgs = [];
         this.stamp = "";
@@ -670,10 +670,7 @@ export default class Chat extends View {
         this.publishFiles(key, msgs);
         this.cache.set(key, { stamp, title: this.title, agentLabel: this.agentLabel, msgs, activity: this.activity });
         if (stick && (grew || force) && msgs.length) {
-          const pinBottom = () => this.scroll.scroll_to_item(this.msgs.length);
-          pinBottom();
-          cx.timer.after(60, () => pinBottom());
-          cx.timer.after(220, () => pinBottom());
+          this.pinBottom(cx);
         }
       } catch {
         if (myReq === this.reqId && !this.msgs.length) this.note = "暂时读不到群聊记录。";
@@ -926,7 +923,45 @@ export default class Chat extends View {
       .trim();
   }
 
-  // 把 AI 消息拆成普通文本段和代码块段，让每个代码块自带右上角「📋 复制」按钮！
+  // 将长普通文本按空行/换行拆成多个短块，避免单个直接子元素或 TextView 高度超过 ~1000px 触发 GPUI scroll_to_item 漏算偏移
+  splitMdChunks(text, maxLen = 380) {
+    if (!text) return [];
+    const s = String(text).trim();
+    if (s.length <= maxLen) return [s];
+    const rawParas = s.split(/\n{2,}/);
+    const pieces = [];
+    for (const para of rawParas) {
+      if (para.length <= maxLen) { pieces.push(para); continue; }
+      const lines = para.split("\n");
+      let cur = "";
+      for (const ln of lines) {
+        if (ln.length > maxLen) {
+          if (cur) { pieces.push(cur); cur = ""; }
+          for (let p = 0; p < ln.length; p += maxLen) pieces.push(ln.slice(p, p + maxLen));
+        } else if (cur && cur.length + 1 + ln.length > maxLen) {
+          pieces.push(cur);
+          cur = ln;
+        } else {
+          cur = cur ? `${cur}\n${ln}` : ln;
+        }
+      }
+      if (cur) pieces.push(cur);
+    }
+    const out = [];
+    let buf = "";
+    for (const p of pieces) {
+      if (buf && buf.length + 2 + p.length > maxLen) {
+        out.push(buf);
+        buf = p;
+      } else {
+        buf = buf ? `${buf}\n\n${p}` : p;
+      }
+    }
+    if (buf) out.push(buf);
+    return out;
+  }
+
+  // 把 AI 消息拆成普通文本段和代码块段，让每个代码块自带右上角「📋 复制」按钮；长文本按段拆短块防止滚动偏移漏算
   splitParts(text) {
     if (!text) return [];
     const parts = [];
@@ -935,14 +970,14 @@ export default class Chat extends View {
     while ((m = re.exec(text)) !== null) {
       if (m.index > last) {
         const pre = text.slice(last, m.index).trim();
-        if (pre) parts.push({ type: "md", text: pre });
+        for (const chunk of this.splitMdChunks(pre)) parts.push({ type: "md", text: chunk });
       }
       parts.push({ type: "code", lang: (m[1] || "text").trim(), code: m[2].replace(/\n$/, "") });
       last = re.lastIndex;
     }
     if (last < text.length) {
       const tail = text.slice(last).trim();
-      if (tail) parts.push({ type: "md", text: tail });
+      for (const chunk of this.splitMdChunks(tail)) parts.push({ type: "md", text: chunk });
     }
     return parts;
   }
@@ -961,16 +996,17 @@ export default class Chat extends View {
   }
 
   pinBottom(cx) {
-    const scrollNow = () => {
-      const addr = this.shown || this.addr;
-      const pending = this.pendingByAddr.get(addr) || [];
-      const extra = this.working && !pending.length && this.msgs[this.msgs.length - 1]?.who === "me" ? 1 : 0;
-      const total = this.msgs.length + pending.length + extra;
-      if (total > 0) this.scroll.scroll_to_item(total);
+    const scrollNow = (onlyIfAway) => {
+      if (onlyIfAway && this.isNearBottom()) return;
+      const idx = this.lastSentinelIdx ?? -1;
+      if (idx > 0) {
+        this.scroll.scroll_to_item(idx);
+        cx.notify();
+      }
     };
-    scrollNow();
-    cx.timer.after(60, () => scrollNow());
-    cx.timer.after(220, () => scrollNow());
+    cx.timer.after(30, () => scrollNow(false));
+    cx.timer.after(120, () => scrollNow(true));
+    cx.timer.after(260, () => scrollNow(true));
   }
 
   // 严格按会话隔离去重：结合尾部指纹对齐（兼容 30 轮满窗滑动），仅在真实历史新增用户消息中一对一消退乐观条目。
@@ -1633,7 +1669,7 @@ export default class Chat extends View {
     if (k < 0) k = hits.length - 1;
     else if (dir) k = (k + dir + hits.length) % hits.length;
     this.findCur = hits[k];
-    this.scroll.scroll_to_item(this.findCur);
+    this.scroll.scroll_to_item(this.msgChildIdx?.[this.findCur] ?? this.findCur);
     cx.notify();
   }
   toggleFind(cx, open = !this.findOpen) {
@@ -1652,7 +1688,7 @@ export default class Chat extends View {
     // 字色/加粗变了就换个 id，让文字控件按新样式重建（不换 id 它会沿用旧颜色）
     const sk = `${txtColor}${this.bold ? "b" : ""}`;
     // 默认字体没有粗体，**加粗** 不显示；指定苹方后粗体才出来
-    const hist = v_flex().id("chat-hist").font_family("PingFang SC").flex_1().min_h(0).mx(8).mt(6).px(16).py(12).gap(12)
+    const hist = v_flex().id("chat-hist").font_family("PingFang SC").flex_1().min_h(0).mx(8).mt(6).px(16).py(12)
       .bg(pal.msgBg).border_1().border_color(pal.border).overflow_y_scrollbar().track_scroll(this.scroll);
     const dotStr = ".".repeat(this.dots + 1);
     const lastIdx = this.msgs.length - 1;
@@ -1666,8 +1702,24 @@ export default class Chat extends View {
     const pending = this.pendingByAddr.get(curAddr) || [];
     const btw = !grp?.parent ? this.btwByAddr.get(curAddr) : null;
     const hasAny = this.msgs.length > 0 || pending.length > 0 || Boolean(btw);
-    const body = hasAny
-      ? hist.children([...this.msgs.map((m, i) => {
+    this.msgChildIdx = [];
+    let body;
+    if (hasAny) {
+      const histItems = [];
+      const renderAiPart = (pt, i, j, fc) => pt.type === "code"
+        ? v_flex().rounded(5).border_1().border_color(pal.codeBorder).bg(pal.codeBg).overflow_hidden()
+            .child(h_flex().px(10).h(26).items_center().justify_between().bg(pal.codeHead).border_b(1).border_color(pal.codeBorder)
+              .child(div().text_size(11).text_color(pal.headSub).child(pt.lang || "code"))
+              .child(div().id(`cp-${i}-${j}`).px(8).h(19).flex().items_center().rounded(3).cursor_pointer()
+                .border_1().border_color(pal.btnBorder).bg(pal.msgBg).text_size(11).font_semibold().text_color(pal.btnText)
+                .hover((s) => s.bg(pal.primary).text_color("#ffffff"))
+                .on_click(() => this.copyText(pt.code, "已复制到剪贴板"))
+                .child("📋 复制")))
+            .child(div().px(10).py(8).text_size(Math.max(11.5, this.size - 0.5)).text_color(pal.text)
+              .child(withFind(TextView.markdown(`cc-${sk}-${this.shown || "c"}-${i}-${j}`, pt.code).text_color(pal.text).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)), pt.code, fq, fc)))
+        : ((mk) => withFind(withMarks(TextView.markdown(`cm-${sk}-${this.shown || "c"}-${i}-${j}`, mk.text).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(true).on_link_click((url, cx) => this.openLink(cx, url)), mk.ranges), mk.text, fq, fc))(markU(pt.text));
+
+      this.msgs.forEach((m, i) => {
         const isLiveAi = !grp?.parent && this.working && i === lastIdx && m.who === "ai";
         const aiDisplay = m.who === "ai" && m.text ? this.stripMediaPaths(m.text, m.media, false) : "";
         const parts = m.who === "ai" && aiDisplay ? this.splitParts(aiDisplay) : [];
@@ -1679,9 +1731,15 @@ export default class Chat extends View {
         const isRecalled = !isGroupView && m.who === "me" && this.recalledKeys.has(`${curAddr}\u0000${meSig(m)}`);
         const canRecall = !isGroupView && m.who === "me" && !m.relay && i === lastMeIdx && pending.length === 0;
         const meDisplay = m.who === "me" ? this.stripMediaPaths(m.text, m.media, true) : "";
+        const meChunks = m.who === "me" && meDisplay ? this.splitMdChunks(meDisplay) : [];
         const fc = i === this.findCur ? "#ff9e3d" : "#ffd9a8";
-        return v_flex().gap(3)
-          .when(Boolean(fq) && i === this.findCur, (el) => el.bg("#ffcf6630").rounded(4))
+        const isFindHit = Boolean(fq) && i === this.findCur;
+
+        this.msgChildIdx[i] = histItems.length;
+        // 消息首块（标题 + 首段正文），后续分段拍平成独立直接子元素，保证任意单项高度远小于 1000px
+        let headEl = v_flex().gap(3)
+          .when(i > 0, (el) => el.mt(12))
+          .when(isFindHit, (el) => el.bg("#ffcf6630").rounded(4))
           .when(isGroupView && i > 0, (el) => el.pt(8).border_t(1).border_color(pal.dark ? pal.border : "#e6f0fa"))
           .child(h_flex().gap(6).items_center()
             .when(isGroupView && Boolean(m.badge), (el) => el.child(div().px(5).h(16).flex().items_center().rounded(3)
@@ -1696,23 +1754,33 @@ export default class Chat extends View {
           .when(isLiveAi, (el) => el.child(h_flex().gap(6).items_center().text_size(11.5)
             .child(div().font_semibold().text_color(skc("#2475c9")).child(`正在输入中${dotStr}`))
             .child(div().text_color(skc("#6f8aa4")).child(`（正在${this.activity || "思考回复"}${m.tools > 0 ? ` · 已用 ${m.tools} 次工具` : ""}）`))))
-          .when(!isLiveAi && m.who === "ai" && m.tools > 0, (el) => el.child(div().text_size(11).text_color("#7d93a8").child(`用了 ${m.tools} 次工具`)))
-          .when(m.who === "me" && Boolean(meDisplay), (el) => el.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
-            .child(withFind(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}`, meDisplay).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)), meDisplay, fq, fc))))
-          .when(m.who === "ai" && parts.length > 0, (el) => el.child(v_flex().pl(14).gap(6).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
-            .children(parts.map((pt, j) => pt.type === "code"
-              ? v_flex().rounded(5).border_1().border_color(pal.codeBorder).bg(pal.codeBg).overflow_hidden()
-                  .child(h_flex().px(10).h(26).items_center().justify_between().bg(pal.codeHead).border_b(1).border_color(pal.codeBorder)
-                    .child(div().text_size(11).text_color(pal.headSub).child(pt.lang || "code"))
-                    .child(div().id(`cp-${i}-${j}`).px(8).h(19).flex().items_center().rounded(3).cursor_pointer()
-                      .border_1().border_color(pal.btnBorder).bg(pal.msgBg).text_size(11).font_semibold().text_color(pal.btnText)
-                      .hover((s) => s.bg(pal.primary).text_color("#ffffff"))
-                      .on_click(() => this.copyText(pt.code, "已复制到剪贴板"))
-                      .child("📋 复制")))
-                  .child(div().px(10).py(8).text_size(Math.max(11.5, this.size - 0.5)).text_color(pal.text)
-                    .child(withFind(TextView.markdown(`cc-${sk}-${this.shown || "c"}-${i}-${j}`, pt.code).text_color(pal.text).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)), pt.code, fq, fc)))
-              : ((mk) => withFind(withMarks(TextView.markdown(`cm-${sk}-${this.shown || "c"}-${i}-${j}`, mk.text).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(true).on_link_click((url, cx) => this.openLink(cx, url)), mk.ranges), mk.text, fq, fc))(markU(pt.text))))))
-          .when(m.who === "ai" && docPaths(m.text).length > 0, (el) => el.child(h_flex().pl(14).pt(4).gap(6).flex_wrap()
+          .when(!isLiveAi && m.who === "ai" && m.tools > 0, (el) => el.child(div().text_size(11).text_color("#7d93a8").child(`用了 ${m.tools} 次工具`)));
+
+        if (m.who === "me" && meChunks.length > 0) {
+          headEl = headEl.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
+            .child(withFind(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}-0`, meChunks[0]).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)), meChunks[0], fq, fc)));
+        } else if (m.who === "ai" && parts.length > 0) {
+          headEl = headEl.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
+            .child(renderAiPart(parts[0], i, 0, fc)));
+        }
+        histItems.push(headEl);
+
+        if (m.who === "me" && meChunks.length > 1) {
+          for (let j = 1; j < meChunks.length; j++) {
+            histItems.push(div().mt(6).pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
+              .when(isFindHit, (el) => el.bg("#ffcf6630").rounded(4))
+              .child(withFind(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}-${j}`, meChunks[j]).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)), meChunks[j], fq, fc)));
+          }
+        }
+        if (m.who === "ai" && parts.length > 1) {
+          for (let j = 1; j < parts.length; j++) {
+            histItems.push(div().mt(6).pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
+              .when(isFindHit, (el) => el.bg("#ffcf6630").rounded(4))
+              .child(renderAiPart(parts[j], i, j, fc)));
+          }
+        }
+        if (m.who === "ai" && docPaths(m.text).length > 0) {
+          histItems.push(h_flex().pl(14).pt(6).gap(6).flex_wrap()
             .children(docPaths(m.text).map((p, j) => div().id(`doc-${this.shown || "c"}-${i}-${j}`).px(8).h(24).flex().items_center().rounded(4).cursor_pointer()
               .border_1().border_color(skc("#7aaed8")).bg(skc("#e6f2ff")).text_size(11.5).font_semibold().text_color(skc("#175599"))
               .hover((s) => s.bg(skc("#dbeeff"))).tooltip(`在右侧面板「批注」里打开：${p}`)
@@ -1721,8 +1789,10 @@ export default class Chat extends View {
                 run("layout.select", { stack: "panel-body", child: "drawer" });
                 run("layout.show", { id: "panel" });
               })
-              .child(`📝 ${p.split("/").pop()} · 批注`)))))
-          .when((m.media?.length ?? 0) > 0, (el) => el.child(h_flex().pl(14).pt(4).gap(8).flex_wrap()
+              .child(`📝 ${p.split("/").pop()} · 批注`))));
+        }
+        if ((m.media?.length ?? 0) > 0) {
+          histItems.push(h_flex().pl(14).pt(6).gap(8).flex_wrap()
             .children(m.media.map((med, j) => med.kind === "video"
               ? v_flex().id(`med-${this.shown || "c"}-${i}-${j}`).w(184).rounded(6).overflow_hidden()
                   .border_1().border_color(skc("#7aaed8")).bg("#0f172a").cursor_pointer()
@@ -1761,68 +1831,71 @@ export default class Chat extends View {
                     .tooltip(`点击查看原图：${med.name}`)
                     .on_click(() => exec("open", [med.file]).catch(() => {}))
                     .when(Boolean(med.thumb), (b) => b.child(image(med.thumb).h(128)))
-                    .when(!med.thumb, (b) => b.child(div().px(8).py(6).text_size(11.5).text_color(skc("#14365a")).child(`🖼 ${med.name}`)))))));
-      }),
-        // 群聊模式有成员正在发言时，或单聊刚发完消息 AI 还没产生条目时，显示实时动态提示
-        ...(grp?.parent && this.working && this.activity
-          ? [h_flex().pt(2).gap(6).items_center().text_size(11.5)
-              .child(div().font_semibold().text_color(skc("#2475c9")).child(`${this.activity}${dotStr}`))]
-          : (!grp?.parent && this.working && !pending.length && this.msgs[lastIdx]?.who === "me"
-            ? [v_flex().gap(3)
-                .child(div().text_size(12.5).font_semibold().text_color(skc("#0b5cb8")).child(`${this.agentLabel || "AI"}（${this.title}）`))
-                .child(h_flex().gap(6).items_center().text_size(11.5)
-                  .child(div().font_semibold().text_color(skc("#2475c9")).child(`正在输入中${dotStr}`))
-                  .child(div().text_color(skc("#6f8aa4")).child(`（正在${this.activity || "思考回复"}）`)))]
-            : [])),
-        ...(!grp?.parent && this.bgNote
-          ? [div().pt(2).text_size(11.5).text_color("#8a5a00").child(`⏳ ${this.bgNote}`)]
-          : []),
-        // 乐观上屏的待确认消息（按会话隔离：AI 干活中显示「排队中…」，失败标红并可重试/移除）
-        ...pending.map((pm) => {
-          const isFailed = pm.status === "failed";
-          const isWaiting = pm.status === "waiting";
-          const cardWait = isWaiting && pm.cardWait;
-          const statusLabel = isFailed
-            ? "发送失败"
-            : cardWait
-              ? "⚡ 先完成上面的拍板卡，拍完自动发"
-              : isWaiting
-              ? "排队中（等当前任务完自动发）"
-              : pm.status === "sending"
-                ? "发送中…"
-                : "已发送，等待处理…";
-          return v_flex().gap(4).opacity(isFailed ? 1 : 0.88)
-            .child(h_flex().gap(8).items_center()
-              .child(div().text_size(12.5).font_semibold().text_color(isFailed ? "#c9382e" : pal.meColor).child(`${CALL} ${pm.t}`))
-              .child(div().text_size(11).text_color(isFailed ? "#c9382e" : cardWait ? "#b45309" : "#7d93a8").when(cardWait, (e) => e.font_semibold()).child(statusLabel))
-              .when(isWaiting && !cardWait, (el) => el.child(div().id(`pm-rush-${pm.id}`).px(6).h(17).flex().items_center().rounded(3).cursor_pointer()
-                .border_1().border_color(skc("#4b8bc5")).bg(skc("#f3f9ff")).text_size(10.5).text_color(skc("#175599"))
-                .hover((s) => s.bg(skc("#2475c9")).text_color("#ffffff"))
-                .tooltip("不等当前任务完成，立刻发给 AI 插话")
-                .on_click((_e, cx) => this.dispatchPending(cx, pm, true)).child("插队发")))
-              .when(!isFailed, (el) => el.child(div().id(`pm-recall-${pm.id}`).px(5).h(17).flex().items_center().rounded(3).cursor_pointer()
-                .text_size(10.5).text_color(skc("#6f8aa4")).hover((s) => s.bg(skc("#eef5fc")).text_color(skc("#175599")))
-                .tooltip(isWaiting ? "从排队撤回并放回输入框（不打断当前任务）" : "打断并撤回放回输入框")
-                .on_click((_e, cx) => this.recallPending(cx, curAddr, pm)).child("撤回")))
-              .when(isFailed, (el) => el
-                .child(div().id(`pm-retry-${pm.id}`).px(6).h(18).flex().items_center().rounded(3).cursor_pointer()
-                  .border_1().border_color("#c9382e").bg("#fff5f5").text_size(10.5).text_color("#c9382e")
-                  .hover((s) => s.bg("#c9382e").text_color("#ffffff"))
-                  .on_click((_e, cx) => this.dispatchPending(cx, pm, true)).child("重试"))
-                .child(div().id(`pm-drop-${pm.id}`).px(5).h(18).flex().items_center().rounded(3).cursor_pointer()
-                  .text_size(10.5).text_color("#7d93a8").hover((s) => s.bg("#f0f4f8").text_color(skc("#14365a")))
-                  .on_click((_e, cx) => this.dropPending(cx, pm.queueKey || pm.addr, pm.id)).child("移除"))))
-            .when(pm.pics.length > 0, (el) => el.child(h_flex().pl(14).gap(6).flex_wrap()
-              .children(pm.pics.map((pic, j) => div().id(`pm-pic-${pm.id}-${j}`).size(64).rounded(4).overflow_hidden()
-                .border_1().border_color(skc("#9cc3e6")).bg(skc("#f3f8fd")).cursor_pointer().tooltip("点击打开原图")
-                .on_click(() => exec("open", [pic.file]).catch(() => {}))
-                .child(image(pic.thumb).size(64))))))
-            .when(Boolean(pm.displayText), (el) => el.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
-              .child(TextView.markdown(`pm-${sk}-${pm.id}`, pm.displayText).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)))))
-            .when(isFailed && Boolean(pm.error), (el) => el.child(div().id(`pm-err-${pm.id}`).pl(14).text_size(11).text_color("#c9382e")
-              .when(Boolean(pm.errRaw), (d) => d.tooltip(`原始报错：${pm.errRaw}`)).child(pm.error)));
-        }),
-        ...(btw ? [v_flex().gap(4).p(8).rounded(6).bg(pal.dark ? pal.codeBg : "#f4f6f8").border_1().border_color(pal.dark ? pal.codeBorder : "#d5dde6")
+                    .when(!med.thumb, (b) => b.child(div().px(8).py(6).text_size(11.5).text_color(skc("#14365a")).child(`🖼 ${med.name}`))))));
+        }
+      });
+
+      // 群聊模式有成员正在发言时，或单聊刚发完消息 AI 还没产生条目时，显示实时动态提示
+      if (grp?.parent && this.working && this.activity) {
+        histItems.push(h_flex().mt(12).pt(2).gap(6).items_center().text_size(11.5)
+          .child(div().font_semibold().text_color(skc("#2475c9")).child(`${this.activity}${dotStr}`)));
+      } else if (!grp?.parent && this.working && !pending.length && this.msgs[lastIdx]?.who === "me") {
+        histItems.push(v_flex().mt(12).gap(3)
+          .child(div().text_size(12.5).font_semibold().text_color(skc("#0b5cb8")).child(`${this.agentLabel || "AI"}（${this.title}）`))
+          .child(h_flex().gap(6).items_center().text_size(11.5)
+            .child(div().font_semibold().text_color(skc("#2475c9")).child(`正在输入中${dotStr}`))
+            .child(div().text_color(skc("#6f8aa4")).child(`（正在${this.activity || "思考回复"}）`))));
+      }
+      if (!grp?.parent && this.bgNote) {
+        histItems.push(div().mt(12).pt(2).text_size(11.5).text_color("#8a5a00").child(`⏳ ${this.bgNote}`));
+      }
+      // 乐观上屏的待确认消息（按会话隔离：AI 干活中显示「排队中…」，失败标红并可重试/移除）
+      for (const pm of pending) {
+        const isFailed = pm.status === "failed";
+        const isWaiting = pm.status === "waiting";
+        const cardWait = isWaiting && pm.cardWait;
+        const statusLabel = isFailed
+          ? "发送失败"
+          : cardWait
+            ? "⚡ 先完成上面的拍板卡，拍完自动发"
+            : isWaiting
+            ? "排队中（等当前任务完自动发）"
+            : pm.status === "sending"
+              ? "发送中…"
+              : "已发送，等待处理…";
+        histItems.push(v_flex().mt(12).gap(4).opacity(isFailed ? 1 : 0.88)
+          .child(h_flex().gap(8).items_center()
+            .child(div().text_size(12.5).font_semibold().text_color(isFailed ? "#c9382e" : pal.meColor).child(`${CALL} ${pm.t}`))
+            .child(div().text_size(11).text_color(isFailed ? "#c9382e" : cardWait ? "#b45309" : "#7d93a8").when(cardWait, (e) => e.font_semibold()).child(statusLabel))
+            .when(isWaiting && !cardWait, (el) => el.child(div().id(`pm-rush-${pm.id}`).px(6).h(17).flex().items_center().rounded(3).cursor_pointer()
+              .border_1().border_color(skc("#4b8bc5")).bg(skc("#f3f9ff")).text_size(10.5).text_color(skc("#175599"))
+              .hover((s) => s.bg(skc("#2475c9")).text_color("#ffffff"))
+              .tooltip("不等当前任务完成，立刻发给 AI 插话")
+              .on_click((_e, cx) => this.dispatchPending(cx, pm, true)).child("插队发")))
+            .when(!isFailed, (el) => el.child(div().id(`pm-recall-${pm.id}`).px(5).h(17).flex().items_center().rounded(3).cursor_pointer()
+              .text_size(10.5).text_color(skc("#6f8aa4")).hover((s) => s.bg(skc("#eef5fc")).text_color(skc("#175599")))
+              .tooltip(isWaiting ? "从排队撤回并放回输入框（不打断当前任务）" : "打断并撤回放回输入框")
+              .on_click((_e, cx) => this.recallPending(cx, curAddr, pm)).child("撤回")))
+            .when(isFailed, (el) => el
+              .child(div().id(`pm-retry-${pm.id}`).px(6).h(18).flex().items_center().rounded(3).cursor_pointer()
+                .border_1().border_color("#c9382e").bg("#fff5f5").text_size(10.5).text_color("#c9382e")
+                .hover((s) => s.bg("#c9382e").text_color("#ffffff"))
+                .on_click((_e, cx) => this.dispatchPending(cx, pm, true)).child("重试"))
+              .child(div().id(`pm-drop-${pm.id}`).px(5).h(18).flex().items_center().rounded(3).cursor_pointer()
+                .text_size(10.5).text_color("#7d93a8").hover((s) => s.bg("#f0f4f8").text_color(skc("#14365a")))
+                .on_click((_e, cx) => this.dropPending(cx, pm.queueKey || pm.addr, pm.id)).child("移除"))))
+          .when(pm.pics.length > 0, (el) => el.child(h_flex().pl(14).gap(6).flex_wrap()
+            .children(pm.pics.map((pic, j) => div().id(`pm-pic-${pm.id}-${j}`).size(64).rounded(4).overflow_hidden()
+              .border_1().border_color(skc("#9cc3e6")).bg(skc("#f3f8fd")).cursor_pointer().tooltip("点击打开原图")
+              .on_click(() => exec("open", [pic.file]).catch(() => {}))
+              .child(image(pic.thumb).size(64))))))
+          .when(Boolean(pm.displayText), (el) => el.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
+            .child(TextView.markdown(`pm-${sk}-${pm.id}`, pm.displayText).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)))))
+          .when(isFailed && Boolean(pm.error), (el) => el.child(div().id(`pm-err-${pm.id}`).pl(14).text_size(11).text_color("#c9382e")
+            .when(Boolean(pm.errRaw), (d) => d.tooltip(`原始报错：${pm.errRaw}`)).child(pm.error))));
+      }
+      if (btw) {
+        histItems.push(v_flex().mt(12).gap(4).p(8).rounded(6).bg(pal.dark ? pal.codeBg : "#f4f6f8").border_1().border_color(pal.dark ? pal.codeBorder : "#d5dde6")
           .child(h_flex().gap(6).items_center().text_size(11.5)
             .child(div().font_semibold().text_color(skc("#6f8aa4")).child(`顺便问一句 ${btw.t}`))
             .child(div().flex_1())
@@ -1833,9 +1906,15 @@ export default class Chat extends View {
           .child(btw.status === "asking"
             ? div().text_size(11.5).text_color(skc("#2475c9")).child(`正在回答${dotStr}`)
             : div().text_size(this.size).text_color(btw.status === "failed" ? "#c9382e" : txtColor)
-              .child(TextView.markdown(`btw-${sk}-${btw.t}-${btw.status}`, btw.a).text_color(btw.status === "failed" ? "#c9382e" : txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url))))] : []),
-        div().h(1)])
-      : hist.child(div().text_size(12.5).text_color(skc("#6f8aa4")).child(this.note));
+              .child(TextView.markdown(`btw-${sk}-${btw.t}-${btw.status}`, btw.a).text_color(btw.status === "failed" ? "#c9382e" : txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)))));
+      }
+      histItems.push(div().h(1).flex_none());
+      this.lastSentinelIdx = histItems.length - 1;
+      body = hist.children(histItems);
+    } else {
+      this.lastSentinelIdx = -1;
+      body = hist.child(div().text_size(12.5).text_color(skc("#6f8aa4")).child(this.note));
+    }
     const sub = !grp?.parent ? shared("hualun.chatTarget") : null;
     const p = panes().find((x) => x.terminal === (grp?.parent || sub?.parent || this.addr));
     const sp = p && spaces().find((x) => x.tabs.some((tb) => tb.id === p.tab));

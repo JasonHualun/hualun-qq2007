@@ -21,7 +21,7 @@ const PERSONAL_READY = dread("personal.json").then((x) => {
 const NONE = "";
 // 子代理能用的大模型：从 <数据文件夹>/models.json 生成（只列用户实际装了的）。
 // 本地模型（ollama）不能执行 hc send 回报，不列。
-const SPAWNABLE = new Set(["claude", "deepseek", "gemini", "codex", "pi"]);
+const SPAWNABLE = new Set(["claude", "deepseek", "gemini", "codex", "pi", "codebuddy"]);
 function modelOptions(cfg) {
   const out = [];
   for (const pv of cfg?.providers ?? []) {
@@ -136,6 +136,7 @@ export default class Spawn extends View {
       cmd = ["agy", ...(full ? ["--model", full] : []), "-i", gHead + task];
     } else if (pid === "codex") cmd = ["codex", ...(opt.sub ? ["--model", opt.sub] : []), gHead + task];
     else if (pid === "pi") cmd = ["pi", ...(opt.sub ? ["--model", opt.sub] : []), gHead + task];
+    else if (pid === "codebuddy") cmd = ["codebuddy", ...(opt.sub ? ["--model", opt.sub] : []), gHead + task];
     else cmd = [pid === "deepseek" ? "deepseek-code" : "claude", ...(opt.sub ? ["--model", opt.sub] : []), task + tail];
     const args = [...base, ...cmd];
     this.busy = true;

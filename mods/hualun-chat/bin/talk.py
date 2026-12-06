@@ -132,6 +132,11 @@ def hm(ts):
     if not ts:
         return ""
     try:
+        if isinstance(ts, (int, float)) or (isinstance(ts, str) and ts.strip().isdigit()):
+            v = float(ts)
+            if v > 1e11:
+                v /= 1000.0
+            return datetime.fromtimestamp(v, tz=BJ).strftime("%H:%M")
         return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).astimezone(BJ).strftime("%H:%M")
     except Exception:
         return ""
@@ -214,6 +219,9 @@ def to_ts(ts):
     if not ts:
         return 0.0
     try:
+        if isinstance(ts, (int, float)) or (isinstance(ts, str) and ts.strip().isdigit()):
+            v = float(ts)
+            return v / 1000.0 if v > 1e11 else v
         return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
     except Exception:
         return 0.0
@@ -404,14 +412,26 @@ def get_agy_title(cid):
     except Exception:
         return ""
 
+def clean_agy_system_noise(raw):
+    if not raw:
+        return ""
+    # 只剥离 Antigravity 真正的行级后台通知块（必须成对闭合），避免误伤正文里引用的标签字面量
+    s = re.sub(
+        r"(?m)(?:^\s*USER_MESSAGE_END\s*\n)?(?:^\s*The following is a <SYSTEM_MESSAGE>[^\n]*\n+)?^\s*<SYSTEM_MESSAGE>[\s\S]*?</SYSTEM_MESSAGE>\s*",
+        "",
+        raw,
+    )
+    s = re.sub(r"(?m)^\s*USER_MESSAGE_END\s*$", "", s)
+    return s.strip()
+
 def extract_agy_user_text(raw):
     if not raw:
         return ""
     m = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", raw)
     if m:
-        return m.group(1).strip()
-    cleaned = re.sub(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>[\s\S]*?</\1>", "", raw)
-    return cleaned.strip()
+        return clean_agy_system_noise(m.group(1))
+    cleaned = re.sub(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?</\1>", "", raw)
+    return clean_agy_system_noise(cleaned)
 
 def has_cjk(s):
     return bool(re.search(r"[\u4e00-\u9fff]", s or ""))
@@ -441,7 +461,11 @@ def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
     if not cid:
         return {"stamp": "", "cid": "", "title": "", "msgs": []}
     title = get_agy_title(cid)
-    f = os.path.expanduser(f"~/.gemini/antigravity-cli/brain/{cid}/.system_generated/logs/transcript.jsonl")
+    # 优先读 transcript_full.jsonl，避免 compact 版把长回复截成 <truncated N bytes>
+    log_dir = os.path.expanduser(f"~/.gemini/antigravity-cli/brain/{cid}/.system_generated/logs")
+    f_full = os.path.join(log_dir, "transcript_full.jsonl")
+    f_compact = os.path.join(log_dir, "transcript.jsonl")
+    f = f_full if os.path.exists(f_full) else f_compact
     # 保证起名优先是中文：若数据库自动标题是纯英文，就从用户第一句中文消息提炼短标题
     if not title or not has_cjk(title):
         cn = first_user_cn(f)
@@ -486,7 +510,7 @@ def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
             elif et == "PLANNER_RESPONSE" and rounds:
                 ai = rounds[-1][1]
                 tcs = e.get("tool_calls") or []
-                c = (e.get("content") or "").strip()
+                c = clean_agy_system_noise(e.get("content") or "")
                 # 只把最终回复（不带 tool_calls）展示到聊天框，滤掉调工具前的中间碎碎念。
                 if c and not tcs:
                     ai["text"].append(c[:6000])
@@ -780,6 +804,148 @@ def run_pi(pid, cwd, created_ms=0, sid=""):
             msgs.append(ai)
     return {"stamp": str(os.path.getmtime(f)), "title": title, "msgs": attach_media(msgs), "activity": tool_label(last_tool)}
 
+# CodeBuddy CLI（~/.codebuddy/projects/<编码后的工作目录>/<会话号>.jsonl）
+def codebuddy_projects_root():
+    return os.path.expanduser("~/.codebuddy/projects")
+
+def codebuddy_file_by_id(sid):
+    if not (sid and UUID_RE.fullmatch(str(sid))):
+        return ""
+    hits = glob.glob(os.path.join(codebuddy_projects_root(), "*", f"{sid}.jsonl"))
+    return hits[0] if hits else ""
+
+def find_codebuddy_file(cwd, created_ms=0, exclude=()):
+    root = codebuddy_projects_root()
+    if not os.path.isdir(root):
+        return ""
+    start = (created_ms or 0) / 1000.0
+    want = os.path.normpath(cwd or "")
+    enc = want.lstrip("/").replace("/", "-") if want else ""
+    files = glob.glob(os.path.join(root, enc, "*.jsonl")) if enc else []
+    check_cwd = False
+    if not files:
+        files = glob.glob(os.path.join(root, "*", "*.jsonl"))
+        check_cwd = bool(want)
+    cands = []
+    for f in files:
+        try:
+            st = os.stat(f)
+            if st.st_size <= 0:
+                continue
+            if start and st.st_mtime < start - 120:
+                continue
+            with open(f, encoding="utf-8") as fh:
+                head = json.loads(fh.readline() or "{}")
+        except Exception:
+            continue
+        if check_cwd and os.path.normpath(str(head.get("cwd") or "")) != want:
+            continue
+        sid = str(head.get("sessionId") or "")
+        if not UUID_RE.fullmatch(sid):
+            m = UUID_RE.search(os.path.basename(f))
+            sid = m.group(0) if m else ""
+        if exclude and sid in exclude:
+            continue
+        t0 = to_ts(head.get("timestamp")) or st.st_mtime
+        if start and t0 < start - 120:
+            continue
+        cands.append((t0, f))
+    if not cands:
+        return ""
+    cands.sort()
+    return cands[0][1] if start else cands[-1][1]
+
+def codebuddy_file_of(pid, cwd, created_ms=0, sid=""):
+    if sid:
+        f = codebuddy_file_by_id(sid)
+        if f:
+            return f
+    fs = [p for p in _open_files(pid, "/.codebuddy/projects/") if p.endswith(".jsonl") and os.path.isfile(p)]
+    if fs:
+        return fs[0]
+    return find_codebuddy_file(cwd, pid_start_ms(pid) or created_ms)
+
+def run_codebuddy(pid, cwd, created_ms=0, sid=""):
+    f = codebuddy_file_of(pid, cwd, created_ms, sid)
+    if not f:
+        return {"stamp": "", "msgs": [], "activity": ""}
+    rounds = []
+    last_tool = ""
+    ctx = None
+    try:
+        lines = open(f, encoding="utf-8").read().splitlines()
+    except Exception:
+        return {"stamp": "", "msgs": [], "activity": ""}
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except Exception:
+            continue
+        tp = e.get("type")
+        if tp in ("file-history-snapshot", "session-meta", "reasoning"):
+            continue
+        ts_raw = e.get("timestamp", "")
+        if tp == "message":
+            role = e.get("role")
+            content = e.get("content")
+            parts = [{"type": "text", "text": content}] if isinstance(content, str) else (content or [])
+            if role == "user":
+                c = "\n".join(str(x.get("text", "")) for x in parts if isinstance(x, dict) and x.get("type") in ("input_text", "text"))
+                c = re.sub(r"<system-reminder\b[^>]*>[\s\S]*?(?:</system-reminder>|$)", "", c).strip()
+                q, relay_from = clean_user(c)
+                boot = is_boot_persona(c) or bool(re.search(r"你现在的固定身份是", c[:600]))
+                if not q and not boot:
+                    continue
+                last_tool = ""
+                ts = to_ts(ts_raw)
+                me = None
+                if q:
+                    me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": q[:2000]}
+                    if relay_from:
+                        me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
+                rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
+            elif role == "assistant" and rounds:
+                ai = rounds[-1][1]
+                a = "\n".join(str(x.get("text", "")) for x in parts if isinstance(x, dict) and x.get("type") in ("output_text", "text")).strip()
+                if a:
+                    ai["text"].append(a[:6000])
+                for x in parts:
+                    if isinstance(x, dict) and x.get("type") in ("tool_use", "toolCall", "function_call"):
+                        ai["tools"] += 1
+                        last_tool = x.get("name") or (x.get("function") or {}).get("name") or last_tool
+                if not ai["t"]:
+                    ai["t"] = hm(ts_raw)
+                    t_ai = to_ts(ts_raw)
+                    if t_ai:
+                        ai["ts"] = t_ai
+                pd = e.get("providerData") if isinstance(e.get("providerData"), dict) else {}
+                usage = pd.get("usage") or e.get("usage")
+                if isinstance(usage, dict):
+                    used = usage.get("totalTokens")
+                    if not isinstance(used, (int, float)):
+                        used = (usage.get("inputTokens") or 0) + (usage.get("outputTokens") or 0)
+                    model_id = str(pd.get("model") or pd.get("requestModelId") or "").lower()
+                    win = 960000 if "hy4" in model_id else 1000000
+                    if isinstance(used, (int, float)) and used > 0:
+                        ctx = max(0, min(100, round(used * 100 / win)))
+        elif tp in ("function_call", "custom_tool_call", "tool_use") and rounds:
+            ai = rounds[-1][1]
+            ai["tools"] += 1
+            last_tool = e.get("name", "") or last_tool
+        if len(rounds) > 80:
+            rounds = rounds[-30:]
+    msgs = []
+    for me, ai in rounds[-30:]:
+        if me:
+            msgs.append(me)
+        if ai["text"] or ai["tools"]:
+            ai["text"] = "\n\n".join(ai["text"])
+            msgs.append(ai)
+    out = {"stamp": str(os.path.getmtime(f)), "msgs": attach_media(msgs), "activity": tool_label(last_tool)}
+    if ctx is not None:
+        out["ctx"] = ctx
+    return out
+
 # ---------- 会话号：休眠、归档、原地复活都靠它（2026-12 实测 agy 1.5.21 / codex 0.154 / pi 1.7.0） ----------
 # 接回命令：agy [...] --resume <id>、codex [...] resume <id>、pi [...] --session <id>。
 def _flag_val(argv, names):
@@ -797,8 +963,10 @@ def _cli_args(kind, argv):
     """从整条启动命令里切出这个 CLI 自己的参数（跳过外面包的 zsh -lic 之类）。"""
     for i, w in enumerate(argv or []):
         word = str(w).replace("\\", "/")
-        if (word.rsplit("/", 1)[-1] == kind or
-                (kind == "pi" and re.search(r"(?:^|/)(?:pi\.(?:cmd|exe)|pi-coding-agent/dist/(?:bundle/)?cli\.js)$", word, re.I))):
+        base = word.rsplit("/", 1)[-1]
+        if (base == kind or
+                (kind == "pi" and re.search(r"(?:^|/)(?:pi\.(?:cmd|exe)|pi-coding-agent/dist/(?:bundle/)?cli\.js)$", word, re.I)) or
+                (kind == "codebuddy" and (base in ("codebuddy", "cbc") or "@tencent-ai/codebuddy-code" in word.lower()))):
             return [str(x) for x in argv[i + 1:]]
     return []
 
@@ -833,6 +1001,8 @@ def argv_session(kind, argv):
         if "/" in v:  # 给的是会话文件路径：取文件名里的会话号
             m = UUID_RE.search(os.path.basename(v))
             v = m.group(0) if m else ""
+    elif kind == "codebuddy":
+        v = _flag_val(a, ["--session-id", "--resume", "-r"])
     else:
         v = ""
     return v if UUID_RE.fullmatch(v or "") else ""
@@ -947,14 +1117,22 @@ def session_of(kind, pid, cwd, created_ms=0, argv=None, hint=""):
             return got
         m = UUID_RE.search(os.path.basename(f))
         return m.group(0) if m else ""
+    if kind == "codebuddy":
+        f = codebuddy_file_of(pid, cwd, created_ms, sid)
+        if not f:
+            return ""
+        return _file_sid(f)
     return ""
 
 def _file_sid(f):
-    """会话文件对应的会话号：Codex 看 session_meta，Pi 看第一行，都没有就取文件名里的。"""
+    """会话文件对应的会话号：Codex 看 session_meta，CodeBuddy 看 sessionId，Pi 看第一行，都没有就取文件名里的。"""
     got = ""
     try:
         if "/.codex/" in f:
             got = str(_codex_meta(f).get("id") or "")
+        elif "/.codebuddy/" in f:
+            with open(f, encoding="utf-8") as fh:
+                got = str(json.loads(fh.readline() or "{}").get("sessionId") or "")
         else:
             with open(f, encoding="utf-8") as fh:
                 got = str(json.loads(fh.readline() or "{}").get("id") or "")
@@ -980,6 +1158,9 @@ def sessions_batch(items):
             sid = find_agy_cid(pid, cwd, cms, guess=not hint) or ""
         elif kind == "codex":
             fs = [p for p in _open_files(pid, "/.codex/sessions/") if "rollout-" in os.path.basename(p)]
+            sid = _file_sid(fs[0]) if fs else ""
+        elif kind == "codebuddy":
+            fs = [p for p in _open_files(pid, "/.codebuddy/projects/") if p.endswith(".jsonl")]
             sid = _file_sid(fs[0]) if fs else ""
         if not sid and kind == "pi" and hint:
             # 标签比启动参数新（原地复活时侧栏当场贴的）；但它要是早于这个进程、而这个进程又新建了会话，说明是在同一终端里重开的新 Pi
@@ -1016,6 +1197,8 @@ def sessions_batch(items):
             f = find_pi_file(cwd, start, exclude=taken)
         elif kind == "codex":
             f = find_codex_file(cwd, start)
+        elif kind == "codebuddy":
+            f = find_codebuddy_file(cwd, start, exclude=taken)
         sid = _file_sid(f) if f else ""
         if sid and sid not in taken:
             out[addr] = sid
@@ -1043,7 +1226,7 @@ def run_group(members_json):
         _cms = int(_m.get("created_ms") or 0) / 1000.0
         _start = _cms if _cms > 0 else 0.0
         _sid = _m.get("sid") or ""
-        if _sid and not _m.get("isAgy") and not _m.get("isCodex") and not _m.get("isPi"):
+        if _sid and not _m.get("isAgy") and not _m.get("isCodex") and not _m.get("isPi") and not _m.get("isCodebuddy"):
             try:
                 _ts0 = [x.get("ts") for x in run_claude(_sid).get("msgs", []) if x.get("ts")]
                 if _ts0 and (_start == 0.0 or min(_ts0) < _start):
@@ -1058,7 +1241,10 @@ def run_group(members_json):
     stamps = []
     def pi_sid(m):
         return m.get('piHint') or argv_session('pi', m.get('piArgs') or [])
+    def cb_sid(m):
+        return m.get('cbHint') or argv_session('codebuddy', m.get('cbArgs') or [])
     claimed = {pi_sid(m) for m in members if m.get('isPi')} - {''}
+    cb_claimed = {cb_sid(m) for m in members if m.get('isCodebuddy')} - {''}
     for idx, m in enumerate(members):
         is_parent = bool(m.get("isParent"))
         is_agy = bool(m.get("isAgy"))
@@ -1077,6 +1263,15 @@ def run_group(members_json):
             if sid:
                 claimed.add(sid)
             res = run_pi('', '', sid=sid) if sid else {'stamp': '', 'msgs': []}
+        elif m.get("isCodebuddy"):
+            sid = cb_sid(m)
+            if not sid:
+                cms = int(m.get('created_ms') or 0)
+                file = find_codebuddy_file(m.get('cwd'), cms, exclude=cb_claimed) if m.get('cwd') and cms else ''
+                sid = _file_sid(file) if file else ''
+            if sid:
+                cb_claimed.add(sid)
+            res = run_codebuddy(m.get("pid", ""), m.get("cwd", ""), int(m.get("created_ms") or 0), sid=sid)
         else:
             res = run_claude(m.get("sid", "")) if m.get("sid") else {"stamp": "", "msgs": []}
         stamps.append(f"{m.get('addr')}:{res.get('stamp', '')}")
@@ -1141,7 +1336,7 @@ def main():
 
     if mode == "claude":
         res = run_claude(args[1] if len(args) > 1 else "")
-    elif mode in ("agy", "agy-title", "codex", "pi"):
+    elif mode in ("agy", "agy-title", "codex", "pi", "codebuddy"):
         kind = "agy" if mode == "agy-title" else mode
         pid, cwd, cms, argv, hint = tail(args[1:])
         sid = hint or argv_session(kind, argv)
@@ -1149,18 +1344,20 @@ def main():
             res = run_agy(pid, cwd, cms, title_only=(mode == "agy-title"), sid=sid)
         elif kind == "codex":
             res = run_codex(pid, cwd, cms, sid)
+        elif kind == "codebuddy":
+            res = run_codebuddy(pid, cwd, cms, sid)
         else:
             res = run_pi(pid, cwd, cms, sid)
     elif mode == "sid":
         kind = args[1] if len(args) > 1 else ""
         pid, cwd, cms, argv, hint = tail(args[2:])
-        res = {"session": session_of(kind, pid, cwd, cms, argv, hint) if kind in ("agy", "codex", "pi") else ""}
+        res = {"session": session_of(kind, pid, cwd, cms, argv, hint) if kind in ("agy", "codex", "pi", "codebuddy") else ""}
     elif mode == "sids":
         try:
             items = json.loads(args[1]) if len(args) > 1 else []
         except Exception:
             items = []
-        res = sessions_batch([x for x in items if isinstance(x, dict) and x.get("kind") in ("agy", "codex", "pi")])
+        res = sessions_batch([x for x in items if isinstance(x, dict) and x.get("kind") in ("agy", "codex", "pi", "codebuddy")])
     elif mode == "btw-pi":
         # talk.py btw-pi <pid> <cwd> <created_ms> <argv_json> <session> <问题>
         pid, cwd, cms, argv, hint = tail(args[1:6])

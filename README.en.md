@@ -32,9 +32,9 @@ The interface, the bundled agent personas and the docs are in Chinese.
 - **Project dispatcher buddy**: a built-in "project lead" bot that breaks a job into tasks, assigns them to other bots, and checks the results. Other bots offer to hand big jobs to it. **Give it the strongest model you have** (the installer defaults it to your main agent's top model: Opus for Claude, V4 Pro for DeepSeek). On first use it surveys which agents and models you have and what each is good at, and shows you the notes before saving them
 - **Usage bar**: the bottom bar shows how much of your Claude / Gemini subscription is left, what you spent today, and how full the current context is
 - **Worktree watcher**: when several chats work on one git repo in separate worktrees, the ones Herdr created are cleaned up once they are merged and idle. Worktrees you created yourself are never deleted, only flagged
-- **Bring your own agent**: Claude Code, Gemini (agy), Codex or Ollama. It uses whichever you have installed. No subscription? Run Claude Code on the DeepSeek API, or on another Anthropic-compatible gateway
+- **Bring your own agent**: Claude Code, Gemini (agy), Codex, Pi, CodeBuddy (Tencent), or Ollama. It uses whichever you have installed. No subscription? Run Claude Code on the DeepSeek API, or on another Anthropic-compatible gateway
 - **❓ Help**: the "❓ 帮助" button in the title bar opens a one-page guide to every feature
-- **Resume after a restart**: after your Mac or Herdr restarts, the Claude, Gemini, Codex and Pi chats that were open pick up again in their own terminals (not the ones you `/exit`ed, put to sleep or archived)
+- **Resume after a restart**: after your Mac or Herdr restarts, the Claude, Gemini, Codex, Pi and CodeBuddy chats that were open pick up again in their own terminals (not the ones you `/exit`ed, put to sleep or archived)
 - **Open permissions**: one question at install (Enter = yes) and the agents stop asking before every step; when a chat opens, only the folder it works in is marked trusted. Uninstall reverts it
 - Plus a desktop pet penguin that reminds you to drink water and stretch, four QQ color skins, the original sound effects, and sleep / resume for idle chats
 
@@ -43,7 +43,7 @@ The interface, the bundled agent personas and the docs are in Chinese.
 - **A Mac with Apple silicon (M1 or later)**. Herdr's macOS build only supports Apple silicon, so Intel Macs are out
 - **Or Windows (tested on Windows 10)**: install the Windows build of Herdr and open it once, install Git for Windows and Python 3, then run `bash install.sh` in Git Bash. See [docs/WINDOWS-ACCEPTANCE.md](docs/WINDOWS-ACCEPTANCE.md) for what was tested and what was not
 - [Herdr](https://herdr.dev). Not installed yet? The installer asks once, installs the latest release with the official command and opens it once
-- At least one agent CLI: Claude Code, DeepSeek (through the Claude Code shell), Gemini (agy), Codex, or Ollama with a model pulled
+- At least one agent CLI: Claude Code, DeepSeek (through the Claude Code shell), Gemini (agy), Codex, Pi, CodeBuddy (`@tencent-ai/codebuddy-code`), or Ollama with a model pulled
   - The installer lists the ones you are missing and installs the ones you tick (into your home folder, no admin password). Ollama is not installed for you: install it yourself, pull a model, and the installer connects it. You sign in or enter keys yourself
   - **Where Claude is not available (mainland China, for example), pick DeepSeek**: it runs on the DeepSeek API (pay-as-you-go) and only needs a DeepSeek API key
 - python3 3.9+ (the one that ships with macOS is fine)

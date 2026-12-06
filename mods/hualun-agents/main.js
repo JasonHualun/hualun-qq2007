@@ -58,6 +58,7 @@ const DEFAULT_MODELS_CFG = {
     { id: "gemini", label: "Gemini", defaultModel: "gemini-4-neon", defaultLevel: "medium", models: [{ id: "gemini-4-neon", label: "4 Neon" }, { id: "gemini-4-carbon", label: "4 Carbon" }, { id: "gemini-4-argon", label: "4 Argon" }, { id: "gemini-3.8-flash", label: "3.8 Flash" }], levels: ["low", "medium", "high"] },
     { id: "codex", label: "Codex", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
     { id: "pi", label: "Pi", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
+    { id: "codebuddy", label: "CodeBuddy", defaultModel: "hy4flash-free", defaultLevel: "medium", models: [{ id: "hy4flash-free", label: "Hy4 Flash (免费)" }, { id: "hy4std", label: "Hy4" }, { id: "glm-5.4", label: "GLM-5.4" }, { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro" }, { id: "kimi-k3.1-pro", label: "Kimi K3.1 Pro" }, { id: "minimax-m4", label: "MiniMax M4" }], levels: ["low", "medium", "high"] },
     // 本地模型名因人而异：安装脚本从 `ollama list` 取，写进 models.json；这里不写死任何模型名。
     { id: "ollama", label: "本地模型", defaultModel: "", defaultLevel: "", models: [], levels: [] },
   ],
@@ -108,7 +109,7 @@ function resolvePv(cfg, providerId) {
 }
 // Claude 外壳（claude / deepseek）和 Pi 能把人设放进启动参数；其他家要等起来后再发。
 // Pi 也能用 --append-system-prompt 在启动时带上人设
-const embedsPersona = (pv) => pv?.id === "claude" || pv?.id === "deepseek" || pv?.id === "pi";
+const embedsPersona = (pv) => pv?.id === "claude" || pv?.id === "deepseek" || pv?.id === "pi" || pv?.id === "codebuddy";
 // 本地模型名只允许常见字符，防止被拼进命令里执行。
 const OLLAMA_NAME = /^[A-Za-z0-9._:\/-]+$/;
 
@@ -142,6 +143,15 @@ function buildLaunchArgv(cfg, providerId, submodel, level, persona = "") {
       argv.push("--append-system-prompt", path);
       argv.persona = { path, text: fullPrompt };
     }
+    return argv;
+  }
+  if (pv.id === "codebuddy") {
+    const argv = ["codebuddy"];
+    if (m) argv.push("--model", m);
+    if (lv) argv.push("--effort", lv);
+    argv.push("--session-id", uuid4());
+    const fullPrompt = [persona, chatStyle()].filter(Boolean).join("\n\n");
+    if (fullPrompt) argv.push("--append-system-prompt", fullPrompt);
     return argv;
   }
   if (pv.id === "ollama") {
@@ -201,6 +211,9 @@ const CLI_KINDS = {
     bools: ["--yolo", "--dangerously-bypass-approvals-and-sandbox", "--full-auto", "--search", "--no-daemon"] },
   pi: { bin: "pi", exit: "/quit", resume: (id) => ["--session", id],
     vals: ["--model", "--provider", "--thinking", "--append-system-prompt", "--system-prompt", "--tools", "--models"], bools: [] },
+  codebuddy: { bin: "codebuddy", exit: "/exit", resume: (id) => ["--resume", id],
+    vals: ["--model", "--effort", "--append-system-prompt", "--system-prompt", "--system-prompt-file", "--permission-mode", "--tools", "--allowedTools", "--disallowedTools", "--add-dir"],
+    bools: ["-y", "--dangerously-skip-permissions"] },
 };
 
 const TALK = () => `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
@@ -211,7 +224,8 @@ function cliKindOf(argv) {
   for (const w of argv ?? []) {
     const b = String(w).split("/").pop();
     if (b === "deepseek-code") return "ds";
-    if (b === "claude" || b === "agy" || b === "codex" || b === "pi") return b;
+    if (b === "cbc") return "codebuddy";
+    if (b === "claude" || b === "agy" || b === "codex" || b === "pi" || b === "codebuddy") return b;
   }
   return null;
 }
@@ -1148,7 +1162,12 @@ export default class Agents extends View {
             let cmd;
             try { cmd = buildLaunchArgv(this.modelsCfg, kid.model, kid.submodel, kid.level, isClaudeKid ? kidPersona : ""); }
             catch (e) { failed.push(kid.name); notify({ title: `「${kid.name}」没拉进群`, body: String(e?.message ?? e), level: "warning" }); continue; }
-            if (isClaudeKid) cmd = Object.assign([cmd[0], ...READONLY_FLAGS(), ...cmd.slice(1)], { persona: cmd.persona });  // persona 挂在数组上，重拼要带过去
+            if (isClaudeKid) {
+              const roFlags = cmd[0] === "codebuddy" ? ["--disallowedTools", "Edit", "Write"]
+                : cmd[0] === "pi" ? ["--exclude-tools", "edit,write"]
+                : READONLY_FLAGS();
+              cmd = Object.assign([cmd[0], ...roFlags, ...cmd.slice(1)], { persona: cmd.persona });  // persona 挂在数组上，重拼要带过去
+            }
             await writePersona(cmd);
             await trustDir(cmd[0], t.cwd);
             try {
@@ -2001,6 +2020,8 @@ export default class Agents extends View {
                     ? { bg: "#ecfdf5", bd: "#86efac", fg: "#166534", dot: "#16a34a" }
                   : pv.id === "pi"
                     ? { bg: "#f1f5f9", bd: "#94a3b8", fg: "#334155", dot: "#475569" }
+                  : pv.id === "codebuddy"
+                    ? { bg: "#ecfeff", bd: "#67e8f9", fg: "#0e7490", dot: "#06b6d4" }
                     : pv.id === "ollama"
                       ? { bg: "#f3e8ff", bd: "#c4b5fd", fg: "#6b21a8", dot: "#9333ea" }
                       : { bg: "#fff1e6", bd: "#e5b892", fg: "#9c4a0d", dot: "#ea580c" };
@@ -2387,7 +2408,7 @@ export default class Agents extends View {
         if (k.state !== "live" || String(k.address).includes("/")) continue;
         // 开终端的命令是这三家之一，或者 Herdr 认出它正跑着这三家（在普通 shell 里手动敲的）
         const hint = `${k.program?.key ?? ""} ${k.program?.name ?? ""} ${k.report?.app ?? ""}`;
-        if (!CLI_KINDS[cliKindOf(k.argv)]?.vals && !/antigravity|\bagy\b|codex|\bpi\b/i.test(hint)) continue;
+        if (!CLI_KINDS[cliKindOf(k.argv)]?.vals && !/antigravity|\bagy\b|codex|\bpi\b|codebuddy|\bcbc\b/i.test(hint)) continue;
         let g;
         try { g = JSON.parse((await exec("hc", ["get", k.address, "--json"])).stdout); } catch { continue; }
         const kind = cliKindOf(g.foreground?.argv);

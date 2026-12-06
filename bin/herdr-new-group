@@ -46,10 +46,10 @@ MODELS_FILE = os.path.join(HQ_DATA, "models.json")
 NEW_CHAT_BIN = os.path.join(HOME, ".local/bin/herdr-new-chat")
 HC_BIN = "hc"
 
-SUPPORTED_PROVIDERS = ("claude", "gemini", "codex", "pi", "ollama", "deepseek")
+SUPPORTED_PROVIDERS = ("claude", "gemini", "codex", "pi", "ollama", "deepseek", "codebuddy")
 # 每家 provider 实际要启动的命令（检查有没有装用）
 # deepseek：用 Claude Code 外壳跑 DeepSeek 的 deepseek-code 启动器（单独配置目录，见 docs/INSTALL.md）
-PROVIDER_CMD = {"claude": "claude", "gemini": "agy", "codex": "codex", "pi": "pi", "ollama": "ollama", "deepseek": "deepseek-code"}
+PROVIDER_CMD = {"claude": "claude", "gemini": "agy", "codex": "codex", "pi": "pi", "ollama": "ollama", "deepseek": "deepseek-code", "codebuddy": "codebuddy"}
 SHELL_NAMES = {"zsh", "bash", "fish", "sh", "dash", "-zsh", "-bash", "-sh", "login"}
 # ollama 模型名只许这些字符（如 qwen3:8b、library/llama3.2:latest），不许以 - 开头
 OLLAMA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -87,6 +87,8 @@ READONLY_FLAGS = [
 ]
 # Pi 没有 Claude Code 的 --disallowedTools / --settings 钩子，只读只能用 Pi 自己的工具开关：卸掉改文件的工具
 PI_READONLY_FLAGS = ["--exclude-tools", "edit,write"]
+# CodeBuddy CLI 只读成员：禁掉 Edit / Write 工具
+CODEBUDDY_READONLY_FLAGS = ["--disallowedTools", "Edit", "Write"]
 
 
 def is_readonly_argv(argv):
@@ -289,6 +291,18 @@ def build_launch_argv(pv, submodel=None, level=None, persona=""):
                 os.replace(tmp, ppath)
             argv += ["--append-system-prompt", ppath]
         return argv
+    if pid == "codebuddy":
+        argv = ["codebuddy"]
+        if m:
+            argv += ["--model", m]
+        if lv:
+            argv += ["--effort", lv]
+        import uuid
+        argv += ["--session-id", str(uuid.uuid4())]
+        full_prompt = "\n\n".join(x for x in (persona, HERDR_CHAT_STYLE) if x)
+        if full_prompt:
+            argv += ["--append-system-prompt", full_prompt]
+        return argv
     if pid == "ollama":
         model_name = m or pv.get("defaultModel") or ""
         if not model_name:
@@ -439,7 +453,7 @@ def main():
             continue
         provider = pv["id"]
         # 按实际解析出的 provider 判断人设走启动参数还是首条消息
-        is_claude = provider in ("claude", "deepseek", "pi")  # 这几家启动时就能带人设（Pi 用 --append-system-prompt）
+        is_claude = provider in ("claude", "deepseek", "pi", "codebuddy")  # 这几家启动时就能带人设（Pi / CodeBuddy 用 --append-system-prompt）
         bid = str(bot.get("id"))
         nick = bot.get("name", slug)
         if dup[bid] > 1:
@@ -448,7 +462,7 @@ def main():
         editable = i in can_edit
         if editable:
             perm_text = "能改文件"
-        elif provider == "pi":
+        elif provider in ("pi", "codebuddy"):
             perm_text = "只能看（卸了改文件的工具，命令没拦住）"
         elif is_claude:
             perm_text = "只能看"
@@ -456,7 +470,7 @@ def main():
             perm_text = "只能看（这个模型管不住，实际能改）"
         if editable:
             perm_line = "【群里的权限】你能改文件、跑命令，动手前先跟群主说一声。"
-        elif provider == "pi":
+        elif provider in ("pi", "codebuddy"):
             perm_line = ("【群里的权限】你只能看、只能讨论：能读文件、上网查，能用 hc send / hc read / hc wait / hc ls / hc get 传话和看进度；"
                          "改文件的工具已经卸掉，不要改文件、也不要绕道去写。需要动手就告诉群主。")
         else:
@@ -485,6 +499,8 @@ def main():
             elif not editable and provider == "pi":
                 # Pi 没有钩子，只能卸掉 edit/write 两个工具（bash 仍能跑命令，管不住的部分在 perm_text 里写明）
                 argv = argv[:1] + PI_READONLY_FLAGS + argv[1:]
+            elif not editable and provider == "codebuddy":
+                argv = argv[:1] + CODEBUDDY_READONLY_FLAGS + argv[1:]
         except CliError as e:
             failed.append({"bot": bot.get("id"), "name": bot.get("name"), "error": str(e)})
             continue

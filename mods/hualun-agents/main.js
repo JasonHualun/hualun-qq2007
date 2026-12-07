@@ -58,7 +58,8 @@ const DEFAULT_MODELS_CFG = {
     { id: "gemini", label: "Gemini", defaultModel: "gemini-4-neon", defaultLevel: "medium", models: [{ id: "gemini-4-neon", label: "4 Neon" }, { id: "gemini-4-carbon", label: "4 Carbon" }, { id: "gemini-4-argon", label: "4 Argon" }, { id: "gemini-3.8-flash", label: "3.8 Flash" }], levels: ["low", "medium", "high"] },
     { id: "codex", label: "Codex", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
     { id: "pi", label: "Pi", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
-    { id: "codebuddy", label: "CodeBuddy", defaultModel: "hy4flash-free", defaultLevel: "medium", models: [{ id: "hy4flash-free", label: "Hy4 Flash (免费)" }, { id: "hy4std", label: "Hy4" }, { id: "glm-5.4", label: "GLM-5.4" }, { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro" }, { id: "kimi-k3.1-pro", label: "Kimi K3.1 Pro" }, { id: "minimax-m4", label: "MiniMax M4" }], levels: ["low", "medium", "high"] },
+    { id: "codebuddy", label: "CodeBuddy", defaultModel: "hy4flash-free", defaultLevel: "medium", models: [{ id: "hy4flash-free", label: "Hy4 Flash (免费)" }, { id: "glm-5.4", label: "GLM-5.4" }, { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash" }, { id: "kimi-k3.1-pro", label: "Kimi K3.1 Pro" }, { id: "minimax-m4", label: "MiniMax M4" }], levels: ["low", "medium", "high"] },
+    { id: "doubao", label: "豆包", defaultModel: "seed-lite-7b", defaultLevel: "medium", models: [{ id: "seed-lite-7b", label: "豆包 2.1 Lite" }, { id: "4", label: "Doubao 2.1 Turbo" }, { id: "9", label: "Auto" }, { id: "person-deepseek-v4-1-flash-261017", label: "DeepSeek V4.1 Flash" }, { id: "person-glm-5-4", label: "GLM 5.4" }, { id: "person-qwen4-max", label: "Qwen 4 Max" }, { id: "person-kimi-k3-1-pro-261111", label: "Kimi K3.1 Pro" }, { id: "person-minimax-m4", label: "MiniMax M4" }], levels: ["low", "medium", "high"] },
     // 本地模型名因人而异：安装脚本从 `ollama list` 取，写进 models.json；这里不写死任何模型名。
     { id: "ollama", label: "本地模型", defaultModel: "", defaultLevel: "", models: [], levels: [] },
   ],
@@ -154,6 +155,12 @@ function buildLaunchArgv(cfg, providerId, submodel, level, persona = "") {
     if (fullPrompt) argv.push("--append-system-prompt", fullPrompt);
     return argv;
   }
+  if (pv.id === "doubao") {
+    const argv = ["doubao"];
+    if (m) argv.push("--model", m);
+    if (lv) argv.push("--effort", lv);
+    return argv;
+  }
   if (pv.id === "ollama") {
     const modelName = String(m || pv.defaultModel || "").trim();
     if (!modelName) throw new Error("没指定本地模型：先 ollama pull 一个模型，再重新运行安装脚本");
@@ -214,6 +221,9 @@ const CLI_KINDS = {
   codebuddy: { bin: "codebuddy", exit: "/exit", resume: (id) => ["--resume", id],
     vals: ["--model", "--effort", "--append-system-prompt", "--system-prompt", "--system-prompt-file", "--permission-mode", "--tools", "--allowedTools", "--disallowedTools", "--add-dir"],
     bools: ["-y", "--dangerously-skip-permissions"] },
+  doubao: { bin: "doubao", exit: "/exit", resume: (id) => ["--resume", id],
+    vals: ["--model", "--effort", "--permission-mode", "-C"],
+    bools: ["--dangerously-bypass-approvals-and-sandbox"] },
 };
 
 const TALK = () => `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
@@ -225,7 +235,7 @@ function cliKindOf(argv) {
     const b = String(w).split("/").pop();
     if (b === "deepseek-code") return "ds";
     if (b === "cbc") return "codebuddy";
-    if (b === "claude" || b === "agy" || b === "codex" || b === "pi" || b === "codebuddy") return b;
+    if (b === "claude" || b === "agy" || b === "codex" || b === "pi" || b === "codebuddy" || b === "doubao") return b;
   }
   return null;
 }
@@ -610,6 +620,8 @@ function icon(p, size, color) {
 // DeepSeek 借 Claude Code 外壳跑（deepseek-code 启动器），界面认出来的程序还是 Claude。
 // 按启动命令里有没有 deepseek-code 认（hc get 一次记住，启动命令不会变），认出来就换 DeepSeek 图标。
 const DS_ICON = "mods/hualun-agents/icons/deepseek.svg";
+const CB_ICON = "mods/hualun-agents/icons/codebuddy.png";
+const DB_ICON = "mods/hualun-agents/icons/doubao.png";
 const DS_PROG = { name: "DeepSeek（Claude Code 外壳）", key: "deepseek" };
 const dsKnown = new Map();   // 终端地址 → 是不是 DeepSeek
 let dsBusy = false;
@@ -672,6 +684,9 @@ function gwFor(x) {
 }
 function progName(x) { return isDS(x) ? DS_PROG.name : gwFor(x)?.name ?? ""; }
 function progIcon(x, size, color) {
+  const pk = String(x?.program?.key ?? x?.app ?? "").toLowerCase();
+  if (pk === "doubao") return image(DB_ICON).w(size).h(size).rounded(3).flex_none();
+  if (pk === "codebuddy") return image(CB_ICON).w(size).h(size).rounded(3).flex_none();
   const g = gwFor(x);
   if (isDS(x) || g?.ds) return svg(DS_ICON).size(size).flex_none().text_color("#4d6bfe");
   if (g) return svg(GW_ICON).size(size).flex_none().text_color(color);
@@ -2953,7 +2968,36 @@ export default class Agents extends View {
     if (props()?.friendCard) return this.friendCardView(props().friendCard, props()?.overlay);
     const collapsed = narrow();
     const sort = sortOf();
-    let list = agents();
+    let list = [...agents()];
+    const _allTerms = terminals();
+    {
+      // CodeBuddy / 豆包 不发 OSC 7501 状态，不在原生 agents() 里；把仍在跑它们的活终端补进左侧会话列表。
+      const _seenAddr = new Set(list.map((a) => a.address));
+      const _sleepAddr = new Set((this.sleeping ?? []).map((z) => z.address));
+      const _termMap = new Map(_allTerms.map((k) => [k.address, k]));
+      const _tabLoc = new Map();
+      for (const sp of spaces()) sp.tabs.forEach((tb, ti) => _tabLoc.set(tb.id, { sp, tb, ti }));
+      for (const p of panes()) {
+        if (!p.terminal || _seenAddr.has(p.terminal) || _sleepAddr.has(p.terminal) || p.program?.shell) continue;
+        const k = _termMap.get(p.terminal);
+        if (!k || k.state !== "live" || k.parent) continue;
+        const _ck = cliKindOf(k.argv) || k.labels?.["qq.agent"];
+        if (_ck !== "codebuddy" && _ck !== "doubao") continue;
+        const loc = _tabLoc.get(p.tab);
+        if (!loc) continue;
+        const ts = Number(k.labels?.["qq.at"]) || k.created_ms || 0;
+        const _disp = _ck === "doubao" ? "豆包" : "CodeBuddy";
+        list.push({
+          address: p.terminal, pane: p.pane, space: loc.sp.id, space_name: loc.sp.name,
+          tab: p.tab, tab_index: loc.ti, tab_name: loc.tb.name || "",
+          status: "idle", since: ts || null, app: _ck,
+          program: { ...(p.program || {}), key: _ck, name: _disp, icon: _ck === "doubao" ? DB_ICON : CB_ICON, tint: false, agent: true, shell: false },
+          title: p.title || _disp, pane_name: p.name ?? null,
+          seq: ts, pinned: Boolean(k.pinned), focused: Boolean(p.focused),
+        });
+        _seenAddr.add(p.terminal);
+      }
+    }
     this.alert(this.alertList(list));
     const now = Date.now();
     this.track(list, now);

@@ -1003,9 +1003,90 @@ def argv_session(kind, argv):
             v = m.group(0) if m else ""
     elif kind == "codebuddy":
         v = _flag_val(a, ["--session-id", "--resume", "-r"])
+    elif kind == "doubao":
+        v = _flag_val(a, ["--resume"])
+        return v if re.fullmatch(r"\d{6,30}", v or "") else ""
     else:
         v = ""
     return v if UUID_RE.fullmatch(v or "") else ""
+
+DOUBAO_SID_RE = re.compile(r"^\d{6,30}$")
+
+def _doubao_bin():
+    for p in (shutil.which("doubao"), os.path.expanduser("~/.local/bin/doubao"), "/opt/homebrew/bin/doubao", "/usr/local/bin/doubao"):
+        if p and os.path.isfile(p):
+            return p
+    return ""
+
+def _doubao_list(limit=15):
+    b = _doubao_bin()
+    if not b:
+        return []
+    try:
+        r = subprocess.run([b, "--list", "--limit", str(limit), "--json"], capture_output=True, text=True, timeout=8)
+        for line in reversed((r.stdout or "").splitlines()):
+            line = line.strip()
+            if line.startswith("{") and '"session_list"' in line:
+                j = json.loads(line)
+                return ((j.get("result") or {}).get("sessions")) or []
+    except Exception:
+        pass
+    return []
+
+def find_doubao_session(cwd, created_ms=0, exclude=()):
+    want = os.path.normpath(cwd or "") if cwd else ""
+    start = (created_ms or 0) / 1000.0
+    cands = []
+    for s in _doubao_list(15):
+        sid = str(s.get("session_id") or "")
+        if not DOUBAO_SID_RE.fullmatch(sid) or (exclude and sid in exclude):
+            continue
+        scwd = os.path.normpath(str(s.get("cwd") or "")) if s.get("cwd") else ""
+        if want and scwd and scwd != want:
+            continue
+        if want and not scwd:
+            continue
+        t = to_ts(s.get("updated_at"))
+        if start and t and t < start - 15:
+            continue
+        cands.append((t, sid, str(s.get("title") or "")))
+    if not cands:
+        return "", ""
+    cands.sort(reverse=True)
+    return cands[0][1], cands[0][2]
+
+def run_doubao(pid, cwd, created_ms=0, sid=""):
+    b = _doubao_bin()
+    if not b:
+        return {"stamp": "", "msgs": [], "activity": ""}
+    title = ""
+    if not (sid and DOUBAO_SID_RE.fullmatch(str(sid))):
+        sid, title = find_doubao_session(cwd, pid_start_ms(pid) or created_ms)
+    if not sid:
+        return {"stamp": "", "msgs": [], "activity": ""}
+    try:
+        r = subprocess.run([b, "--export", str(sid)], capture_output=True, text=True, timeout=8)
+        raw = (r.stdout or "").strip()
+        i = raw.find("[")
+        arr = json.loads(raw[i:]) if i >= 0 else []
+    except Exception:
+        return {"stamp": "", "msgs": [], "activity": ""}
+    msgs = []
+    for item in arr if isinstance(arr, list) else []:
+        if not isinstance(item, dict):
+            continue
+        q = str(item.get("query") or "").strip()
+        a = str(item.get("response") or "").strip()
+        if q:
+            msgs.append({"who": "me", "t": "", "ts": 0.0, "text": q})
+        if a:
+            msgs.append({"who": "ai", "t": "", "ts": 0.0, "text": a, "tools": 0})
+    import hashlib
+    stamp = hashlib.md5(json.dumps(msgs, ensure_ascii=False).encode("utf-8")).hexdigest()[:16] if msgs else ""
+    out = {"stamp": stamp, "msgs": attach_media(msgs[-60:]), "activity": ""}
+    if title:
+        out["title"] = title
+    return out
 
 def pid_start_ms(pid):
     """进程启动时间（毫秒）：同一个终端里重开过 CLI 时，比终端创建时间更准。"""
@@ -1122,6 +1203,11 @@ def session_of(kind, pid, cwd, created_ms=0, argv=None, hint=""):
         if not f:
             return ""
         return _file_sid(f)
+    if kind == "doubao":
+        if sid and DOUBAO_SID_RE.fullmatch(str(sid)):
+            return str(sid)
+        dsid, _ = find_doubao_session(cwd, pid_start_ms(pid) or created_ms)
+        return dsid
     return ""
 
 def _file_sid(f):
@@ -1151,7 +1237,7 @@ def sessions_batch(items):
     for it in items:
         kind, pid, cwd = it.get("kind"), str(it.get("pid") or ""), str(it.get("cwd") or "")
         cms = int(it.get("cms") or 0)
-        hint = it.get("hint") if UUID_RE.fullmatch(it.get("hint") or "") else ""
+        hint = it.get("hint") if (UUID_RE.fullmatch(it.get("hint") or "") or (kind == "doubao" and DOUBAO_SID_RE.fullmatch(it.get("hint") or ""))) else ""
         argv_sid = argv_session(kind, it.get("argv") or [])
         sid = ""
         if kind == "agy":
@@ -1199,6 +1285,14 @@ def sessions_batch(items):
             f = find_codex_file(cwd, start)
         elif kind == "codebuddy":
             f = find_codebuddy_file(cwd, start, exclude=taken)
+        elif kind == "doubao":
+            dsid, _ = find_doubao_session(cwd, start, exclude=taken)
+            if dsid and dsid not in taken:
+                out[addr] = dsid
+                taken.add(dsid)
+            else:
+                out[addr] = ""
+            continue
         sid = _file_sid(f) if f else ""
         if sid and sid not in taken:
             out[addr] = sid
@@ -1331,12 +1425,12 @@ def main():
             argv = json.loads(a[3]) if len(a) > 3 and a[3] else []
         except Exception:
             argv = []
-        hint = a[4] if len(a) > 4 and UUID_RE.fullmatch(a[4] or "") else ""
+        hint = a[4] if len(a) > 4 and (UUID_RE.fullmatch(a[4] or "") or DOUBAO_SID_RE.fullmatch(a[4] or "")) else ""
         return pid, cwd, cms, argv if isinstance(argv, list) else [], hint
 
     if mode == "claude":
         res = run_claude(args[1] if len(args) > 1 else "")
-    elif mode in ("agy", "agy-title", "codex", "pi", "codebuddy"):
+    elif mode in ("agy", "agy-title", "codex", "pi", "codebuddy", "doubao"):
         kind = "agy" if mode == "agy-title" else mode
         pid, cwd, cms, argv, hint = tail(args[1:])
         sid = hint or argv_session(kind, argv)
@@ -1346,18 +1440,20 @@ def main():
             res = run_codex(pid, cwd, cms, sid)
         elif kind == "codebuddy":
             res = run_codebuddy(pid, cwd, cms, sid)
+        elif kind == "doubao":
+            res = run_doubao(pid, cwd, cms, sid)
         else:
             res = run_pi(pid, cwd, cms, sid)
     elif mode == "sid":
         kind = args[1] if len(args) > 1 else ""
         pid, cwd, cms, argv, hint = tail(args[2:])
-        res = {"session": session_of(kind, pid, cwd, cms, argv, hint) if kind in ("agy", "codex", "pi", "codebuddy") else ""}
+        res = {"session": session_of(kind, pid, cwd, cms, argv, hint) if kind in ("agy", "codex", "pi", "codebuddy", "doubao") else ""}
     elif mode == "sids":
         try:
             items = json.loads(args[1]) if len(args) > 1 else []
         except Exception:
             items = []
-        res = sessions_batch([x for x in items if isinstance(x, dict) and x.get("kind") in ("agy", "codex", "pi", "codebuddy")])
+        res = sessions_batch([x for x in items if isinstance(x, dict) and x.get("kind") in ("agy", "codex", "pi", "codebuddy", "doubao")])
     elif mode == "btw-pi":
         # talk.py btw-pi <pid> <cwd> <created_ms> <argv_json> <session> <问题>
         pid, cwd, cms, argv, hint = tail(args[1:6])

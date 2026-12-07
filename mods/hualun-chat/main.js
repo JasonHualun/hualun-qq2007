@@ -145,6 +145,9 @@ const isPiOf = (app, g) => app === "pi" || [g.foreground?.argv, g.argv].some((ar
 // CodeBuddy CLI：按 app 名或启动命令里的 codebuddy / cbc 认出来
 const isCodebuddyOf = (app, g) => /codebuddy|\bcbc\b/.test(app) || [g.foreground?.argv, g.argv].some((argv) => (argv ?? []).some((x) =>
   /(?:^|[\\/])(?:codebuddy|cbc)(?:\.exe|\.cmd)?$/i.test(x) || /@tencent-ai[\\/]codebuddy-code/i.test(x)));
+// 豆包 CLI：按 app 名或启动命令里的 doubao 认出来
+const isDoubaoOf = (app, g) => /\bdoubao\b/.test(app) || [g.foreground?.argv, g.argv].some((argv) => (argv ?? []).some((x) =>
+  /(?:^|[\\/])doubao(?:\.exe|\.cmd)?$/i.test(x) || /@bytedance[\\/]doubao-cli/i.test(x)));
 // 本地模型（ollama run）：终端里没有 /compact，只有 /clear
 const isOllamaOf = (app, g) => /ollama/.test(app)
   || (g.argv ?? []).some((x) => /(^|\/)ollama(\s|$)/.test(String(x)))
@@ -482,17 +485,19 @@ export default class Chat extends View {
         const isCodex = /codex/.test(app) || (g.argv ?? []).some((x) => x === "codex");
         const isPi = isPiOf(app, g);
         const isCodebuddy = isCodebuddyOf(app, g);
+        const isDoubao = isDoubaoOf(app, g);
         const sub = shared("hualun.chatTarget");
         // DeepSeek 借 Claude Code 外壳跑，按启动命令里的 deepseek-code 认出来，别标成 Claude Code
         const isDS = (g.argv ?? []).some((x) => /(^|\/)deepseek-code$/.test(String(x)));
         // 接了 API 网关（侧栏插件按 Claude Code 设置认出来的），标网关的名字
         // 发言人和标题先算在局部变量里，等 talk.py 拿回对话标题再一次性换上：
         // 以前先把标题写成兜底的「Gemini (Antigravity)」、0.2 秒后才改回中文，每 3 秒刷新一次就来回跳
-        let nextLabel = isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isPi ? "Pi" : isCodebuddy ? "CodeBuddy" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
+        let nextLabel = isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isPi ? "Pi" : isCodebuddy ? "CodeBuddy" : isDoubao ? "豆包" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
         this.isAgy = isAgy;
         this.isCodex = isCodex;
         this.isPi = isPi;
         this.isCodebuddy = isCodebuddy;
+        this.isDoubao = isDoubao;
         // 终端自己没给标题时（Gemini 就是这样），沿用这个对话上次显示的标题，没有才用兜底
         const prevTitle = (!switched || this.cache.has(addr) ? this.title : "") || (shared("hualun.chatTitles") ?? {})[addr] || "";
         const nextTitle = g.labels?.["qq.nick"] || (sub?.addr === addr && sub?.name) || String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "") || g.name || prevTitle || nextLabel;
@@ -524,6 +529,11 @@ export default class Chat extends View {
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
           r = await readTranscript(script, "codebuddy", pid, cwd, cms, ...sessArgs("codebuddy"));
+        } else if (isDoubao) {
+          const pid = String(g.foreground?.pid ?? g.pid ?? "");
+          const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
+          const cms = String(g.created_ms ?? 0);
+          r = await readTranscript(script, "doubao", pid, cwd, cms, ...sessArgs("doubao"));
         } else {
           const sid = g.labels?.["revive.session"] || await winClaudeSession(g);
           if (myReq !== this.reqId) return;
@@ -1228,6 +1238,20 @@ export default class Chat extends View {
             if (typeof g.turn === "number") baseTurn = g.turn;
             if (typeof g.status_ms === "number") baseStatusMs = g.status_ms;
             if (g.status != null) break;
+            if (isCodebuddyOf("", g) || isDoubaoOf("", g)) {
+              // CodeBuddy / 豆包 不报 status：看屏幕是否已出现输入框，就绪即发，刚启动最多等 15 秒避免首句被吞。
+              const readyRe = isDoubaoOf("", g) ? /❯\s|Ask Doubao/i : /(?:^|\n)>\s|for shortcuts/i;
+              const rd = await exec("hc", ["read", item.addr]).catch(() => null);
+              if (rd?.code === 0 && readyRe.test(rd.stdout || "")) break;
+              if (w === 7) {
+                for (let cw = 0; cw < 22; cw++) {
+                  if (item.attempt !== attempt) return;
+                  await new Promise((res) => cx.timer.after(500, () => res()));
+                  const rd2 = await exec("hc", ["read", item.addr]).catch(() => null);
+                  if (rd2?.code === 0 && readyRe.test(rd2.stdout || "")) break;
+                }
+              }
+            }
           } catch (e) { if (/not_found|no terminal/i.test(String(e?.message ?? e))) throw e; break; }
           await new Promise((res) => cx.timer.after(500, () => res()));
         }
@@ -1552,7 +1576,7 @@ export default class Chat extends View {
       const q = text.replace(/^(\/btw|顺便问)[：:\s]*/, "").trim();
       if (!q) return notify({ title: "在「顺便问：」后面写上要问的话", level: "warning" });
       // Codex 自带的是 /side（开一整个临时分支对话，不是小框），暂未接；本机 Codex 账号当前跑不起模型，没法实测
-      if (this.isCodex || this.isCodebuddy) return notify({ title: `${this.isCodebuddy ? "CodeBuddy" : "Codex"} 暂不支持顺便问，Claude、Gemini、Pi 的对话能用`, level: "warning" });
+      if (this.isCodex || this.isCodebuddy || this.isDoubao) return notify({ title: `${this.isDoubao ? "豆包" : this.isCodebuddy ? "CodeBuddy" : "Codex"} 暂不支持顺便问，Claude、Gemini、Pi 的对话能用`, level: "warning" });
       if (raw == null) { this.input.set_value(""); this.saveDraft(); }
       this.askBtw(cx, this.addr, q, this.isAgy ? "agy" : this.isPi ? "pi" : "claude");
       return;

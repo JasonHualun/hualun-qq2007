@@ -22,10 +22,8 @@ export default class HualunWallet extends View {
     this.error = "";
     this.data = { updatedAt: "", accounts: [], apiBalances: [], credits: [], todayUsd: 0, summary: {} };
     this.editAccId = null;
-    this.editCreditId = null;
     this.confirmDelAcc = null;
     this.renameIn = InputState.new({ placeholder: "输入账号昵称，如 Gemini 主号" });
-    this.creditIn = InputState.new({ placeholder: "输入当前剩余积分数字" });
     this.refresh(cx, false);
   }
 
@@ -93,23 +91,6 @@ export default class HualunWallet extends View {
     }
   }
 
-  async saveCredit(cx) {
-    const cid = this.editCreditId;
-    const val = (this.creditIn.value() || "").trim();
-    if (!cid || !val) return;
-    this.editCreditId = null;
-    cx.notify();
-    try {
-      const out = await exec(this.walletBin(), ["set-credit", "--id", cid, "--remaining", val], { timeout: 10000 });
-      const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
-      if (res.ok === false) throw new Error(res.error || "更新失败");
-      notify({ title: "额度账本", body: res.message || "已更新积分" });
-      await this.refresh(cx, false);
-    } catch (e) {
-      notify({ title: "更新积分失败", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
-    }
-  }
-
   renderBtn(pal, id, label, tone, onClick) {
     const isDanger = tone === "danger";
     const isGreen = tone === "green";
@@ -136,7 +117,6 @@ export default class HualunWallet extends View {
     const pal = shared("hualun.qqPalette") ?? DEFAULT_PAL;
     const accounts = this.data.accounts || [];
     const apiBalances = this.data.apiBalances || [];
-    const credits = this.data.credits || [];
     const unread = shared("hualun.memoryUnread") || 0;
 
     return v_flex().size_full().bg(pal.chatBg).border_1().border_color(pal.barBorder).rounded(6).overflow_hidden()
@@ -235,36 +215,6 @@ export default class HualunWallet extends View {
                   .child(div().text_size(18).font_bold().text_color(b.low ? "#cf1322" : "#1f7a34").child(`${b.symbol}${b.total.toFixed(2)}`))
                   .child(div().text_size(11).text_color(pal.headSub).child(`充值 ${b.symbol}${b.toppedUp.toFixed(2)} · 赠送 ${b.symbol}${b.granted.toFixed(2)}`))
                   .when(b.low, (warn) => warn.child(div().px(5).py(1).rounded(3).bg("#fff1f0").text_size(10.5).font_bold().text_color("#cf1322").child("⚠ 余额偏低，记得补钱"))))))))
-            .when(Boolean(w.url), (el) => el.child(this.renderBtn(pal, `wal-aopen-${i}`, "🌐 官网充值/明细", "normal", () => exec("open", [w.url]).catch(() => {})))))))
-        // Section 3: Credit-based platforms (CodeBuddy / Doubao)
-        .child(v_flex().gap(6)
-          .child(h_flex().items_center().justify_between().px(2)
-            .child(div().text_size(12.5).font_bold().text_color(pal.navText).child("🎫 积分制平台账本（CodeBuddy / 豆包）"))
-            .child(div().text_size(11).text_color(pal.headSub).child("命令行暂无官方积分接口，点去官网看一眼即可随手登记")))
-          .children(credits.map((c, i) => {
-            const isEd = this.editCreditId === c.id;
-            const low = c.remaining != null && c.warnBelow != null && Number(c.remaining) < Number(c.warnBelow);
-            return h_flex().id(`wal-cr-${i}`).w_full().p(10).gap(10).items_center().rounded(5)
-              .bg(pal.msgBg).border_1().border_color(low ? "#e58c86" : pal.borderSoft)
-              .child(v_flex().flex_1().gap(3)
-                .child(h_flex().gap(8).items_center()
-                  .child(div().text_size(13).font_bold().text_color(pal.text).child(c.name))
-                  .child(div().text_size(14).font_bold().text_color(c.remaining == null ? pal.headSub : (low ? "#cf1322" : "#1f7a34"))
-                    .child(c.remaining == null ? "未登记" : `${c.remaining} ${c.unit || "积分"}`))
-                  .when(low, (w) => w.child(div().px(5).py(1).rounded(3).bg("#fff1f0").text_size(10.5).font_bold().text_color("#cf1322").child("⚠ 积分偏低")))
-                  .when(Boolean(c.updatedAt), (t) => t.child(div().text_size(10.5).text_color(pal.headSub).child(`更新于 ${c.updatedAt}`))))
-                .child(div().text_size(11).text_color(pal.headSub).child(c.note || "")))
-              .when(isEd, (t) => t.child(h_flex().gap(5).items_center()
-                .child(div().w(120).h(22).px(6).flex().items_center().rounded(3).bg(pal.msgBg).border_1().border_color(pal.primary)
-                  .child(Input.new(this.creditIn).w_full().text_size(11.5).text_color(pal.text)))
-                .child(this.renderBtn(pal, `wal-cr-ok-${i}`, "保存", "green", (_e, cx) => this.saveCredit(cx)))
-                .child(this.renderBtn(pal, `wal-cr-no-${i}`, "取消", "normal", (_e, cx) => { this.editCreditId = null; cx.notify(); }))))
-              .when(!isEd, (t) => t.child(this.renderBtn(pal, `wal-cr-ed-${i}`, "✎ 更新积分", "normal", (_e, cx) => {
-                this.editCreditId = c.id;
-                this.creditIn.set_value(c.remaining != null ? String(c.remaining) : "");
-                cx.notify();
-              })))
-              .when(Boolean(c.url), (t) => t.child(this.renderBtn(pal, `wal-cr-url-${i}`, "🌐 去官网查", "normal", () => exec("open", [c.url]).catch(() => {}))));
-          }))));
+            .when(Boolean(w.url), (el) => el.child(this.renderBtn(pal, `wal-aopen-${i}`, "🌐 官网充值/明细", "normal", () => exec("open", [w.url]).catch(() => {}))))))));
   }
 }

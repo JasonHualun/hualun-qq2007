@@ -3,7 +3,7 @@
 // 同时支持 Claude（~/.claude/projects/*/<会话号>.jsonl）与 Antigravity（~/.gemini/antigravity-cli/brain/<会话号>/.../transcript.jsonl）。
 import * as win from "./windows.js";
 const { isWin, readWindowsTranscript, winClaudeSession } = win;
-import { View, div, image } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile, openOverlay } from "herdr";
 // 正在拖桌宠企鹅：聊天记录暂时不让选字（见 hualun-pet；超过 1 分钟当作松手漏记，恢复）
@@ -330,7 +330,19 @@ export default class Chat extends View {
     this.compactingByAddr = new Map(); // addr -> { at }：一键压缩上下文进行中（防连点）
     this.recalledKeys = new Set();
     this.reqId = 0;
-    cx.timer.every(500, (cx) => { if (this.working) { this.dots = (this.dots + 1) % 3; cx.notify(); } });
+    cx.timer.every(500, (cx) => {
+      const ins = shared("hualun.chatInsert");
+      if (ins && ins.ts && ins.ts !== this.lastChatInsertTs) {
+        this.lastChatInsertTs = ins.ts;
+        setShared("hualun.chatInsert", null);
+        const cur = this.input.value() || "";
+        const next = cur ? `${cur}${cur.endsWith(" ") ? "" : " "}${ins.text}` : ins.text;
+        this.input.set_value(next);
+        this.saveDraft();
+        cx.notify();
+      }
+      if (this.working) { this.dots = (this.dots + 1) % 3; cx.notify(); }
+    });
     this.scroll = ScrollHandle.new();
     // 聊天内查找：⌘F 或工具栏「🔍 查找」打开，回车/↑ 往前（更早）找，↓ 往后找，Esc 关
     this.findOpen = false;
@@ -439,6 +451,35 @@ export default class Chat extends View {
     if (sig === this.chatFilesSig) return;
     this.chatFilesSig = sig;
     setShared("hualun.chatFiles", { key, files });
+  }
+
+  // AI 发来新的方案/文案/确认单等文档路径时，自动打开右侧面板并加载到「批注」页（不用等用户手动点卡片）。
+  // 过滤掉系统/规则/记忆等内部文件；历史老消息只登记不乱弹；切进刚出炉（2 分钟内）的新文档也会自动弹一次。
+  autoOpenDoc(key, msgs, switched) {
+    if (!key || !Array.isArray(msgs) || !msgs.length) return;
+    const SKIP = /(?:^|\/)(?:SKILL|MEMORY|AGENTS|CLAUDE|GEMINI|README|index|记忆规矩)\.md$|\/(?:\.claude|\.gemini|\.config|\.system_generated|hualun-chat\/paste)\//i;
+    const map = (this.seenDocByAddr ??= new Map());
+    const firstVisit = !map.has(key);
+    let seen = map.get(key);
+    if (!seen) { seen = new Set(); map.set(key, seen); }
+    const lastIdx = msgs.length - 1;
+    for (let i = 0; i < lastIdx; i++) {
+      const m = msgs[i];
+      if (m?.who === "ai") for (const p of docPaths(m.text)) seen.add(p);
+    }
+    const last = msgs[lastIdx];
+    if (last?.who !== "ai") return;
+    const docs = docPaths(last.text);
+    const fresh = docs.filter((p) => !seen.has(p) && !SKIP.test(p));
+    for (const p of docs) seen.add(p);
+    if (!fresh.length) return;
+    if (firstVisit || switched) {
+      const ts = Number(last.ts || 0);
+      if (!ts || Date.now() / 1000 - ts > 120) return;
+    }
+    setShared("hualun.openDoc", { path: fresh[0], t: Date.now() });
+    run("layout.select", { stack: "panel-body", child: "drawer" });
+    run("layout.show", { id: "panel" });
   }
 
   load(cx, force) {
@@ -569,21 +610,24 @@ export default class Chat extends View {
           if (prev[addr] !== data.title) setShared("hualun.chatTitles", { ...prev, [addr]: data.title });
         }
         const reconciled = this.reconcilePending(addr, msgs);
-        // 排队消息自动发：睡着了 / 正等拍板时不发，继续排着
         this.asleep = asleepOf(g);
-        if (!this.working && !this.asleep && (st !== "blocked" || retryable(g))) this.flushWaiting(cx, addr);
-        if (!force && !switched && !reconciled && stamp === this.stamp && addr === this.shown) return;
-        const grew = msgs.length !== this.msgs.length || switched || reconciled;
-        const stick = switched || this.isNearBottom();
-        this.stamp = stamp; this.shown = addr; this.msgs = msgs;
-        this.note = data.noread
-          ? "读不了 Codex 的聊天记录（会话是 zstd 压缩的）：在终端运行 brew install zstd，然后重开 Herdr。"
-          : (msgs.length ? "" : "还没有聊天记录。");
-        this.publishFiles(addr, msgs);
-        this.cache.set(addr, { stamp, title: this.title, agentLabel: this.agentLabel, isAgy: this.isAgy, msgs, activity: this.activity });
-        if (stick && (grew || force) && (msgs.length || (this.pendingByAddr.get(addr) || []).length)) {
-          this.pinBottom(cx);
+        const unchanged = !force && !switched && !reconciled && stamp === this.stamp && addr === this.shown;
+        if (!unchanged) {
+          const grew = msgs.length !== this.msgs.length || switched || reconciled;
+          const stick = switched || this.isNearBottom();
+          this.stamp = stamp; this.shown = addr; this.msgs = msgs;
+          this.note = data.noread
+            ? "读不了 Codex 的聊天记录（会话是 zstd 压缩的）：在终端运行 brew install zstd，然后重开 Herdr。"
+            : (msgs.length ? "" : "还没有聊天记录。");
+          this.publishFiles(addr, msgs);
+          this.autoOpenDoc(addr, msgs, switched);
+          this.cache.set(addr, { stamp, title: this.title, agentLabel: this.agentLabel, isAgy: this.isAgy, msgs, activity: this.activity });
+          if (stick && (grew || force) && (msgs.length || (this.pendingByAddr.get(addr) || []).length)) {
+            this.pinBottom(cx);
+          }
         }
+        // 排队消息自动发：必须放在 this.msgs = msgs 更新之后，并用最新 msgs 拍快照，避免快照滞后导致排队消息被误消。
+        if (!this.working && !this.asleep && (st !== "blocked" || retryable(g))) this.flushWaiting(cx, addr, msgs);
       } catch {
         if (myReq === this.reqId && !this.msgs.length) this.note = "读不到这个对话的记录。";
       } finally {
@@ -595,6 +639,7 @@ export default class Chat extends View {
 
   loadGroup(cx, grp, force) {
     const key = `grp:${grp.parent}`;
+    this.curFriend = null;
     const switched = key !== this.shown;
     if (key !== this.draftAddr) this.switchDraft(key);
     if (!switched && this.busy && !force) return;
@@ -696,6 +741,7 @@ export default class Chat extends View {
         const stick = switched || this.isNearBottom();
         this.stamp = stamp; this.shown = key; this.msgs = msgs; this.note = msgs.length ? "" : "群里还没人发言，发一句开场吧~";
         this.publishFiles(key, msgs);
+        this.autoOpenDoc(key, msgs, switched);
         this.cache.set(key, { stamp, title: this.title, agentLabel: this.agentLabel, msgs, activity: this.activity });
         if (stick && (grew || force) && msgs.length) {
           this.pinBottom(cx);
@@ -1057,7 +1103,8 @@ export default class Chat extends View {
       for (let k = start; k < realMe.length; k++) {
         if (used.has(k)) continue;
         const got = normMsg(realMe[k].text);
-        const textMatch = want.length > 0 && got.length > 0 && (got === want || got.includes(want) || want.includes(got));
+        const minLen = Math.min(want.length, got.length);
+        const textMatch = want.length > 0 && got.length > 0 && (got === want || (minLen >= 12 && (got.includes(want) || want.includes(got))));
         const picMatch = item.pics.length > 0 && item.pics.every((pic) => got.includes(pic.file));
         if (textMatch || picMatch) {
           matched = k;
@@ -1161,13 +1208,13 @@ export default class Chat extends View {
   }
 
   // 把指定对话本地排队区（waiting）的第一条消息发出去（仅在当前无在途消息时触发）。
-  flushWaiting(cx, addr) {
+  flushWaiting(cx, addr, freshMsgs = null) {
     const q = this.pendingByAddr.get(addr);
     if (!q || !q.length) return;
     if (q.some((p) => p.status === "sending" || p.status === "queued")) return;
     const next = q.find((p) => p.status === "waiting");
     if (!next) return;
-    const snap = this.snapshotBase(addr);
+    const snap = this.snapshotBase(addr, freshMsgs);
     next.baseMeCount = snap.baseMeCount;
     next.baseTail = snap.baseTail;
     next.t = nowHM();
@@ -1203,8 +1250,8 @@ export default class Chat extends View {
     cx.timer.after(1500, (cx) => this.load(cx, true));
   }
 
-  snapshotBase(addr) {
-    const targetMsgs = addr === this.shown ? this.msgs : (this.cache.get(addr)?.msgs || []);
+  snapshotBase(addr, freshMsgs = null) {
+    const targetMsgs = freshMsgs || (addr === this.shown ? this.msgs : (this.cache.get(addr)?.msgs || []));
     const realMe = targetMsgs.filter((m) => m.who === "me");
     return { baseMeCount: realMe.length, baseTail: realMe.slice(-5).map(meSig) };
   }
@@ -1270,19 +1317,40 @@ export default class Chat extends View {
           return;
         }
         cx.notify();
-        // Antigravity(agy) TUI 偶尔会吞掉 bracketed paste 紧跟的回车，350ms 后若仍未进入 working 就补敲一次 Enter。
+        // Antigravity(agy) TUI 偶尔会吞掉 bracketed paste 紧跟的回车（尤其在配额重置/error 状态下）：
+        // 350ms（以及若仍在 error/idle 则 1200ms）后检查：
+        // - 若为 idle 直接补敲一次 Enter；
+        // - 若停在 error 且 status_ms 没推进，先确认终端底部输入框确实留着刚发的字，再补敲 Enter 激活（输入框已空则不乱敲）。
         if (item.isAgyTarget) {
-          cx.timer.after(350, (cx) => {
-            cx.spawn(async () => {
-              try {
-                const gr = await exec("hc", ["get", item.addr, "--json"]);
-                const g = JSON.parse(gr.stdout);
-                // 只在 idle（字贴进去了但回车被吞）时补敲；等拍板时按回车会替用户选了弹窗默认项。
-                // 停在报错上时不补：空回车会把 error 刷成 idle，下面的看门狗就分不清它是「又报错了」还是在正常干活
-                if (stateOf(g) === "idle") await exec("hc", ["keys", item.addr, "enter"]);
-              } catch {}
-            });
-          });
+          const headKey = String(item.text ?? "").replace(/\s+/g, "").slice(0, 12);
+          let nudged = false;
+          const tryNudgeEnter = async () => {
+            if (nudged || item.attempt !== attempt) return;
+            try {
+              const gr = await exec("hc", ["get", item.addr, "--json"]);
+              const g = JSON.parse(gr.stdout);
+              const st = stateOf(g);
+              if (st === "working") { nudged = true; return; }
+              const progressed = (typeof baseTurn === "number" && typeof g.turn === "number" && g.turn > baseTurn)
+                || (typeof baseStatusMs === "number" && typeof g.status_ms === "number" && g.status_ms > baseStatusMs);
+              if (progressed) { nudged = true; return; }
+              if (st === "idle") {
+                nudged = true;
+                await exec("hc", ["keys", item.addr, "enter"]);
+                return;
+              }
+              if (wasError && st === "error" && headKey) {
+                const rd = await exec("hc", ["read", item.addr]).catch(() => null);
+                const tail = String(rd?.stdout || "").split("\n").slice(-6).join("").replace(/\s+/g, "");
+                if (tail.includes(headKey)) {
+                  nudged = true;
+                  await exec("hc", ["keys", item.addr, "enter"]);
+                }
+              }
+            } catch {}
+          };
+          cx.timer.after(350, (cx) => cx.spawn(tryNudgeEnter));
+          if (wasError) cx.timer.after(1200, (cx) => cx.spawn(tryNudgeEnter));
         }
         cx.timer.after(700, (cx) => this.load(cx, true));
         cx.timer.after(1800, (cx) => this.load(cx, true));
@@ -1561,6 +1629,7 @@ export default class Chat extends View {
     const list = this.friendList ?? [];
     const hit = list.find((f) => f?.name && cands.some((c) => c === f.name || c.includes(f.name)))
       || list.find((f) => f?.name && core(f.name).length >= 3 && cands.some((c) => core(c) === core(f.name)));
+    this.curFriend = hit || null;
     if (!hit) return "";
     // 同一个 Bot 开了好几个时标签名是「2号·Bot本名」，保留编号好区分；本名部分用好友名单里的现名
     const num = /^\s*(\d+\s*号)\s*·/.exec(tab?.named ? tab.name : "")?.[1];
@@ -1614,11 +1683,18 @@ export default class Chat extends View {
               if (r.code === 0) {
                 ok++;
                 if (m.isAgy) {
+                  const headKey = String(finalMsg ?? "").replace(/\s+/g, "").slice(0, 12);
                   cx.timer.after(350, (cx) => cx.spawn(async () => {
                     try {
                       const gr = await exec("hc", ["get", m.addr, "--json"]);
-                      // 只在 idle 时补敲回车；等拍板时按回车会替用户选了弹窗默认项
-                      if (stateOf(JSON.parse(gr.stdout)) === "idle") await exec("hc", ["keys", m.addr, "enter"]);
+                      const st = stateOf(JSON.parse(gr.stdout));
+                      if (st === "idle") {
+                        await exec("hc", ["keys", m.addr, "enter"]);
+                      } else if (st === "error" && headKey) {
+                        const rd = await exec("hc", ["read", m.addr]).catch(() => null);
+                        const tail = String(rd?.stdout || "").split("\n").slice(-6).join("").replace(/\s+/g, "");
+                        if (tail.includes(headKey)) await exec("hc", ["keys", m.addr, "enter"]);
+                      }
                     } catch {}
                   }));
                 }
@@ -1966,6 +2042,11 @@ export default class Chat extends View {
     if (shared("hualun.ctxPct") !== ctx) setShared("hualun.ctxPct", ctx);
     const head = gloss(h_flex().h(30).flex_none().px(10).gap(8).items_center().border_b(1).border_color(pal.border), pal.headTop, pal.headBot, 30)
       .text_size(12)
+      .child(div().id("chh-sidebar").relative().flex_none().h(22).px(6).flex().items_center().rounded(3).cursor_pointer()
+        .bg(pal.msgBg).border_1().border_color(pal.btnBorder).text_color(pal.btnText).hover((s) => s.opacity(0.85))
+        .tooltip("显示 / 隐藏左侧会话栏（⌘B）")
+        .on_click(() => run("layout.toggle", { id: "sidebar" }))
+        .child(svg("mods/workspace-chrome/sidebar.svg").size(13)))
       .when(Boolean(grp?.parent), (el) => el.child(div().relative().flex_none().px(5).h(17).flex().items_center().rounded(2)
         .bg(pal.primary).text_size(10.5).font_bold().text_color("#ffffff").child("👥 QQ群")))
       .when(Boolean(grp?.parent && this.groupMode), (el) => el.child(div().relative().flex_none().px(5).h(17).flex().items_center().rounded(2)
@@ -2060,6 +2141,13 @@ export default class Chat extends View {
         .child(div().relative().child(tbtn("ct-compact", compacting ? "⏳ 压缩中" : "🗜 压缩", (cx) => this.compact(cx))
           .tooltip("把前面的长对话整理成精简摘要，给 AI 腾脑容量、省额度，不丢重点（页面聊天记录还在；Claude / Gemini / DeepSeek / Codex / Pi 通用）")))
         .child(div().relative().child(tbtn("ct-quick", "▶ 快捷", (cx) => this.toggleQuick(cx))))
+        .child(div().relative().child(tbtn("ct-bg", "⏰ 后台", () => openOverlay({
+          mod: "hualun-bg", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84,
+          props: this.curFriend ? { ownerId: this.curFriend.id, ownerName: this.curFriend.name } : {},
+        })).tooltip("查看该好友名下的本地定时任务与常驻脚本")))
+        .child(div().relative().child(tbtn("ct-armory", "⚔️ 武器库", () => openOverlay({
+          mod: "hualun-armory", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84,
+        })).tooltip("打开武器库，点「📎 用这个」可直接插进当前聊天框")))
         .when(this.working, (el) => el.child(div().relative().child(div().id("ct-stop").px(7).h(21).flex().items_center().rounded(3).cursor_pointer()
           .border_1().border_color("#e58c86").bg("#fff5f5").text_size(11.5).font_semibold().text_color("#c9382e")
           .hover((s) => s.bg("#c9382e").text_color("#ffffff"))

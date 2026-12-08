@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""herdr-memory: 4-layer rules & memory manager for Hualun QQ2007.
+
+Layers:
+  1. global_shared  - Shared global rules & long-term memory (e.g. LLM Wiki/shared/全员共享/)
+  2. agent_rules    - Per-Agent standalone global rules (Claude/Gemini/Codex/Hermes)
+  3. bot_memory     - Per-Bot MEMORY.md & topic notes (<dataDir>/bots/<id>/)
+  4. project_memory - Project-level CLAUDE.md / AGENTS.md & ~/.claude/projects/*/memory/*.md grouped by project folder
+
+Subcommands:
+  scan
+  read       --path PATH
+  save       --path PATH   (reads UTF-8 content from stdin)
+  mark-seen  --path PATH | --all
+  sync-shared
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+
+
+def get_data_dir() -> Path:
+    default_dir = HOME / ".claude" / "herdr-quota"
+    ptr = HOME / ".config" / "herdr-app" / "hualun-qq2007.json"
+    if ptr.exists():
+        try:
+            d = json.loads(ptr.read_text(encoding="utf-8")).get("dataDir")
+            if isinstance(d, str) and d.strip():
+                p = Path(os.path.expanduser(d.strip()))
+                if p.is_absolute():
+                    return p
+        except Exception:
+            pass
+    return default_dir
+
+
+def find_shared_root() -> Path:
+    """Discover shared/ parent via skill-share symlink (no hardcoded personal paths)."""
+    for adir in (HOME / ".claude" / "skills", HOME / ".gemini" / "config" / "skills", HOME / ".codex" / "skills"):
+        ss = adir / "skill-share"
+        if ss.is_symlink():
+            try:
+                real = ss.resolve()
+                # real = .../shared/skills/skill-share -> shared/ is real.parent.parent
+                if real.parent.parent.is_dir():
+                    return real.parent.parent
+            except OSError:
+                pass
+    cand = HOME / "Documents" / "Obsidian Vault" / "LLM Wiki" / "shared"
+    return cand if cand.is_dir() else Path("")
+
+
+def load_friends(data_dir: Path) -> dict:
+    fp = data_dir / "friends.json"
+    if not fp.exists():
+        return {}
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+        items = raw if isinstance(raw, list) else raw.get("friends", raw.get("bots", []))
+        return {str(b["id"]): b for b in items if isinstance(b, dict) and b.get("id")}
+    except Exception:
+        return {}
+
+
+def seen_file(data_dir: Path) -> Path:
+    return data_dir / "memory-seen.json"
+
+
+def load_seen(data_dir: Path) -> dict:
+    p = seen_file(data_dir)
+    if not p.exists():
+        return {"initialized": False, "files": {}}
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and isinstance(d.get("files"), dict):
+            return d
+    except Exception:
+        pass
+    return {"initialized": False, "files": {}}
+
+
+def save_seen(data_dir: Path, data: dict):
+    data_dir.mkdir(parents=True, exist_ok=True)
+    seen_file(data_dir).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def file_fingerprint(p: Path) -> dict:
+    try:
+        st = p.stat()
+        txt = p.read_text(encoding="utf-8", errors="ignore")
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        h = hashlib.sha1(txt.encode("utf-8", errors="ignore")).hexdigest()[:12]
+        return {"mtime": st.st_mtime, "size": st.st_size, "hash": h, "lines": lines[-200:]}
+    except Exception:
+        return {"mtime": 0.0, "size": 0, "hash": "", "lines": []}
+
+
+def fmt_time(ts: float) -> str:
+    if not ts:
+        return ""
+    return datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
+
+
+def read_md_cn_title(p: Path, fallback: str) -> str:
+    """Extract clean Chinese title from frontmatter name/title or first # heading."""
+    if fallback in ("MEMORY.md", "CLAUDE.md", "AGENTS.md"):
+        return {"MEMORY.md": "项目记忆索引", "CLAUDE.md": "项目规则 (CLAUDE.md)", "AGENTS.md": "项目规则 (AGENTS.md)"}[fallback]
+    try:
+        head = p.read_text(encoding="utf-8", errors="ignore")[:1200]
+        for rx in (r"^title:\s*(.+)$", r"^name:\s*(.+)$", r"^#\s+(.+)$"):
+            m = re.search(rx, head, re.M)
+            if m:
+                val = re.sub(r"[`*_]", "", m.group(1)).strip().strip('"').strip("'")
+                if val and len(val) <= 36:
+                    return val
+    except Exception:
+        pass
+    return p.stem
+
+
+def claude_encode_path(p: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "-", p)
+
+
+def resolve_claude_project_cwd(pdir: Path, known_dirs: list) -> tuple:
+    """Return (display_project_name, real_project_path_short)."""
+    # 1. Read real cwd from recent session .jsonl in this Claude project dir
+    for jf in sorted(pdir.glob("*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True)[:3]:
+        try:
+            with jf.open("r", encoding="utf-8", errors="ignore") as f:
+                for _ in range(20):
+                    line = f.readline()
+                    if not line:
+                        break
+                    if '"cwd"' in line:
+                        d = json.loads(line)
+                        cwd = str(d.get("cwd") or "").strip()
+                        if cwd:
+                            pp = Path(cwd)
+                            home_s = str(HOME)
+                            short_p = ("~" + cwd[len(home_s):]) if cwd.startswith(home_s) else cwd
+                            # Use last 2 segments if parent is a project folder
+                            if pp == HOME:
+                                return "用户主目录 (~)", "~"
+                            name = f"{pp.parent.name}/{pp.name}" if pp.name in ("管家", "src", "app") else pp.name
+                            return name, short_p
+        except Exception:
+            pass
+
+    # 2. Match encoded folder name against real local project directories
+    enc = pdir.name
+    for d in known_dirs:
+        if claude_encode_path(d) == enc:
+            pp = Path(d)
+            home_s = str(HOME)
+            short_p = ("~" + d[len(home_s):]) if d.startswith(home_s) else d
+            return pp.name, short_p
+
+    # 3. Fallback readable segment
+    s = enc.strip("-")
+    parts = [x for x in s.split("-") if x]
+    for marker in ("项目", "projects", "workspace", "repos"):
+        if marker in parts:
+            idx = len(parts) - 1 - parts[::-1].index(marker)
+            tail = parts[idx + 1:]
+            if tail:
+                return tail[-1], enc
+    return (parts[-1] if parts else enc), enc
+
+
+def collect_items(data_dir: Path, include_workbuddy: bool = False) -> tuple:
+    """Return (items_list, allowed_roots_list, shared_sync_script_path)."""
+    shared_root = find_shared_root()
+    friends = load_friends(data_dir)
+    items = []
+    allowed_paths = set()
+    sync_script = ""
+
+    def add_item(layer: str, group: str, title: str, path: Path, bot_id: str = "", editable: bool = True, is_shared_master: bool = False, display_path: str = "", movable: bool = False):
+        rp = str(path.resolve())
+        allowed_paths.add(rp)
+        st = path.stat()
+        home_s = str(HOME)
+        short_rp = ("~" + rp[len(home_s):]) if rp.startswith(home_s) else rp
+        items.append({
+            "id": hashlib.sha1(rp.encode("utf-8")).hexdigest()[:12],
+            "layer": layer,
+            "group": group,
+            "title": title,
+            "path": rp,
+            "displayPath": display_path or short_rp,
+            "botId": bot_id,
+            "editable": editable,
+            "movable": movable,
+            "isSharedMaster": is_shared_master,
+            "mtime": st.st_mtime,
+            "updatedAt": fmt_time(st.st_mtime),
+            "size": st.st_size,
+        })
+
+    # Layer 1: Global shared rules
+    if shared_root and shared_root.is_dir():
+        gs_dir = shared_root / "全员共享"
+        if gs_dir.is_dir():
+            if (gs_dir / "shared_sync.py").exists():
+                sync_script = str((gs_dir / "shared_sync.py").resolve())
+            for md in sorted(gs_dir.glob("*.md")):
+                if md.name.startswith("."):
+                    continue
+                add_item("global_shared", "全员共享母本", md.stem, md, is_shared_master=True)
+
+    # Layer 2: Per-Agent standalone global rules & memories (excluding workbuddy)
+    agent_rule_files = [
+        ("Claude", "Claude 全局规则", HOME / ".claude" / "CLAUDE.md"),
+        ("Gemini", "Gemini 全局规则", HOME / ".gemini" / "config" / "GEMINI.md"),
+        ("Gemini", "Gemini 全局规则 (旧)", HOME / ".gemini" / "GEMINI.md"),
+        ("Codex", "Codex 全局规则", HOME / ".codex" / "AGENTS.md"),
+        ("DeepSeek", "DeepSeek 全局规则", HOME / ".claude-deepseek" / "CLAUDE.md"),
+        ("Hermes", "Hermes 人设与灵魂", HOME / ".hermes" / "SOUL.md"),
+        ("Hermes", "Hermes 行为规则", HOME / ".hermes" / "AGENTS.md"),
+        ("Hermes", "Hermes 全局记忆", HOME / ".hermes" / "memories" / "MEMORY.md"),
+        ("Hermes", "Hermes 用户档案", HOME / ".hermes" / "memories" / "USER.md"),
+        ("Pi", "Pi 全局规则", HOME / ".pi" / "agent" / "AGENTS.md"),
+        ("CodeBuddy", "CodeBuddy 全局规则", HOME / ".codebuddy" / "CLAUDE.md"),
+        ("豆包", "豆包全局规则", HOME / ".doubao" / "CLAUDE.md"),
+        ("dsh", "本地 Inkling 规则", HOME / ".dsh" / "AGENTS.md"),
+    ]
+    for grp, title, p in agent_rule_files:
+        if p.exists() and p.is_file():
+            add_item("agent_rules", grp, title, p)
+
+    # WorkBuddy rules & memories (only when explicitly enabled by GUI; blocked under Claude Code)
+    wb_dir = HOME / ".workbuddy"
+    if include_workbuddy and wb_dir.is_dir():
+        wb_labels = {
+            "SOUL.md": "WorkBuddy 人设与灵魂",
+            "IDENTITY.md": "WorkBuddy 身份设定",
+            "USER.md": "WorkBuddy 用户档案",
+            "MEMORY.md": "WorkBuddy 全局记忆",
+        }
+        for fn, label in wb_labels.items():
+            p = wb_dir / fn
+            if p.exists() and p.is_file():
+                add_item("agent_rules", "WorkBuddy", label, p)
+        for udir in sorted(wb_dir.glob("user-*-personal")):
+            if udir.is_dir():
+                for fn, label in wb_labels.items():
+                    p = udir / fn
+                    if p.exists() and p.is_file():
+                        add_item("agent_rules", "WorkBuddy", f"{label}（个人空间）", p)
+        wb_mem = wb_dir / "memory"
+        if wb_mem.is_dir():
+            for md in sorted(wb_mem.glob("*.md")):
+                if md.name.startswith("."):
+                    continue
+                # Skip daily journal files (YYYY-MM-DD.md), only keep persistent memory books
+                if re.match(r"^\d{4}-\d{2}-\d{2}\.md$", md.name):
+                    continue
+                t = "WorkBuddy 记忆总表" if md.name.endswith("_memory.md") else f"WorkBuddy 记忆 ({md.stem})"
+                add_item("agent_rules", "WorkBuddy", t, md)
+
+    # Layer 3: Bot memory books (<dataDir>/bots/<id>/*.md)
+    bots_dir = data_dir / "bots"
+    if bots_dir.is_dir():
+        rule_md = bots_dir / "记忆规矩.md"
+        if rule_md.exists():
+            add_item("bot_memory", "通用规矩", "Bot 记忆规矩", rule_md)
+        for sub in sorted(bots_dir.iterdir()):
+            if not sub.is_dir() or sub.name.startswith("."):
+                continue
+            bid = sub.name
+            f = friends.get(bid)
+            bname = f["name"] if f else bid
+            for md in sorted(sub.glob("*.md")):
+                if md.name.startswith("."):
+                    continue
+                t = "主记忆本" if md.name == "MEMORY.md" else md.stem
+                add_item("bot_memory", bname, t, md, bot_id=bid)
+
+    # Layer 4: Project-level rules & memories (grouped by project folder)
+    seen_real_proj = set()
+    # 4a. Project roots from friends.json cwd
+    proj_parents = set()
+    for f in friends.values():
+        cwd = (f.get("cwd") or "").strip()
+        if cwd and os.path.isdir(os.path.expanduser(cwd)):
+            p = Path(os.path.expanduser(cwd)).resolve()
+            proj_parents.add(p.parent)
+            if str(p) not in seen_real_proj:
+                seen_real_proj.add(str(p))
+                for fn in ("CLAUDE.md", "AGENTS.md", "MEMORY.md"):
+                    fp = p / fn
+                    if fp.exists() and fp.is_file():
+                        add_item("project_memory", p.name, fn, fp)
+
+    # 4b. Sibling project folders under common project root
+    for parent in sorted(proj_parents):
+        if not parent.is_dir() or parent == HOME:
+            continue
+        try:
+            for sub in sorted(parent.iterdir()):
+                if not sub.is_dir() or sub.name.startswith("."):
+                    continue
+                rp = str(sub.resolve())
+                if rp in seen_real_proj:
+                    continue
+                seen_real_proj.add(rp)
+                for fn in ("CLAUDE.md", "AGENTS.md", "MEMORY.md"):
+                    fp = sub / fn
+                    if fp.exists() and fp.is_file():
+                        add_item("project_memory", sub.name, fn, fp)
+        except OSError:
+            pass
+
+    # Collect known real project directories from friends' cwd parents (no personal hardcoded paths)
+    known_dirs = []
+    for base_cand in sorted(proj_parents):
+        if base_cand.is_dir() and base_cand != HOME:
+            try:
+                for sub in base_cand.iterdir():
+                    if sub.is_dir() and not sub.name.startswith("."):
+                        known_dirs.append(str(sub))
+                        for sub2 in sub.iterdir():
+                            if sub2.is_dir() and not sub2.name.startswith("."):
+                                known_dirs.append(str(sub2))
+            except OSError:
+                pass
+
+    # 4c. Claude per-project memory files (~/.claude/projects/*/memory/*.md)
+    cproj = HOME / ".claude" / "projects"
+    if cproj.is_dir():
+        for pdir in sorted(cproj.iterdir()):
+            mdir = pdir / "memory"
+            if not mdir.is_dir():
+                continue
+            pname, real_proj_path = resolve_claude_project_cwd(pdir, known_dirs)
+            for md in sorted(mdir.glob("*.md")):
+                if md.name.startswith("."):
+                    continue
+                t = read_md_cn_title(md, md.name)
+                add_item(
+                    "project_memory", pname, t, md,
+                    display_path=f"项目路径：{real_proj_path}  ·  文件：{md.name}",
+                    movable=(md.name != "MEMORY.md"),
+                )
+
+    return items, allowed_paths, sync_script
+
+
+def compute_diff_state(items: list, data_dir: Path) -> list:
+    seen = load_seen(data_dir)
+    is_first = not seen.get("initialized")
+    files_map = seen.get("files", {})
+    now = time.time()
+    changed_seen = False
+
+    for it in items:
+        p = Path(it["path"])
+        fp = file_fingerprint(p)
+        rec = files_map.get(it["path"])
+        if rec is None:
+            if is_first:
+                # On very first run: only highlight files updated within last 48 hours so user isn't flooded
+                if now - fp["mtime"] <= 48 * 3600:
+                    it["hasNew"] = True
+                    it["newCount"] = min(len(fp["lines"]), 5)
+                    it["newLines"] = fp["lines"][-5:]
+                else:
+                    it["hasNew"] = False
+                    it["newCount"] = 0
+                    it["newLines"] = []
+                    files_map[it["path"]] = fp
+                    changed_seen = True
+            else:
+                it["hasNew"] = True
+                it["newCount"] = len(fp["lines"])
+                it["newLines"] = fp["lines"][-8:]
+        else:
+            if fp["hash"] != rec.get("hash"):
+                old_set = set(rec.get("lines") or [])
+                added = [ln for ln in fp["lines"] if ln not in old_set]
+                it["hasNew"] = True
+                it["newCount"] = len(added) if added else 1
+                it["newLines"] = added[-8:]
+            else:
+                it["hasNew"] = False
+                it["newCount"] = 0
+                it["newLines"] = []
+
+    if is_first or changed_seen:
+        seen["initialized"] = True
+        seen["files"] = files_map
+        save_seen(data_dir, seen)
+
+    return items
+
+
+def do_scan(include_workbuddy: bool = False):
+    data_dir = get_data_dir()
+    items, _, sync_script = collect_items(data_dir, include_workbuddy=include_workbuddy)
+    items = compute_diff_state(items, data_dir)
+
+    # Sort by hierarchy: global_shared -> agent_rules -> bot_memory -> project_memory; within each layer: hasNew first, then mtime descending
+    layer_order = {"global_shared": 0, "agent_rules": 1, "bot_memory": 2, "project_memory": 3}
+    agent_order = {"Claude": 0, "Gemini": 1, "Codex": 2, "DeepSeek": 3, "Hermes": 4, "WorkBuddy": 5}
+    items.sort(key=lambda x: (
+        layer_order.get(x["layer"], 9),
+        agent_order.get(x["group"], 99) if x["layer"] == "agent_rules" else 0,
+        not x["hasNew"],
+        -x["mtime"],
+        x["group"],
+        x["title"],
+    ))
+
+    summary = {
+        "total": len(items),
+        "unreadTotal": sum(1 for x in items if x["hasNew"]),
+        "globalShared": sum(1 for x in items if x["layer"] == "global_shared"),
+        "agentRules": sum(1 for x in items if x["layer"] == "agent_rules"),
+        "botMemory": sum(1 for x in items if x["layer"] == "bot_memory"),
+        "projectMemory": sum(1 for x in items if x["layer"] == "project_memory"),
+        "canSyncShared": bool(sync_script),
+    }
+
+    print(json.dumps({
+        "updatedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "items": items,
+        "summary": summary,
+    }, ensure_ascii=False))
+
+
+def validate_allowed_path(path_str: str, data_dir: Path, include_workbuddy: bool = False) -> Path:
+    _, allowed, _ = collect_items(data_dir, include_workbuddy=include_workbuddy)
+    rp = str(Path(path_str).resolve())
+    if rp not in allowed:
+        raise ValueError("该文件不在记忆本/规则管理白名单内，拒绝访问")
+    return Path(rp)
+
+
+def do_read(path_str: str, include_workbuddy: bool = False):
+    data_dir = get_data_dir()
+    p = validate_allowed_path(path_str, data_dir, include_workbuddy=include_workbuddy)
+    content = p.read_text(encoding="utf-8", errors="replace")
+    seen = load_seen(data_dir)
+    rec = seen.get("files", {}).get(str(p))
+    fp = file_fingerprint(p)
+    new_lines = []
+    has_new = False
+    if rec is None or fp["hash"] != rec.get("hash"):
+        old_set = set((rec or {}).get("lines") or [])
+        new_lines = [ln for ln in fp["lines"] if ln not in old_set][-12:]
+        has_new = True
+    print(json.dumps({
+        "ok": True,
+        "path": str(p),
+        "content": content,
+        "hasNew": has_new,
+        "newLines": new_lines,
+    }, ensure_ascii=False))
+
+
+def do_save(path_str: str, from_file: str = "", include_workbuddy: bool = False):
+    data_dir = get_data_dir()
+    p = validate_allowed_path(path_str, data_dir, include_workbuddy=include_workbuddy)
+    if from_file:
+        fp_in = Path(from_file).resolve()
+        # Strict allowlist: only read & clean temp files named .mem-save-*.tmp inside data_dir or /tmp
+        allowed_tmp_dirs = {data_dir.resolve(), Path("/tmp").resolve()}
+        if not (fp_in.name.startswith(".mem-save-") and fp_in.name.endswith(".tmp") and fp_in.parent in allowed_tmp_dirs):
+            raise ValueError("非法的临时保存文件路径")
+        new_content = fp_in.read_text(encoding="utf-8")
+        try:
+            fp_in.unlink(missing_ok=True)
+        except OSError:
+            pass
+    else:
+        new_content = sys.stdin.read()
+    # Backup to <dataDir>/memory-backups/
+    bak_dir = data_dir / "memory-backups"
+    bak_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    bak_name = f"{p.parent.name}_{p.name}.{ts}.bak"
+    shutil.copy2(p, bak_dir / bak_name)
+
+    p.write_text(new_content, encoding="utf-8")
+
+    # Update seen snapshot so user's own edit isn't flagged as unread
+    seen = load_seen(data_dir)
+    seen["initialized"] = True
+    seen.setdefault("files", {})[str(p)] = file_fingerprint(p)
+    save_seen(data_dir, seen)
+
+    print(json.dumps({"ok": True, "message": f"已保存「{p.name}」（原文件已自动备份）"}, ensure_ascii=False))
+
+
+def do_mark_seen(path_str: str, mark_all: bool, include_workbuddy: bool = False):
+    data_dir = get_data_dir()
+    items, _, _ = collect_items(data_dir, include_workbuddy=include_workbuddy)
+    seen = load_seen(data_dir)
+    seen["initialized"] = True
+    files_map = seen.setdefault("files", {})
+
+    if mark_all:
+        for it in items:
+            files_map[it["path"]] = file_fingerprint(Path(it["path"]))
+        save_seen(data_dir, seen)
+        print(json.dumps({"ok": True, "message": "已将全部记忆和规则标为已读"}, ensure_ascii=False))
+        return
+
+    p = validate_allowed_path(path_str, data_dir, include_workbuddy=include_workbuddy)
+    files_map[str(p)] = file_fingerprint(p)
+    save_seen(data_dir, seen)
+    print(json.dumps({"ok": True, "message": f"已标为已读：{p.name}"}, ensure_ascii=False))
+
+
+def do_sync_shared():
+    data_dir = get_data_dir()
+    _, _, sync_script = collect_items(data_dir)
+    if not sync_script or not os.path.exists(sync_script):
+        raise ValueError("未找到 shared_sync.py")
+    r = subprocess.run([sys.executable, sync_script], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or r.stdout.strip() or "同步失败")
+    print(json.dumps({"ok": True, "message": "已同步全员共享规则到各 Agent"}, ensure_ascii=False))
+
+
+def do_move_project(path_str: str, target_dir_str: str):
+    data_dir = get_data_dir()
+    src = validate_allowed_path(path_str, data_dir)
+    cproj_root = (HOME / ".claude" / "projects").resolve()
+    if not str(src).startswith(str(cproj_root) + "/") or src.parent.name != "memory" or src.name == "MEMORY.md":
+        raise ValueError("仅支持转移项目记忆目录中的单条记忆文件（不支持转移 MEMORY.md 总索引）")
+
+    tdir = Path(os.path.expanduser(target_dir_str)).resolve()
+    if not tdir.exists() or not tdir.is_dir():
+        raise ValueError("所选目标项目文件夹不存在")
+
+    enc = claude_encode_path(str(tdir))
+    dst_mem_dir = cproj_root / enc / "memory"
+    if dst_mem_dir.resolve() == src.parent.resolve():
+        raise ValueError("这条记忆已经在该项目目录下了，无需转移")
+
+    dst_mem_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_mem_dir / src.name
+    if dst.exists():
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        dst = dst_mem_dir / f"{src.stem}-{ts}{src.suffix}"
+
+    # Backup source MEMORY.md if present
+    bak_dir = data_dir / "memory-backups"
+    bak_dir.mkdir(parents=True, exist_ok=True)
+    ts_bak = datetime.now().strftime("%Y%m%d-%H%M%S")
+
+    title = read_md_cn_title(src, src.name)
+    # Move the file FIRST before modifying either MEMORY.md index
+    shutil.move(str(src), str(dst))
+
+    # Update source MEMORY.md (remove old entry, with backup)
+    src_index = src.parent / "MEMORY.md"
+    removed_line = ""
+    if src_index.exists():
+        shutil.copy2(src_index, bak_dir / f"src_MEMORY_{ts_bak}.md.bak")
+        old_lines = src_index.read_text(encoding="utf-8", errors="replace").splitlines()
+        kept = []
+        for ln in old_lines:
+            if f"({src.name})" in ln or f"/{src.name})" in ln:
+                removed_line = ln
+                continue
+            kept.append(ln)
+        src_index.write_text("\n".join(kept).rstrip() + ("\n" if kept else ""), encoding="utf-8")
+
+    # Append index line to target project's MEMORY.md
+    dst_index = dst_mem_dir / "MEMORY.md"
+    if dst_index.exists():
+        shutil.copy2(dst_index, bak_dir / f"dst_MEMORY_{ts_bak}.md.bak")
+        cur_txt = dst_index.read_text(encoding="utf-8", errors="replace")
+    else:
+        cur_txt = ""
+    if f"({dst.name})" not in cur_txt:
+        entry = removed_line.replace(f"({src.name})", f"({dst.name})") if removed_line else f"- [{title}]({dst.name})"
+        sep = "\n" if cur_txt and not cur_txt.endswith("\n") else ""
+        dst_index.write_text(cur_txt + sep + entry + "\n", encoding="utf-8")
+
+    # Update seen snapshot
+    seen = load_seen(data_dir)
+    seen["initialized"] = True
+    fmap = seen.setdefault("files", {})
+    fmap.pop(str(src), None)
+    fmap[str(dst)] = file_fingerprint(dst)
+    if src_index.exists():
+        fmap[str(src_index)] = file_fingerprint(src_index)
+    fmap[str(dst_index)] = file_fingerprint(dst_index)
+    save_seen(data_dir, seen)
+
+    print(json.dumps({
+        "ok": True,
+        "newPath": str(dst),
+        "message": f"已将「{title}」转移到项目「{tdir.name}」并更新两边索引",
+    }, ensure_ascii=False))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Hualun QQ2007 Memory & Rules Center")
+    parser.add_argument("--include-workbuddy", action="store_true", help="Include WorkBuddy rules/memories (GUI only; blocked under Claude Code)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("scan")
+
+    p_read = sub.add_parser("read")
+    p_read.add_argument("--path", required=True)
+
+    p_save = sub.add_parser("save")
+    p_save.add_argument("--path", required=True)
+    p_save.add_argument("--from", dest="from_file", default="")
+
+    p_seen = sub.add_parser("mark-seen")
+    p_seen.add_argument("--path", default="")
+    p_seen.add_argument("--all", action="store_true")
+
+    p_move = sub.add_parser("move-project")
+    p_move.add_argument("--path", required=True)
+    p_move.add_argument("--target-dir", required=True)
+
+    sub.add_parser("sync-shared")
+
+    args = parser.parse_args()
+    inc_wb = bool(args.include_workbuddy) and not bool(os.environ.get("CLAUDECODE"))
+    try:
+        if args.cmd == "scan":
+            do_scan(include_workbuddy=inc_wb)
+        elif args.cmd == "read":
+            do_read(args.path, include_workbuddy=inc_wb)
+        elif args.cmd == "save":
+            do_save(args.path, args.from_file, include_workbuddy=inc_wb)
+        elif args.cmd == "mark-seen":
+            do_mark_seen(args.path, args.all, include_workbuddy=inc_wb)
+        elif args.cmd == "move-project":
+            do_move_project(args.path, args.target_dir)
+        elif args.cmd == "sync-shared":
+            do_sync_shared()
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

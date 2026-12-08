@@ -1,0 +1,1088 @@
+#!/usr/bin/env python3
+"""herdr-bg v2: Scan and control local scheduled tasks and background scripts/daemons for Hualun QQ2007.
+
+Subcommands:
+  scan                                                 Output JSON of schedules, daemons, friends, summary
+  start   --kind launchd --label LABEL                 Load & start a user LaunchAgent
+  restart --kind launchd --label LABEL                 Restart a user LaunchAgent
+  stop    --kind launchd --label LABEL                 Unload & stop a user LaunchAgent
+  stop    --kind pid --pid PID                         Send SIGTERM to a user background script process
+  toggle  --kind hermes --id ID --enable true|false    Enable or pause a Hermes cron job
+  delete  --kind launchd --label LABEL                 Stop and move user LaunchAgent plist to Trash
+  delete  --kind hermes --id ID                        Remove a Hermes cron job (with backup)
+"""
+import argparse
+import json
+import os
+import plistlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+BJ = timezone(timedelta(hours=8))
+
+HOME = Path.home()
+LAUNCH_AGENTS_DIR = HOME / "Library" / "LaunchAgents"
+HERMES_JOBS_FILE = HOME / ".hermes" / "cron" / "jobs.json"
+
+SKIP_PLIST_PREFIXES = (
+    "com.apple.",
+    "com.google.",
+    "com.citrolabs.",
+    "com.tencent.",
+    "com.microsoft.",
+    "com.adobe.",
+    "com.logi.",
+    "com.logitech.",
+    "org.mozilla.",
+    "io.github.clash",
+    "com.clash",
+    "com.tailscale",
+    "io.tailscale",
+    "com.mihomo",
+    "com.surge",
+    "com.nssurge",
+)
+
+PROTECTED_KEYWORDS = (
+    "clash",
+    "mihomo",
+    "surge",
+    "shadowrocket",
+    "tailscale",
+    "v2ray",
+    "sing-box",
+    "wireguard",
+    "openvpn",
+    "herdr",
+    "windowserver",
+    "launchd",
+)
+
+SKIP_PROC_PREFIXES = (
+    "/System/",
+    "/usr/libexec/",
+    "/usr/sbin/",
+    "/sbin/",
+    "/Applications/",
+    "/Library/Apple/",
+    "/Library/SystemExtensions/",
+)
+
+SKIP_PROC_SUBSTRINGS = (
+    "antigravity",
+    "herdr",
+    "claude/bin",
+    "claude-code",
+    "codex",
+    "electron",
+    "visual studio",
+    "cursor.app",
+    "logioptions",
+    "yybwallpaper",
+    "yybservice",
+    "clash",
+    "tailscale",
+    "doubao",
+    "wechat",
+    "lark.app",
+    "feishu",
+    "ego lite",
+    "googleupdater",
+    "xprotect",
+    "mdworker",
+    "agy --model",
+    "herdr-bg",
+    ".workbuddy/",
+)
+
+# Generic human-readable Chinese names & purposes (no personal data)
+KNOWN_LABELS = [
+    ("comfyui", "ComfyUI 本地生图引擎", "本地 AI 画图后端服务，不用时可停掉省内存"),
+    ("ollama", "Ollama 本地大模型", "本地开源大模型推理服务"),
+    ("qwen-rerank", "Qwen 本地精排模型", "本地文本精排与打分服务"),
+    ("hermes.gateway", "Hermes 网关与定时引擎", "后台消息网关与定时任务调度器"),
+    ("hermes.dashboard", "Hermes 网页控制台", "Hermes 本地管理网页"),
+    ("browser_harness", "浏览器自动化守护", "供后台 Agent 操控浏览器的守护进程"),
+    ("media-workbench", "自媒体工作台", "内容发布、各平台播放数据与评论区定时抓取"),
+    ("access-gateway", "外网访问网关", "本地服务的远程访问转发网关"),
+    ("wechat-butler", "微信管家监听", "后台监听微信消息并执行定时提醒"),
+    ("knowledge-library-web", "Obsidian 知识库网页", "本地知识库网页浏览服务"),
+    ("jianying-mcp", "剪映 MCP 桥接（豆包）", "豆包附带的剪映草稿控制接口，跟着豆包一起运行"),
+    ("shared-sync", "全员共享规则同步", "每日自动清理过期的近期事项"),
+    ("x-outreach", "X 平台定时推广", "按计划去 X 评论区推广并发送汇报"),
+    ("boss-job", "求职自动化脚本", "定时检查求职投递状态"),
+    ("zili.bridge.worker", "字里桥（Chrome 网页收纳）", "Chrome「字里」插件把网页存入知识库的中转监听，平时 0 内存"),
+    ("claude-wake", "一次性定时唤醒", "到点自动执行一次收尾任务，跑完自动删除自己"),
+]
+
+MODEL_DISPLAY = {
+    "claude": "Claude",
+    "gemini": "Gemini",
+    "codex": "Codex",
+    "pi": "Pi / DeepSeek",
+    "codebuddy": "CodeBuddy",
+    "doubao": "豆包",
+    "ollama": "本地 Ollama",
+}
+
+
+def get_data_dir() -> Path:
+    default_dir = HOME / ".claude" / "herdr-quota"
+    ptr = HOME / ".config" / "herdr-app" / "hualun-qq2007.json"
+    if ptr.exists():
+        try:
+            d = json.loads(ptr.read_text(encoding="utf-8")).get("dataDir")
+            if isinstance(d, str) and d.strip():
+                p = Path(os.path.expanduser(d.strip()))
+                if p.is_absolute():
+                    return p
+        except Exception:
+            pass
+    return default_dir
+
+
+def load_friends(data_dir: Path) -> list:
+    fp = data_dir / "friends.json"
+    if not fp.exists():
+        return []
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+        items = raw if isinstance(raw, list) else raw.get("friends", raw.get("bots", []))
+        out = []
+        for b in items:
+            if not isinstance(b, dict) or not b.get("id"):
+                continue
+            cwd = (b.get("cwd") or "").strip()
+            real_cwd = ""
+            if cwd:
+                try:
+                    real_cwd = os.path.realpath(os.path.expanduser(cwd))
+                except Exception:
+                    real_cwd = cwd
+            out.append({
+                "id": str(b.get("id")),
+                "name": str(b.get("name") or b.get("id")),
+                "group": str(b.get("group") or ""),
+                "avatar": str(b.get("avatar") or ""),
+                "model": str(b.get("model") or ""),
+                "submodel": str(b.get("submodel") or ""),
+                "cwd": cwd,
+                "realCwd": real_cwd,
+            })
+        return out
+    except Exception:
+        return []
+
+
+def load_bg_config(data_dir: Path) -> dict:
+    cfg_path = data_dir / "bg-config.json"
+    if not cfg_path.exists():
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def humanize_item(raw_key: str, fallback_detail: str, cfg: dict) -> tuple:
+    """Return (chinese_title, chinese_desc)."""
+    low = raw_key.lower()
+    custom = cfg.get("labels") or {}
+    if isinstance(custom, dict):
+        for k, v in custom.items():
+            if k.lower() in low and isinstance(v, dict):
+                return str(v.get("name") or raw_key), str(v.get("desc") or "")
+    for pat, cn_name, cn_desc in KNOWN_LABELS:
+        if pat in low:
+            return cn_name, cn_desc
+    return raw_key, fallback_detail
+
+
+def detect_engine(text: str, source: str = "", owner_friend: dict = None) -> str:
+    low = (text or "").lower()
+    if "纯脚本" in text or "零token" in low or "zero token" in low:
+        return "纯脚本 · 零Token"
+    if "knowledge-library" in low or "access-gateway" in low or "shared_sync" in low or "shared-sync" in low or "zili_bridge" in low or "zili.bridge" in low:
+        return "纯脚本 · 零Token"
+    if "comfyui" in low:
+        return "本地生图引擎"
+    if "ollama" in low:
+        return "本地模型 · Ollama"
+    if "qwen-rerank" in low or "rerank" in low:
+        return "本地精排模型"
+    if "media-workbench" in low:
+        return "自媒体工作台 · 本地服务"
+    if "wechat-butler" in low or "watcher.py" in low:
+        return "微信管家 · 本地监听+AI"
+    if "mcp" in low:
+        return "本地 MCP 服务"
+    if "gemini" in low or "/agy" in low or " agy " in low:
+        return "Gemini"
+    if "deepseek" in low:
+        return "DeepSeek"
+    if "claude-wake" in low or "x_outreach" in low or "x-outreach" in low or "claude " in low:
+        return "Claude Code"
+    if source == "hermes" or "hermes" in low:
+        return "Hermes 引擎"
+    if source == "project" and owner_friend:
+        m = MODEL_DISPLAY.get(owner_friend.get("model", ""), owner_friend.get("model", ""))
+        return f"项目定时 · {m}" if m else "项目定时"
+    if owner_friend and owner_friend.get("model"):
+        m = MODEL_DISPLAY.get(owner_friend["model"], owner_friend["model"])
+        return f"{m} 关联脚本"
+    return "本地脚本"
+
+
+def match_owners(text: str, friends: list, cfg: dict) -> tuple:
+    """Return (primary_id, primary_name, all_owner_ids, primary_friend_dict)."""
+    if not text:
+        return None, "本地服务 / 未归属", [], None
+
+    rules = cfg.get("ownerRules") or []
+    if isinstance(rules, list):
+        low = text.lower()
+        for r in rules:
+            if not isinstance(r, dict):
+                continue
+            pat = str(r.get("match") or "").strip().lower()
+            oid = str(r.get("ownerId") or "").strip()
+            if pat and oid and pat in low:
+                for f in friends:
+                    if f["id"] == oid:
+                        return f["id"], f["name"], [f["id"]], f
+
+    decoded_text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), text)
+    best_len = 0
+    matched = []
+    for f in friends:
+        for base in {f.get("cwd"), f.get("realCwd")}:
+            if not base or len(base) < 4:
+                continue
+            if base in decoded_text:
+                if len(base) > best_len:
+                    best_len = len(base)
+                    matched = [f]
+                elif len(base) == best_len and f not in matched:
+                    matched.append(f)
+
+    if not matched:
+        low_text = decoded_text.lower()
+        generic_dirs = {"scripts", "runtime", "library", "output", "assets", "backup", "backups", "config", "worker", "server", "public", "static", "archive", "templates", "reports", "memory"}
+        for f in friends:
+            rc = f.get("realCwd")
+            if not rc or not os.path.isdir(rc):
+                continue
+            try:
+                for entry in os.listdir(rc):
+                    low_e = entry.lower()
+                    if len(entry) >= 10 and not entry.startswith(".") and low_e not in generic_dirs and ("-" in entry or "_" in entry) and low_e in low_text:
+                        if f not in matched:
+                            matched.append(f)
+                        break
+            except OSError:
+                continue
+
+    if matched:
+        ids = [f["id"] for f in matched]
+        primary = matched[0]
+        return primary["id"], primary["name"], ids, primary
+
+    return None, "本地服务 / 未归属", [], None
+
+
+def fmt_etime(etime: str) -> str:
+    """Convert ps etime ([[DD-]HH:]MM:SS) to human Chinese duration."""
+    s = (etime or "").strip()
+    if not s:
+        return ""
+    days = 0
+    if "-" in s:
+        dpart, s = s.split("-", 1)
+        try:
+            days = int(dpart)
+        except ValueError:
+            days = 0
+    parts = s.split(":")
+    try:
+        nums = [int(x) for x in parts]
+    except ValueError:
+        return s
+    if len(nums) == 3:
+        hrs, mins, secs = nums
+    elif len(nums) == 2:
+        hrs, mins, secs = 0, nums[0], nums[1]
+    else:
+        return s
+    if days > 0:
+        return f"已运行 {days}天{hrs}小时" if hrs else f"已运行 {days}天"
+    if hrs > 0:
+        return f"已运行 {hrs}小时{mins}分" if mins else f"已运行 {hrs}小时"
+    if mins > 0:
+        return f"已运行 {mins}分钟"
+    return f"已运行 {secs}秒"
+
+
+def fmt_ago(ts: float) -> str:
+    if not ts:
+        return ""
+    diff = max(0, int(time.time() - ts))
+    if diff < 60:
+        return "刚刚"
+    if diff < 3600:
+        return f"{diff // 60}分钟前"
+    if diff < 86400:
+        return f"{diff // 3600}小时前"
+    return f"{diff // 86400}天前"
+
+
+def plist_last_activity(d: dict, plist_path: Path) -> str:
+    ts = 0.0
+    for key in ("StandardOutPath", "StandardErrorPath"):
+        lp = d.get(key)
+        if isinstance(lp, str) and os.path.exists(lp):
+            try:
+                ts = max(ts, os.path.getmtime(lp))
+            except OSError:
+                pass
+    if not ts:
+        try:
+            ts = os.path.getmtime(plist_path)
+        except OSError:
+            pass
+    return f"上次活跃 {fmt_ago(ts)}" if ts else ""
+
+
+def fmt_calendar(cal) -> str:
+    if isinstance(cal, list):
+        return "；".join(fmt_calendar(x) for x in cal)
+    if not isinstance(cal, dict):
+        return str(cal)
+    parts = []
+    if "Month" in cal and "Day" in cal:
+        parts.append(f"{cal['Month']}月{cal['Day']}日")
+    elif "Day" in cal:
+        parts.append(f"每月{cal['Day']}日")
+    elif "Weekday" in cal:
+        wmap = {0: "周日", 1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六", 7: "周日"}
+        parts.append(f"每{wmap.get(cal['Weekday'], '周' + str(cal['Weekday']))}")
+    else:
+        parts.append("每天")
+    if "Hour" in cal:
+        h = int(cal["Hour"])
+        m = int(cal.get("Minute", 0))
+        parts.append(f"{h:02d}:{m:02d}")
+    elif "Minute" in cal:
+        parts.append(f"每小时 :{int(cal['Minute']):02d}")
+    return " ".join(parts)
+
+
+def is_calendar_expired(cal, now: datetime) -> bool:
+    if isinstance(cal, list):
+        return bool(cal) and all(is_calendar_expired(x, now) for x in cal)
+    if not isinstance(cal, dict):
+        return False
+    if "Month" in cal and "Day" in cal:
+        try:
+            target = datetime(now.year, int(cal["Month"]), int(cal["Day"]), int(cal.get("Hour", 23)), int(cal.get("Minute", 59)))
+            return target < now
+        except ValueError:
+            return False
+    return False
+
+
+def is_cron_expired(expr: str, now: datetime) -> bool:
+    parts = (expr or "").strip().split()
+    if len(parts) != 5:
+        return False
+    _, _, dom, mon, _ = parts
+    if mon.isdigit():
+        m = int(mon)
+        if m < now.month:
+            return True
+        if m == now.month:
+            # Handle single day or range like 18-20
+            day_nums = [int(x) for x in re.findall(r"\d+", dom)]
+            if day_nums and max(day_nums) < now.day:
+                return True
+    return False
+
+
+def fmt_interval(sec: int) -> str:
+    if sec < 60:
+        return f"每 {sec} 秒"
+    if sec < 3600:
+        return f"每 {sec // 60} 分钟"
+    h = sec / 3600
+    return f"每 {h:.0f} 小时" if h.is_integer() else f"每 {h:.1f} 小时"
+
+
+def fmt_cron_expr(expr: str) -> str:
+    parts = expr.strip().split()
+    if len(parts) != 5:
+        return expr
+    mi, hr, dom, mon, dow = parts
+    if mon == "*" and dom == "*" and dow == "*" and mi.isdigit() and hr.isdigit():
+        return f"每天 {int(hr):02d}:{int(mi):02d}"
+    if mon == "*" and dom == "*" and dow.isdigit() and mi.isdigit() and hr.isdigit():
+        wmap = {"0": "周日", "1": "周一", "2": "周二", "3": "周三", "4": "周四", "5": "周五", "6": "周六", "7": "周日"}
+        return f"每{wmap.get(dow, '周' + dow)} {int(hr):02d}:{int(mi):02d}"
+    if mon == "*" and dom.isdigit() and dow == "*" and mi.isdigit() and hr.isdigit():
+        return f"每月{dom}日 {int(hr):02d}:{int(mi):02d}"
+    if mon.isdigit() and dow == "*" and mi.isdigit() and hr.isdigit():
+        return f"{mon}月{dom}日 {int(hr):02d}:{int(mi):02d}"
+    return expr
+
+
+def get_ps_table() -> dict:
+    table = {}
+    try:
+        out = subprocess.check_output(["ps", "-axo", "pid,ppid,rss,pcpu,etime,command"], text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines()[1:]:
+            parts = line.strip().split(None, 5)
+            if len(parts) < 6:
+                continue
+            try:
+                pid = int(parts[0])
+                ppid = int(parts[1])
+                rss_kb = int(parts[2])
+                cpu = float(parts[3])
+                etime = parts[4]
+                cmd = parts[5]
+                table[pid] = {"pid": pid, "ppid": ppid, "rss_kb": rss_kb, "cpu": cpu, "etime": etime, "cmd": cmd}
+            except ValueError:
+                continue
+    except Exception:
+        pass
+    return table
+
+
+def subtree_stats(root_pid: int, ps_table: dict) -> tuple:
+    if root_pid not in ps_table:
+        return 0.0, 0.0, "", set()
+    children = {}
+    for pid, info in ps_table.items():
+        children.setdefault(info["ppid"], []).append(pid)
+    visited = set()
+    stack = [root_pid]
+    total_kb = 0
+    total_cpu = 0.0
+    while stack:
+        p = stack.pop()
+        if p in visited or p not in ps_table:
+            continue
+        visited.add(p)
+        total_kb += ps_table[p]["rss_kb"]
+        total_cpu += ps_table[p]["cpu"]
+        stack.extend(children.get(p, []))
+    return round(total_kb / 1024.0, 1), round(total_cpu, 1), fmt_etime(ps_table[root_pid]["etime"]), visited
+
+
+def get_launchctl_map() -> dict:
+    loaded = {}
+    try:
+        out = subprocess.check_output(["launchctl", "list"], text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines()[1:]:
+            parts = line.split("\t")
+            if len(parts) >= 3:
+                loaded[parts[2]] = (parts[0], parts[1])
+    except Exception:
+        pass
+    return loaded
+
+
+def friendly_label(label: str) -> str:
+    s = label
+    for prefix in ("com.hualun.", "ai.hualun.", "ai.", "com."):
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+    return s
+
+
+def scan_launch_agents(friends: list, cfg: dict, ps_table: dict, launchctl_map: dict, now: datetime):
+    schedules = []
+    daemons = []
+    claimed_pids = set()
+
+    if not LAUNCH_AGENTS_DIR.exists():
+        return schedules, daemons, claimed_pids
+
+    for p in sorted(LAUNCH_AGENTS_DIR.glob("*.plist")):
+        fn = p.name
+        low_fn = fn.lower()
+        if any(low_fn.startswith(pref) for pref in SKIP_PLIST_PREFIXES):
+            continue
+        try:
+            with p.open("rb") as f:
+                d = plistlib.load(f)
+        except Exception:
+            continue
+
+        label = str(d.get("Label") or p.stem)
+        if any(k in label.lower() for k in PROTECTED_KEYWORDS):
+            continue
+
+        prog = d.get("ProgramArguments") or ([d.get("Program")] if d.get("Program") else [])
+        cmd_str = " ".join(str(x) for x in prog)
+        wd = str(d.get("WorkingDirectory") or "")
+        match_text = f"{label} {wd} {cmd_str}"
+
+        for arg in prog:
+            sarg = str(arg)
+            if sarg.endswith(".sh") and os.path.isfile(sarg):
+                try:
+                    head = Path(sarg).read_text(encoding="utf-8", errors="ignore")[:1500]
+                    match_text += "\n" + head
+                except Exception:
+                    pass
+
+        owner_id, owner_name, owner_ids, owner_friend = match_owners(match_text, friends, cfg)
+        short_key = friendly_label(label)
+        cn_name, cn_desc = humanize_item(short_key, cmd_str[:80], cfg)
+        engine = detect_engine(match_text, "launchd", owner_friend)
+
+        st = launchctl_map.get(label)
+        is_loaded = st is not None
+        pid = int(st[0]) if (st and st[0].isdigit()) else None
+
+        has_cal = "StartCalendarInterval" in d
+        has_int = "StartInterval" in d
+        has_watch = "WatchPaths" in d
+        is_keepalive = bool(d.get("KeepAlive")) or bool(d.get("RunAtLoad") and not (has_cal or has_int or has_watch))
+
+        if has_cal or has_int or has_watch:
+            sched_parts = []
+            expired = False
+            if has_cal:
+                sched_parts.append(fmt_calendar(d["StartCalendarInterval"]))
+                expired = is_calendar_expired(d["StartCalendarInterval"], now)
+            if has_int:
+                sched_parts.append(fmt_interval(int(d["StartInterval"])))
+            if has_watch:
+                sched_parts.append("监听目录变化")
+            time_note = plist_last_activity(d, p)
+            schedules.append({
+                "id": f"launchd:{label}",
+                "name": cn_name,
+                "rawName": short_key,
+                "desc": cn_desc,
+                "engine": engine,
+                "source": "launchd",
+                "schedule": " / ".join(sched_parts),
+                "timeInfo": time_note,
+                "expired": expired,
+                "enabled": is_loaded,
+                "status": "running" if pid else ("loaded" if is_loaded else "disabled"),
+                "ownerId": owner_id,
+                "ownerIds": owner_ids,
+                "ownerName": owner_name,
+                "control": {"kind": "launchd", "label": label, "plist": str(p)},
+            })
+
+        if is_keepalive or pid:
+            mem_mb, cpu, etime_cn, pids = subtree_stats(pid, ps_table) if pid else (0.0, 0.0, "", set())
+            claimed_pids.update(pids)
+            if is_keepalive or (pid and not (has_cal or has_int or has_watch)):
+                time_info = etime_cn if pid else plist_last_activity(d, p)
+                daemons.append({
+                    "id": f"launchd:{label}",
+                    "name": cn_name,
+                    "rawName": short_key,
+                    "desc": cn_desc,
+                    "engine": engine,
+                    "kind": "launchd",
+                    "pid": pid,
+                    "memoryMb": mem_mb,
+                    "cpu": cpu,
+                    "running": pid is not None,
+                    "timeInfo": time_info,
+                    "ownerId": owner_id,
+                    "ownerIds": owner_ids,
+                    "ownerName": owner_name,
+                    "control": {"kind": "launchd", "label": label, "plist": str(p)},
+                })
+
+    return schedules, daemons, claimed_pids
+
+
+def scan_crontab(friends: list, cfg: dict, now: datetime) -> list:
+    out = []
+    try:
+        raw = subprocess.check_output(["crontab", "-l"], text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return out
+    for idx, line in enumerate(raw.splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split(None, 5)
+        if len(parts) < 6:
+            continue
+        expr = " ".join(parts[:5])
+        cmd = parts[5]
+        owner_id, owner_name, owner_ids, owner_friend = match_owners(cmd, friends, cfg)
+        out.append({
+            "id": f"crontab:{idx}",
+            "name": cmd[:44],
+            "rawName": cmd[:44],
+            "desc": "系统 crontab 定时脚本",
+            "engine": detect_engine(cmd, "crontab", owner_friend),
+            "source": "crontab",
+            "schedule": fmt_cron_expr(expr),
+            "timeInfo": "",
+            "expired": is_cron_expired(expr, now),
+            "enabled": True,
+            "status": "loaded",
+            "ownerId": owner_id,
+            "ownerIds": owner_ids,
+            "ownerName": owner_name,
+            "control": None,
+        })
+    return out
+
+
+def scan_hermes_cron(friends: list, cfg: dict, now: datetime) -> list:
+    out = []
+    if not HERMES_JOBS_FILE.exists():
+        return out
+    try:
+        data = json.loads(HERMES_JOBS_FILE.read_text(encoding="utf-8"))
+        jobs = data if isinstance(data, list) else data.get("jobs", list(data.values()))
+    except Exception:
+        return out
+
+    for idx, j in enumerate(jobs):
+        if not isinstance(j, dict):
+            continue
+        enabled = bool(j.get("enabled", True)) and j.get("state") != "paused"
+        job_id = str(j.get("id") or idx)
+        name = str(j.get("name") or job_id)
+        sched = j.get("schedule") or j.get("cron") or ""
+        if isinstance(sched, dict):
+            expr = str(sched.get("expr") or sched.get("display") or sched)
+        else:
+            expr = str(sched)
+        prompt = str(j.get("prompt") or j.get("command") or "")
+        owner_id, owner_name, owner_ids, owner_friend = match_owners(f"{name} {prompt}", friends, cfg)
+        if not owner_id:
+            owner_name = "Hermes 定时引擎"
+        model_tag = j.get("model") or ""
+        engine = detect_engine(f"{name} {prompt}", "hermes", owner_friend)
+        if model_tag and engine == "Hermes 引擎":
+            engine = f"Hermes · {model_tag}"
+        last_run = j.get("last_run_at") or j.get("lastRunAt") or ""
+        time_info = f"上次运行 {str(last_run)[:16]}" if last_run else ""
+        out.append({
+            "id": f"hermes:{job_id}",
+            "name": name,
+            "rawName": job_id,
+            "desc": "由 Hermes 后台定时引擎调度",
+            "engine": engine,
+            "source": "hermes",
+            "schedule": fmt_cron_expr(expr),
+            "timeInfo": time_info,
+            "expired": is_cron_expired(expr, now),
+            "enabled": enabled,
+            "status": "loaded" if enabled else "paused",
+            "ownerId": owner_id,
+            "ownerIds": owner_ids,
+            "ownerName": owner_name,
+            "control": {"kind": "hermes", "id": job_id},
+        })
+    return out
+
+
+def scan_project_schedules(friends: list, now: datetime) -> list:
+    out = []
+    seen_real = set()
+    candidate_names = {"提醒.json", "schedules.json", "cron.json"}
+
+    cwd_groups = {}
+    for f in friends:
+        rc = f.get("realCwd")
+        if rc and os.path.isdir(rc):
+            cwd_groups.setdefault(rc, []).append(f)
+
+    for rc, group_friends in cwd_groups.items():
+        if rc in seen_real:
+            continue
+        seen_real.add(rc)
+        primary = group_friends[0]
+        owner_ids = [f["id"] for f in group_friends]
+        base = Path(rc)
+        for root, dirs, files in os.walk(base):
+            rel_depth = len(Path(root).relative_to(base).parts)
+            dirs[:] = [d for d in dirs if d not in {".git", "node_modules", "__pycache__", ".venv", "venv"} and rel_depth < 3]
+            for fn in files:
+                if fn not in candidate_names:
+                    continue
+                fp = Path(root) / fn
+                try:
+                    data = json.loads(fp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                items = data if isinstance(data, list) else data.get("items", data.get("reminders", data.get("jobs", [])))
+                if not isinstance(items, list):
+                    continue
+                for idx, it in enumerate(items):
+                    if not isinstance(it, dict):
+                        continue
+                    enabled = bool(it.get("enabled", True))
+                    raw_text = str(it.get("name") or it.get("title") or it.get("text") or it.get("msg") or "").strip()
+                    if not raw_text:
+                        continue
+                    first_line = raw_text.splitlines()[0]
+                    m_md = re.search(r"/([^/\s]+)\.md\b", first_line)
+                    if m_md and len(first_line) > 20 and first_line.startswith("按 "):
+                        title = m_md.group(1)
+                    else:
+                        title = first_line[:36] + ("…" if len(first_line) > 36 else "")
+                    sched_val = it.get("cron") or it.get("schedule") or it.get("repeat")
+                    expired = False
+                    if not sched_val and isinstance(it.get("at"), (int, float)):
+                        try:
+                            dt = datetime.fromtimestamp(it["at"], BJ)
+                            hhmm = dt.strftime("%H:%M")
+                            if it.get("daily"):
+                                sched_val = f"每天 {hhmm}（北京时间）"
+                            elif it.get("weekly"):
+                                wnames = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+                                sched_val = f"每{wnames[dt.weekday()]} {hhmm}（北京时间）"
+                            elif it.get("yearly"):
+                                sched_val = f"每年 {dt.strftime('%m-%d %H:%M')}（北京时间）"
+                            else:
+                                sched_val = f"下次 {dt.strftime('%m-%d %H:%M')}（北京时间）"
+                                expired = dt.timestamp() < time.time()
+                        except Exception:
+                            sched_val = "项目内定时"
+                    sched_str = str(sched_val or "项目内定时")
+                    engine_tag = "纯脚本 · 零Token" if it.get("run") else detect_engine(raw_text, "project", primary)
+                    item_id = str(it.get("id") if it.get("id") is not None else idx)
+                    out.append({
+                        "id": f"project:{fp}:{item_id}",
+                        "name": title,
+                        "rawName": item_id,
+                        "desc": f"项目内部提醒表（{fp.name}）",
+                        "engine": engine_tag,
+                        "source": "project",
+                        "schedule": sched_str,
+                        "timeInfo": "",
+                        "expired": expired,
+                        "enabled": enabled,
+                        "status": "loaded" if enabled else "paused",
+                        "ownerId": primary["id"],
+                        "ownerIds": owner_ids,
+                        "ownerName": primary["name"],
+                        "control": {"kind": "project", "file": str(fp), "id": item_id},
+                    })
+    return out
+
+
+def scan_extra_processes(friends: list, cfg: dict, ps_table: dict, claimed_pids: set) -> list:
+    out = []
+    script_hints = ("python", "node ", "bun ", "deno ", "uv run", "serve.py", "watcher", "daemon", "worker", "crawl", "scrape", "bot.py", "mcp")
+    for pid, info in sorted(ps_table.items()):
+        if pid in claimed_pids or pid == os.getpid():
+            continue
+        cmd = info["cmd"]
+        if cmd.startswith(SKIP_PROC_PREFIXES):
+            continue
+        low = cmd.lower()
+        if any(s in low for s in SKIP_PROC_SUBSTRINGS):
+            continue
+        if any(k in low for k in PROTECTED_KEYWORDS):
+            continue
+        if not any(h in low for h in script_hints):
+            continue
+        rss_mb = round(info["rss_kb"] / 1024.0, 1)
+        owner_id, owner_name, owner_ids, owner_friend = match_owners(cmd, friends, cfg)
+        if rss_mb < 10.0 and not owner_id:
+            continue
+        tokens = cmd.split()
+        if len(tokens) >= 2 and tokens[1] in ("-", "-c"):
+            continue
+        raw_name = os.path.basename(tokens[0])
+        for i, tok in enumerate(tokens[1:], 1):
+            if tok in ("-m", "exec", "run") and i + 1 < len(tokens):
+                raw_name = os.path.basename(tokens[i + 1])
+                break
+            if not tok.startswith("-") and ("/" in tok or tok.endswith((".py", ".js", ".mjs", ".ts", ".sh"))):
+                raw_name = os.path.basename(tok)
+                break
+        cn_name, cn_desc = humanize_item(raw_name, "后台运行的独立脚本", cfg)
+        out.append({
+            "id": f"pid:{pid}",
+            "name": cn_name[:40],
+            "rawName": raw_name[:40],
+            "desc": cn_desc,
+            "engine": detect_engine(cmd, "process", owner_friend),
+            "kind": "process",
+            "pid": pid,
+            "memoryMb": rss_mb,
+            "cpu": info["cpu"],
+            "running": True,
+            "timeInfo": fmt_etime(info["etime"]),
+            "ownerId": owner_id,
+            "ownerIds": owner_ids,
+            "ownerName": owner_name,
+            "control": {"kind": "pid", "pid": pid},
+        })
+    return out
+
+
+def do_scan():
+    now = datetime.now()
+    data_dir = get_data_dir()
+    friends = load_friends(data_dir)
+    cfg = load_bg_config(data_dir)
+    ps_table = get_ps_table()
+    launchctl_map = get_launchctl_map()
+
+    la_scheds, la_daemons, claimed_pids = scan_launch_agents(friends, cfg, ps_table, launchctl_map, now)
+    schedules = la_scheds + scan_crontab(friends, cfg, now) + scan_project_schedules(friends, now) + scan_hermes_cron(friends, cfg, now)
+    daemons = la_daemons + scan_extra_processes(friends, cfg, ps_table, claimed_pids)
+
+    daemons.sort(key=lambda x: (not x["running"], -x["memoryMb"], x["name"]))
+    schedules.sort(key=lambda x: (not x["enabled"], x["expired"], x["ownerId"] is None, x["name"]))
+
+    summary = {
+        "scheduleTotal": len(schedules),
+        "scheduleEnabled": sum(1 for x in schedules if x["enabled"]),
+        "scheduleExpired": sum(1 for x in schedules if x.get("expired")),
+        "daemonTotal": len(daemons),
+        "daemonRunning": sum(1 for x in daemons if x["running"]),
+        "daemonMemoryMb": round(sum(x["memoryMb"] for x in daemons if x["running"]), 1),
+    }
+
+    result = {
+        "updatedAt": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "friends": [{"id": f["id"], "name": f["name"], "group": f["group"], "avatar": f["avatar"], "model": f["model"], "cwd": f["cwd"]} for f in friends],
+        "schedules": schedules,
+        "daemons": daemons,
+        "summary": summary,
+    }
+    print(json.dumps(result, ensure_ascii=False))
+
+
+def validate_user_launchd_label(label: str) -> Path:
+    if not label or "/" in label or ".." in label:
+        raise ValueError("非法的 LaunchAgent 名称")
+    if any(k in label.lower() for k in PROTECTED_KEYWORDS):
+        raise ValueError("受保护的系统/网络服务禁止通过此面板操作")
+    plist = LAUNCH_AGENTS_DIR / f"{label}.plist"
+    if not plist.exists():
+        for p in LAUNCH_AGENTS_DIR.glob("*.plist"):
+            try:
+                d = plistlib.load(p.open("rb"))
+                if d.get("Label") == label:
+                    plist = p
+                    break
+            except Exception:
+                continue
+    if not plist.exists():
+        raise ValueError(f"在用户 LaunchAgents 中找不到：{label}")
+    return plist
+
+
+def do_hermes_edit(job_id: str, action: str, enable: bool = True):
+    if not HERMES_JOBS_FILE.exists():
+        raise ValueError("找不到 Hermes 定时任务配置文件")
+    raw = json.loads(HERMES_JOBS_FILE.read_text(encoding="utf-8"))
+    is_list = isinstance(raw, list)
+    jobs = raw if is_list else raw.get("jobs", [])
+    if not isinstance(jobs, list):
+        raise ValueError("Hermes jobs.json 格式暂不支持直接修改")
+
+    # Backup before modifying
+    bak = HERMES_JOBS_FILE.with_name(f"jobs.json.bak-bg-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    shutil.copy2(HERMES_JOBS_FILE, bak)
+
+    found = False
+    new_jobs = []
+    target_name = job_id
+    for idx, j in enumerate(jobs):
+        cur_id = str(j.get("id") or idx) if isinstance(j, dict) else str(idx)
+        if cur_id == job_id:
+            found = True
+            target_name = str(j.get("name") or job_id)
+            if action == "delete":
+                continue
+            j["enabled"] = enable
+            j["state"] = "scheduled" if enable else "paused"
+        new_jobs.append(j)
+
+    if not found:
+        raise ValueError(f"未找到 Hermes 任务：{job_id}")
+
+    out_data = new_jobs if is_list else {**raw, "jobs": new_jobs}
+    HERMES_JOBS_FILE.write_text(json.dumps(out_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    if action == "delete":
+        print(json.dumps({"ok": True, "message": f"已删除 Hermes 定时「{target_name}」（已自动备份）"}, ensure_ascii=False))
+    else:
+        print(json.dumps({"ok": True, "message": f"已{'启用' if enable else '暂停'}「{target_name}」"}, ensure_ascii=False))
+
+
+def do_project_edit(file_str: str, item_id: str, action: str, enable: bool = True):
+    fp = Path(file_str).resolve()
+    if fp.name not in {"提醒.json", "schedules.json", "cron.json"} or not fp.exists():
+        raise ValueError("非法的项目定时文件路径")
+    # Ensure file belongs to one of the configured friends' cwd
+    friends = load_friends(get_data_dir())
+    allowed = False
+    fp_s = str(fp)
+    for f in friends:
+        rc = f.get("realCwd")
+        if rc and fp_s.startswith(rc.rstrip("/") + "/"):
+            allowed = True
+            break
+    if not allowed:
+        raise ValueError("该文件不在已登记好友的项目目录内，拒绝修改")
+
+    raw = json.loads(fp.read_text(encoding="utf-8"))
+    is_list = isinstance(raw, list)
+    key = None
+    if is_list:
+        items = raw
+    else:
+        for k in ("items", "reminders", "jobs"):
+            if isinstance(raw.get(k), list):
+                key = k
+                items = raw[k]
+                break
+        else:
+            raise ValueError("项目定时文件格式暂不支持修改")
+
+    bak = fp.with_name(f"{fp.name}.bak-bg-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    shutil.copy2(fp, bak)
+
+    found = False
+    new_items = []
+    target_name = item_id
+    for idx, it in enumerate(items):
+        cur_id = str(it.get("id") if (isinstance(it, dict) and it.get("id") is not None) else idx)
+        if cur_id == item_id and isinstance(it, dict):
+            found = True
+            t = str(it.get("name") or it.get("title") or it.get("text") or item_id).splitlines()[0]
+            target_name = t[:24]
+            if action == "delete":
+                continue
+            it["enabled"] = enable
+        new_items.append(it)
+
+    if not found:
+        raise ValueError(f"未找到项目提醒：{item_id}")
+
+    out_data = new_items if is_list else {**raw, key: new_items}
+    fp.write_text(json.dumps(out_data, ensure_ascii=False, indent=1), encoding="utf-8")
+    if action == "delete":
+        print(json.dumps({"ok": True, "message": f"已删除项目提醒「{target_name}」（已自动备份）"}, ensure_ascii=False))
+    else:
+        print(json.dumps({"ok": True, "message": f"已{'启用' if enable else '暂停'}「{target_name}」"}, ensure_ascii=False))
+
+
+def do_control(action: str, kind: str, label: str, pid: int, job_id: str, file_str: str, enable: bool):
+    uid = os.getuid()
+    if kind == "project":
+        if action == "toggle":
+            do_project_edit(file_str, job_id, "toggle", enable=enable)
+            return
+        elif action == "delete":
+            do_project_edit(file_str, job_id, "delete")
+            return
+        raise ValueError(f"项目提醒不支持操作：{action}")
+
+    if kind == "hermes":
+        if action == "toggle":
+            do_hermes_edit(job_id, "toggle", enable=enable)
+            return
+        elif action == "delete":
+            do_hermes_edit(job_id, "delete")
+            return
+        raise ValueError(f"Hermes 任务不支持操作：{action}")
+
+    if kind == "launchd":
+        plist = validate_user_launchd_label(label)
+        if action == "start":
+            r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], capture_output=True, text=True)
+            if r.returncode != 0:
+                r2 = subprocess.run(["launchctl", "kickstart", "-k", f"gui/{uid}/{label}"], capture_output=True, text=True)
+                if r2.returncode != 0:
+                    raise RuntimeError(r.stderr.strip() or r2.stderr.strip() or "启动失败")
+            print(json.dumps({"ok": True, "message": f"已启动 {label}"}, ensure_ascii=False))
+            return
+        elif action == "restart":
+            r = subprocess.run(["launchctl", "kickstart", "-k", f"gui/{uid}/{label}"], capture_output=True, text=True)
+            if r.returncode != 0:
+                r2 = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], capture_output=True, text=True)
+                if r2.returncode != 0:
+                    raise RuntimeError(r2.stderr.strip() or r.stderr.strip() or "重启失败")
+            print(json.dumps({"ok": True, "message": f"已重启 {label}"}, ensure_ascii=False))
+            return
+        elif action == "stop":
+            r = subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(plist)], capture_output=True, text=True)
+            if r.returncode != 0:
+                r2 = subprocess.run(["launchctl", "stop", label], capture_output=True, text=True)
+                if r2.returncode != 0:
+                    raise RuntimeError(r2.stderr.strip() or r.stderr.strip() or "停止失败")
+            print(json.dumps({"ok": True, "message": f"已停止 {label}"}, ensure_ascii=False))
+            return
+        elif action == "delete":
+            subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(plist)], capture_output=True, text=True)
+            r = subprocess.run(["/usr/bin/trash", str(plist)], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError(r.stderr.strip() or "移入废纸篓失败")
+            print(json.dumps({"ok": True, "message": f"已停止并将 {plist.name} 移入废纸篓"}, ensure_ascii=False))
+            return
+
+    elif kind == "pid":
+        if action != "stop":
+            raise ValueError("独立脚本进程仅支持停止，不支持删除源码文件")
+        if not pid or pid <= 1 or pid == os.getpid():
+            raise ValueError("非法的进程 PID")
+        ps_table = get_ps_table()
+        info = ps_table.get(pid)
+        if not info:
+            raise ValueError(f"进程 {pid} 已不存在")
+        low = info["cmd"].lower()
+        if info["cmd"].startswith(SKIP_PROC_PREFIXES) or any(k in low for k in PROTECTED_KEYWORDS):
+            raise ValueError("受保护的系统/网络进程禁止停止")
+        os.kill(pid, signal.SIGTERM)
+        print(json.dumps({"ok": True, "message": f"已停止 PID {pid}"}, ensure_ascii=False))
+        return
+
+    raise ValueError(f"不支持的操作：{action} / {kind}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Hualun QQ2007 background tasks & daemons monitor")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("scan")
+    for act in ("start", "restart", "stop", "toggle", "delete"):
+        p = sub.add_parser(act)
+        p.add_argument("--kind", required=True, choices=["launchd", "pid", "hermes", "project"])
+        p.add_argument("--label", default="")
+        p.add_argument("--pid", type=int, default=0)
+        p.add_argument("--id", default="")
+        p.add_argument("--file", default="")
+        p.add_argument("--enable", default="true")
+
+    args = parser.parse_args()
+    try:
+        if args.cmd == "scan":
+            do_scan()
+        else:
+            do_control(args.cmd, args.kind, args.label, args.pid, args.id, args.file, str(args.enable).lower() == "true")
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

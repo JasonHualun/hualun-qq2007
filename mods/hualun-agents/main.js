@@ -859,12 +859,33 @@ export default class Agents extends View {
             this.choice = null;
             this.choiceAt = Date.now() + 3000;
             (async () => {
-              const now = parseMenu(((await exec("hc", ["read", addr], { timeout: 5000 })).stdout ?? "").split("\n").slice(-50));
-              const otherN = now.items.find((x) => /tell claude what to do|type something|other|^write[- ]?in\b/i.test(String(x.label).trim()))?.n ?? 0;
+              const waitMs = (ms) => new Promise((res) => cx.timer.after(ms, () => res()));
+              const readTail = async () => ((await exec("hc", ["read", addr], { timeout: 5000 })).stdout ?? "").split("\n").slice(-50);
+              const now = parseMenu(await readTail());
+              const otherItem = now.items.find((x) => /tell claude what to do|type something|other|^write[- ]?in\b/i.test(String(x.label).trim()));
+              const otherN = otherItem?.n ?? 0;
               if (!otherN) return notify({ title: "没找到「自己说」那一行，去终端看看", level: "warning" });
               const d = otherN - (now.cur || 1);
               if (d) await exec("hc", ["keys", addr, ...Array(Math.abs(d)).fill(d > 0 ? "down" : "up")]);
+              // Gemini (agy) 的 Write-in 是菜单项，必须先按一次 Enter 激活输入框再粘贴文字
+              const isWriteIn = /^write[- ]?in\b/i.test(String(otherItem.label).trim());
+              if (isWriteIn) {
+                await exec("hc", ["keys", addr, "enter"]);
+                await waitMs(180);
+              }
               await exec("hc", ["send", "--force", addr, text]);
+              if (isWriteIn) {
+                await waitMs(380);
+                // 只有确认仍停在「同一道题的 Write-in 输入框」里（尚未翻到下一题、也未退出菜单）才补敲一次 Enter，防止多题拍板误选下一题
+                const afterLines = await readTail();
+                const afterMenu = parseMenu(afterLines);
+                const stillSameMenu = afterMenu.items.some((x) => /^write[- ]?in\b/i.test(String(x.label).trim())) && afterMenu.summary === now.summary;
+                const bottomInput = afterLines.slice(-8).join("").replace(/\s+/g, "");
+                const key = text.replace(/\s+/g, "").slice(0, 10);
+                if (stillSameMenu && key && bottomInput.includes(key)) {
+                  await exec("hc", ["keys", addr, "enter"]);
+                }
+              }
             })().catch(() => notify({ title: "没填进去，去终端看看", level: "warning" }));
           }
         }
@@ -1939,7 +1960,26 @@ export default class Agents extends View {
             if (overlayId) closeOverlay(overlayId);
           })
           .child(div().relative().text_size(11.5).font_bold().text_color("#7a3d00").child(f.qzoneLabel || "★ 我的 QQ 空间"))
-          .child(div().relative().text_size(11).text_color("#9a5a00").child("进入 ↗")))));
+          .child(div().relative().text_size(11).text_color("#9a5a00").child("进入 ↗"))))
+        .when(Boolean(!f.qzoneUrl && f.id), (el) => el.child(h_flex().gap(6)
+          .child(gloss(div().id("qq-card-bg").flex_1().h(26).px(8).flex().items_center().justify_center().rounded(5).cursor_pointer()
+            .border_1().border_color(skc("#4b8bc5")), skc("#fbfdff"), skc("#d4e8fa"), 26)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click(() => {
+              setShared("hualun.cardInside", false);
+              if (overlayId) closeOverlay(overlayId);
+              openOverlay({ mod: "hualun-bg", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84, props: { ownerId: f.id, ownerName: f.name } });
+            })
+            .child(div().relative().text_size(11).font_semibold().text_color(skc("#14365a")).child("⏰ TA 的后台")))
+          .child(gloss(div().id("qq-card-mem").flex_1().h(26).px(8).flex().items_center().justify_center().rounded(5).cursor_pointer()
+            .border_1().border_color(skc("#4b8bc5")), skc("#fbfdff"), skc("#d4e8fa"), 26)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click(() => {
+              setShared("hualun.cardInside", false);
+              if (overlayId) closeOverlay(overlayId);
+              openOverlay({ mod: "hualun-memory", kind: "dialog", key: "hualun-hub", width: 880, height: 0.85, props: { botId: f.id } });
+            })
+            .child(div().relative().text_size(11).font_semibold().text_color(skc("#14365a")).child("📒 TA 的记忆本"))))));
   }
 
   commitGroupEdit(cx) {

@@ -52,6 +52,12 @@ export default class QQBar extends View {
         .child(div().text_size(10).text_color(pal.headSub).child("⌘D")))
       .child(div().flex_1())
       .child(btn(pal, "qb-next", wait ? `⚡ 下一个待拍板 ${wait}` : "⚡ 下一个待拍板", () => run("hualun-agents.next_pending"), wait > 0))
+      .child(btn(pal, "qb-hub", (shared("hualun.memoryUnread") || 0) > 0 ? `🧰 管家 ★${shared("hualun.memoryUnread")}` : "🧰 管家", () => {
+        const prev = shared("hualun.hubOverlayId");
+        if (prev) closeOverlay(prev);
+        const id = openOverlay({ mod: "hualun-bg", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84 });
+        setShared("hualun.hubOverlayId", id);
+      }))
       .child(btn(pal, "qb-sound", this.sound ? "🔊 音效" : "🔇 静音", (cx) => this.toggleSound(cx)))
       .child(btn(pal, "qb-pet", "Q宠", () => {
         // 开关：桌宠开着就收起，收着就叫出来

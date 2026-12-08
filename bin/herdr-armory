@@ -1,0 +1,884 @@
+#!/usr/bin/env python3
+"""herdr-armory: Scan and manage local Skills, MCP servers, and local Tools for Hualun QQ2007.
+
+Subcommands:
+  scan                                                        Output JSON of agents, skills, mcps, tools, summary
+  skill-toggle --name NAME --agent AGENT --enable true|false  Link or unlink a shared skill for an agent
+  skill-share  --name NAME --agent AGENT                      Promote an agent-exclusive skill to shared and link to all agents
+  skill-delete --name NAME --scope shared|agent [--agent A]   Safely move a skill (or shared source) to Trash
+  mcp-delete   --name NAME --agent AGENT                      Remove an MCP entry from agent config (with .bak backup)
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+
+SKIP_AGENT_NAMES = set()
+
+DEFAULT_AGENT_DIRS = [
+    ("Claude", HOME / ".claude" / "skills"),
+    ("Gemini", HOME / ".gemini" / "config" / "skills"),
+    ("Codex", HOME / ".codex" / "skills"),
+    ("Hermes", HOME / ".hermes" / "skills"),
+]
+
+# Generic mapping hints from tool name/desc keywords to skill names
+TOOL_SKILL_HINTS = [
+    (("comfyui", "qwen-gen"), "hualun-local-image-gen"),
+    (("edge-tts", "千问配音", "qwen3-tts", "voxcpm"), "hualun-local-tts"),
+    (("drama3", "drama 3"), "hualun-local-drama3"),
+    (("ace-step",), "hualun-local-music"),
+    (("hualun-flow",), "hualun-flow"),
+    (("manim", "白板依赖", "花伦动画引擎"), "hualun-explainer-video"),
+    (("hualun-asr", "视频下载环境", "yt-dlp"), "video-to-text"),
+    (("qwen3-reranker", "typesafe jev", "evaluate"), "hualun-decision-hub"),
+    (("ego-browser",), "ego-browser"),
+    (("lark-cli",), "lark-shared"),
+    (("xurl",), "xurl"),
+    (("obsidian",), "obsidian-cli"),
+]
+
+
+def find_shared_skills_dir() -> Path:
+    """Discover shared skills root via symlink (no hardcoded personal paths)."""
+    for _, adir in DEFAULT_AGENT_DIRS:
+        ss = adir / "skill-share"
+        if ss.is_symlink():
+            try:
+                real = ss.resolve()
+                if real.parent.is_dir():
+                    return real.parent
+            except OSError:
+                pass
+    # Fallback: check standard Obsidian Vault location if present
+    cand = HOME / "Documents" / "Obsidian Vault" / "LLM Wiki" / "shared" / "skills"
+    if cand.is_dir():
+        return cand
+    return Path("")
+
+
+def load_agents(shared_dir: Path, include_workbuddy: bool = False) -> list:
+    """Return list of {name, dir} for active local Agents."""
+    agents = []
+    seen_dirs = set()
+    if shared_dir and (shared_dir / "skill-share" / "agents.txt").exists():
+        for line in (shared_dir / "skill-share" / "agents.txt").read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split(None, 1)
+            if len(parts) != 2:
+                continue
+            aname, adir = parts[0].strip(), os.path.expanduser(parts[1].strip())
+            if aname.lower() in SKIP_AGENT_NAMES:
+                continue
+            if not include_workbuddy and (aname.lower() == "workbuddy" or ".workbuddy" in adir.lower()):
+                continue
+            disp_map = {"antigravity": "Gemini", "workbuddy": "WorkBuddy"}
+            disp = disp_map.get(aname.lower(), aname)
+            p = Path(adir)
+            if p.exists() and str(p) not in seen_dirs:
+                seen_dirs.add(str(p))
+                agents.append({"name": disp, "rawName": aname, "dir": str(p)})
+    if not agents:
+        for disp, p in DEFAULT_AGENT_DIRS:
+            if p.exists():
+                agents.append({"name": disp, "rawName": disp, "dir": str(p)})
+    return agents
+
+
+# Generic Chinese display title & concise Chinese description for common open-source Skills
+KNOWN_SKILL_CN = {
+    "ego-browser": ("Ego 浏览器自动化", "用已登录个人账号的 Ego 浏览器打开网页、填表、截图与抓取"),
+    "obsidian-cli": ("Obsidian 命令行", "通过命令行读写、检索与管理 Obsidian 笔记库"),
+    "obsidian-markdown": ("Obsidian 笔记格式", "编写带双链、嵌入、属性与提示块的 Obsidian 笔记"),
+    "obsidian-bases": ("Obsidian 数据视图", "创建和编辑 Obsidian Bases 数据库表格与筛选视图"),
+    "json-canvas": ("Obsidian 白板画布", "创建和编辑 .canvas 节点、连线、思维导图与流程图"),
+    "show-me": ("可视化方案展示", "把多套设计或架构方案生成独立网页并在浏览器展示"),
+    "video-to-text": ("视频转文字与总结", "优先下字幕或本地转写，把 YouTube/X/B站视频转文字并总结"),
+    "xurl": ("X/Twitter 命令行", "通过 xurl 命令行搜索 X 帖子、发推、私信与上传媒体"),
+    "skill-share": ("共享 Skill 管理", "把本地 Skill 放入共享区、接入或解除各 Agent 并同步登记表"),
+    "llm-wiki": ("Obsidian 知识库维护", "维护与检索共享 LLM Wiki（收录、查询与巡检）"),
+    "agent-library": ("本地技能与素材收纳", "把可复用本地 Skill 和原始素材收纳到共享知识库"),
+    "baoyu-post-to-wechat": ("微信公众号发布", "通过接口或浏览器向微信公众号发布文章与图文"),
+    "guizang-ppt-skill": ("归藏风网页 PPT", "生成电子杂志或瑞士风横向翻页网页 PPT（含演讲者视图）"),
+    "guizang-social-card-skill": ("小红书图文与实况卡", "生成小红书 3:4 图文卡、实况拼图与公众号封面"),
+    "humanize-ppt": ("演讲型 PPT 策划体检", "按观众理解推进整理大纲并做演讲体检"),
+    "jianying-beautify-video": ("剪映固定美颜导出", "用剪映专业版套用固定美颜参数并导出核验成片"),
+    "mrbeast-perspective": ("MrBeast 内容视角", "用 MrBeast 思维打磨标题、封面、开头钩子与留存节奏"),
+    "munger-perspective": ("芒格思维视角", "用逆向思考、认知偏误与激励结构审视复杂决策"),
+    "cangjie-skill": ("仓颉拆书蒸馏 Skill", "把书籍、长视频或课程蒸馏成可执行的原子化 Skill"),
+    "herdr-subchat": ("Herdr 子对话与拉群", "在 Herdr 里派 Claude 子对话、开分身或拉多 AI 群聊"),
+    "herdr-gemini": ("Herdr 派活给 Gemini", "在 Herdr 里开 Gemini 子对话派活或征求第二意见"),
+    "douyin-open-cli": ("抖音开放平台查询", "扫码授权并查询抖音作品列表、文本与收藏"),
+    "z-wanghong-handwritten-ppt": ("王虹手写风学术 PPT", "制作 16:9 手写风学术报告幻灯片与时间轴动画"),
+    "diagnose": ("疑难 Bug 诊断闭环", "针对疑难 Bug 和性能回退的系统化复现、定位与修复流程"),
+    "git-guardrails-claude-code": ("Git 危险操作护栏", "给 Claude Code 装钩子，拦截强推、硬重置等高危 Git 命令"),
+    "grill-me": ("深度拷问对齐方案", "通过连续追问把模糊想法和设计细节聊透再开工"),
+    "grill-with-docs": ("对照文档拷问方案", "结合现有项目文档和架构挑战你的方案，提前抓出漏洞"),
+    "handoff": ("对话交接文档生成", "把当前长对话压缩成一份交接文档，交给新窗口无缝接手"),
+    "improve-codebase-architecture": ("代码架构深度优化", "结合业务领域找出代码库里值得重构与深化的机会"),
+    "migrate-to-shoehorn": ("测试断言迁移工具", "把测试里的类型强转迁移成更安全的 @total-typescript 写法"),
+    "prototype": ("快速抛弃式原型", "在正式写代码前先搭一个低成本原型验证设计想法"),
+    "scaffold-exercises": ("练习题目录脚手架", "一键生成带章节、题目和参考答案的编程练习目录"),
+    "setup-matt-pocock-skills": ("Matt Pocock 技能初始化", "在项目规则文件中配置好 Agent 技能与文档结构"),
+    "setup-pre-commit": ("提交前自动检查配置", "配置提交前自动格式化、类型检查与测试钩子"),
+    "tdd": ("测试驱动开发 TDD", "按「红灯-绿灯-重构」循环先写测试再写功能代码"),
+    "to-issues": ("方案拆解为 Issue", "把需求文档或方案拆成可独立认领的任务卡片"),
+    "to-prd": ("对话整理成需求文档", "把当前讨论上下文整理成正式 PRD 产品需求文档"),
+    "triage": ("问题分诊状态机", "按角色和状态机对缺陷与需求进行自动分诊归类"),
+    "typesafe-ai": ("TypeSafe AI 决策接入", "调用 TypeSafe System One 做高精度分类、打分与路由"),
+    "write-a-skill": ("编写规范 Skill 指南", "按标准结构和渐进披露原则创建新的 Agent Skill"),
+    "zoom-out": ("拉远视角看全局", "让 AI 跳出局部细节，从更高维度梳理全局上下文"),
+    "phone-harness": ("iPhone 镜像操控", "通过 Mac 的 iPhone 镜像功能自动化控制手机"),
+    "stocks": ("美股与加密货币数据", "拉取股票、加密货币行情与 50+ 项金融指标数据"),
+    "yuanbao": ("元宝群聊交互", "在元宝群聊里 @ 成员、查群信息与成员列表"),
+    "chatcut": ("ChatCut 剪辑助手", "配合 ChatCut 桌面端进行视频剪辑与草稿处理"),
+    "hualun-pipeline-writer-archive": ("旧版流水线写作归档", "历史版本的写作流水线 Skill 归档副本"),
+    "inference-sh": ("Inference.sh 云端推理", "调用 inference.sh 运行开源模型与无服务器推理任务"),
+    "autonomous-ai-agents": ("自主 Agent 协作模板", "长周期自主运行 AI Agent 的编排与监控参考技能"),
+    "apple": ("Hermes 技能组：苹果生态", "Hermes 内置分类目录（备忘录、提醒事项、日历等苹果工具）"),
+    "creative": ("Hermes 技能组：创意设计", "Hermes 内置分类目录（文案、视觉与创意生成技能）"),
+    "data-science": ("Hermes 技能组：数据科学", "Hermes 内置分类目录（数据分析、图表与统计技能）"),
+    "devops": ("Hermes 技能组：运维部署", "Hermes 内置分类目录（服务器、容器与自动化部署技能）"),
+    "diagramming": ("Hermes 技能组：架构绘图", "Hermes 内置分类目录（流程图、架构图与图表技能）"),
+    "domain": ("Hermes 技能组：领域专题", "Hermes 内置分类目录（垂直行业与专项领域技能）"),
+    "email": ("Hermes 技能组：邮件处理", "Hermes 内置分类目录（邮件收发、整理与自动回复技能）"),
+    "external": ("Hermes 技能组：外部扩展", "Hermes 内置分类目录（第三方社区安装的扩展技能）"),
+    "gaming": ("Hermes 技能组：游戏娱乐", "Hermes 内置分类目录（游戏辅助与娱乐类技能）"),
+    "gifs": ("Hermes 技能组：动图表情", "Hermes 内置分类目录（GIF 搜索与动图制作技能）"),
+    "github": ("Hermes 技能组：GitHub 协作", "Hermes 内置分类目录（仓库、PR 与 Issue 管理技能）"),
+    "mcp": ("Hermes 技能组：MCP 集成", "Hermes 内置分类目录（MCP 服务发现与桥接技能）"),
+    "media": ("Hermes 技能组：多媒体处理", "Hermes 内置分类目录（音视频、图片剪辑与处理技能）"),
+    "mlops": ("Hermes 技能组：模型运维", "Hermes 内置分类目录（大模型评测、训练与推理运维技能）"),
+    "note-taking": ("Hermes 技能组：笔记知识", "Hermes 内置分类目录（笔记整理、摘要与知识库技能）"),
+    "productivity": ("Hermes 技能组：效率工具", "Hermes 内置分类目录（日程、待办与日常提效技能）"),
+    "research": ("Hermes 技能组：深度调研", "Hermes 内置分类目录（资料检索、学术与行业研究技能）"),
+    "smart-home": ("Hermes 技能组：智能家居", "Hermes 内置分类目录（家居设备联动与控制技能）"),
+    "social-media": ("Hermes 技能组：社交媒体", "Hermes 内置分类目录（社媒内容策划、发布与互动技能）"),
+    "software-development": ("Hermes 技能组：软件开发", "Hermes 内置分类目录（编码、调试、重构与测试技能）"),
+    "synced": ("Hermes 技能组：已同步技能", "Hermes 内置分类目录（从外部同步过来的技能集合）"),
+    "web": ("Hermes 技能组：网页抓取", "Hermes 内置分类目录（网页浏览、提取与自动化技能）"),
+    "hualun-flow": ("Google Flow 生图生视频", ""),
+    "hualun-local-image-gen": ("本地 Qwen 生图入口", ""),
+    "hualun-local-tts": ("本地语音合成 TTS", ""),
+    "hualun-local-drama3": ("本地戏剧配音 Drama 3", ""),
+    "hualun-local-music": ("本地做音乐 ACE-Step", ""),
+    "hualun-media-hub": ("本地多媒体工具总入口", ""),
+    "hualun-decision-hub": ("判断与路由工具总入口", ""),
+    "hualun-dispatcher": ("项目总控排单", ""),
+    "hualun-life-game": ("人生游戏每日记录", ""),
+    "hualun-health-manager": ("健康管理与周报", ""),
+    "hualun-info-organizer": ("信息收纳师", ""),
+    "hualun-topic-selector": ("花伦选题大师", ""),
+    "hualun-title-crafter": ("爆款起标题", ""),
+    "hualun-video-cover": ("电影感视频封面", ""),
+    "hualun-talking-head-writer": ("口播逐字稿编剧", ""),
+    "hualun-longform-writer": ("公众号与 X 长文写作", ""),
+    "hualun-longform-illustrator": ("长文封面与插图", ""),
+    "hualun-social-writer": ("社交短推写作", ""),
+    "hualun-writing-core": ("花伦写作母核", ""),
+    "hualun-researcher": ("事实调研与取证", ""),
+    "hualun-platform-compliance": ("平台违规敏感词检查", ""),
+    "hualun-explainer-video": ("动画讲解视频制作", ""),
+    "hualun-ai-tester": ("花伦测 AI 测评", ""),
+    "hualun-ai-learning-accelerator": ("费曼精准学习法", ""),
+    "hualun-book-distillation-workflow": ("书籍与教材蒸馏", ""),
+    "hualun-agent-architect": ("AI 工作流架构师", ""),
+    "hualun-musk-five-step": ("马斯克五步极简救援", ""),
+    "hualun-qq-friends": ("QQ2007 好友与 Bot 管理", ""),
+    "hualun-travel-concierge": ("旅行向导与礼宾", ""),
+    "hualun-lingya": ("灵芽找视角与溯源", ""),
+    "hualun-shenbi-maliang": ("神笔马良风格反推", ""),
+    "hualun-high-energy-dialogue": ("高能量对话与打气", ""),
+    "hualun-run-perspective": ("润之思维顾问", ""),
+    "hualun-youtube-deep-article": ("YouTube 视频转特稿", ""),
+    "huashu-nuwa": ("女娲造人（人物 Skill）", ""),
+    "lark-shared": ("飞书登录与权限管理", "飞书 CLI 授权登录、身份切换与业务域权限配置"),
+    "lark-doc": ("飞书云文档读写", ""),
+    "lark-drive": ("飞书云盘管理", ""),
+    "lark-im": ("飞书即时通讯与群聊", ""),
+    "lark-base": ("飞书多维表格", ""),
+    "lark-sheets": ("飞书电子表格", ""),
+    "lark-calendar": ("飞书日历与会议室", ""),
+    "lark-task": ("飞书任务清单", ""),
+    "lark-meeting": ("飞书会议与妙记", ""),
+    "lark-minutes": ("飞书妙记（转会议技能）", ""),
+    "lark-note": ("飞书会议笔记（转会议技能）", ""),
+    "lark-vc": ("飞书视频会议（转会议技能）", ""),
+    "lark-vc-agent": ("飞书会议助手（转会议技能）", ""),
+    "lark-openapi-explorer": ("飞书原生 OpenAPI 探索", ""),
+    "lark-skill-maker": ("飞书自定义 Skill 制作", ""),
+    "lark-wiki": ("飞书知识库", ""),
+    "lark-mail": ("飞书邮箱", ""),
+    "lark-approval": ("飞书审批", ""),
+    "lark-contact": ("飞书通讯录", ""),
+    "lark-apps": ("飞书妙搭应用开发", ""),
+    "lark-slides": ("飞书幻灯片", ""),
+    "lark-whiteboard": ("飞书画板", ""),
+    "lark-okr": ("飞书 OKR", ""),
+    "lark-markdown": ("飞书 Markdown", ""),
+    "lark-event": ("飞书实时事件监听", "实时订阅和消费飞书消息、审批、任务与会议事件流"),
+    "lark-attendance": ("飞书考勤打卡", ""),
+}
+
+KNOWN_MCP_CN = {
+    "amap": ("高德地图接口", "查地点、导航路线、周边与天气地理信息"),
+    "evaluate": ("TypeSafe 决策裁判", "高精度二选一、量表打分与意图路由接口"),
+    "chatcut": ("ChatCut 剪辑接口", "连接 ChatCut 剪辑软件执行剪辑操作"),
+    "chatcut_desktop": ("ChatCut 桌面端接口", "连接本机 ChatCut 桌面版进行视频剪辑"),
+    "chatcut_chatcut": ("ChatCut 剪辑扩展", "ChatCut 剪辑工具集（Antigravity 内置映射）"),
+    "chatcut_chatcut_desktop": ("ChatCut 桌面扩展", "ChatCut 桌面端工具集（Antigravity 内置映射）"),
+    "computer-use": ("电脑键鼠操控", "截屏并模拟鼠标点击与键盘输入操作电脑"),
+    "gemini-api_gemini-api-docs": ("Gemini 官方文档", "实时检索 Google Gemini API 官方文档与示例"),
+    "huashu-chrome": ("Chrome 浏览器控制", "操控本机 Chrome 打开页面、读内容与交互"),
+    "node_repl": ("Node.js 代码执行", "在本地运行和调试 JavaScript 代码片段"),
+    "reddit": ("Reddit 社区抓取", "搜索和读取 Reddit 社区帖子与热门讨论"),
+    "stitch": ("Stitch 界面设计", "AI 生成、编辑和导出网页/App 界面设计稿"),
+    "x-mcp": ("X / 推特平台接口", "搜索、读取和互动 X 平台帖子"),
+    "blender": ("Blender 3D 操控", "让 AI 直接操作 Blender 创建和渲染 3D 场景"),
+    "mobile-mcp": ("安卓手机操控", "通过 ADB 控制安卓手机点击、截图与录屏"),
+    "playwright": ("Playwright 浏览器自动化", "控制浏览器打开网页、点击交互与截图抓取"),
+}
+
+
+def has_cjk(s: str) -> bool:
+    return bool(re.search(r"[\u4e00-\u9fff]", s or ""))
+
+
+def read_skill_meta(skill_dir: Path, sname: str) -> tuple:
+    """Return (cn_title, desc)."""
+    desc = ""
+    h1_cn = ""
+    md = skill_dir / "SKILL.md"
+    if md.exists():
+        try:
+            head = md.read_text(encoding="utf-8", errors="ignore")[:2200]
+            lines = head.splitlines()
+            for idx, ln in enumerate(lines):
+                m = re.match(r"^description:\s*(.*)$", ln)
+                if m:
+                    val = m.group(1).strip().strip('"').strip("'")
+                    if val in ("|", ">", "|-", ">-", ""):
+                        # YAML multiline block: collect indented following lines
+                        blk = []
+                        for nxt in lines[idx + 1:idx + 8]:
+                            if nxt.startswith((" ", "\t")):
+                                s_nxt = nxt.strip()
+                                if s_nxt:
+                                    blk.append(s_nxt)
+                            elif nxt.strip() == "":
+                                continue
+                            else:
+                                break
+                        val = " ".join(blk)
+                    desc = val[:80] + ("…" if len(val) > 80 else "")
+                    break
+            m_h1 = re.search(r"^#\s+(.+)$", head, re.M)
+            if m_h1:
+                raw_h1 = re.sub(r"[`*_]", "", m_h1.group(1)).strip()
+                raw_h1 = re.split(r"（|\(|—|–| - ", raw_h1)[0].strip()
+                if has_cjk(raw_h1) and 2 <= len(raw_h1) <= 20:
+                    h1_cn = raw_h1
+        except Exception:
+            pass
+
+    if sname in KNOWN_SKILL_CN:
+        cn_t, cn_d = KNOWN_SKILL_CN[sname]
+        final_desc = cn_d if (cn_d and (not desc or not has_cjk(desc))) else (desc or cn_d)
+        return cn_t, final_desc
+    if has_cjk(sname):
+        return sname, desc
+    if h1_cn:
+        return h1_cn, desc
+    if desc and has_cjk(desc):
+        lead = re.split(r"[：:—–，,。]", desc)[0].strip()
+        if has_cjk(lead) and 2 <= len(lead) <= 18:
+            return lead, desc
+    return sname, desc
+
+
+def scan_skills(shared_dir: Path, agents: list) -> list:
+    shared_names = set()
+    shared_meta = {}
+    if shared_dir and shared_dir.is_dir():
+        for item in sorted(shared_dir.iterdir()):
+            if item.name.startswith(".") or not (item.is_dir() or item.is_symlink()):
+                continue
+            if item.name in ("scripts",):
+                continue
+            shared_names.add(item.name)
+            title, desc = read_skill_meta(item, item.name)
+            shared_meta[item.name] = {
+                "path": str(item),
+                "title": title,
+                "desc": desc,
+            }
+
+    # Scan each agent's skills dir
+    agent_names = [a["name"] for a in agents]
+    skill_map = {}
+
+    for sname in shared_names:
+        skill_map[sname] = {
+            "name": sname,
+            "title": shared_meta[sname]["title"],
+            "inShared": True,
+            "sharedPath": shared_meta[sname]["path"],
+            "desc": shared_meta[sname]["desc"],
+            "linkedAgents": [],
+            "exclusiveAgents": [],
+            "agentPaths": {},
+        }
+
+    for ag in agents:
+        aname = ag["name"]
+        adir = Path(ag["dir"])
+        if not adir.is_dir():
+            continue
+        for item in sorted(adir.iterdir()):
+            if item.name.startswith(".") or not (item.is_dir() or item.is_symlink()):
+                continue
+            sname = item.name
+            is_link = item.is_symlink()
+            points_to_shared = False
+            if is_link and shared_dir:
+                try:
+                    real = str(item.resolve())
+                    if str(shared_dir.resolve()) in real or sname in shared_names:
+                        points_to_shared = True
+                except OSError:
+                    points_to_shared = sname in shared_names
+
+            if sname not in skill_map:
+                title, desc = read_skill_meta(item, sname)
+                skill_map[sname] = {
+                    "name": sname,
+                    "title": title,
+                    "inShared": False,
+                    "sharedPath": "",
+                    "desc": desc,
+                    "linkedAgents": [],
+                    "exclusiveAgents": [],
+                    "agentPaths": {},
+                }
+            rec = skill_map[sname]
+            if not rec["desc"] or rec["title"] == sname:
+                t2, d2 = read_skill_meta(item, sname)
+                if not rec["desc"]:
+                    rec["desc"] = d2
+                if rec["title"] == sname and t2 != sname:
+                    rec["title"] = t2
+            rec["agentPaths"][aname] = str(item)
+            if points_to_shared or (is_link and rec["inShared"]):
+                if aname not in rec["linkedAgents"]:
+                    rec["linkedAgents"].append(aname)
+            else:
+                if aname not in rec["exclusiveAgents"]:
+                    rec["exclusiveAgents"].append(aname)
+
+    out = []
+    for sname, rec in sorted(skill_map.items()):
+        present = list(dict.fromkeys(rec["linkedAgents"] + rec["exclusiveAgents"]))
+        missing = [a for a in agent_names if a not in present]
+        if rec["inShared"] and not missing and len(agent_names) > 0:
+            scope = "all_shared"
+        elif rec["inShared"]:
+            scope = "partial_shared"
+        else:
+            scope = "exclusive"
+        out.append({
+            "name": sname,
+            "title": rec["title"],
+            "desc": rec["desc"],
+            "scope": scope,  # all_shared | partial_shared | exclusive
+            "inShared": rec["inShared"],
+            "sharedPath": rec["sharedPath"],
+            "linkedAgents": rec["linkedAgents"],
+            "exclusiveAgents": rec["exclusiveAgents"],
+            "presentAgents": present,
+            "missingAgents": missing,
+            "agentPaths": rec["agentPaths"],
+        })
+
+    order = {"all_shared": 0, "partial_shared": 1, "exclusive": 2}
+    out.sort(key=lambda x: (order.get(x["scope"], 9), x["name"].lower()))
+    return out
+
+
+def scan_mcps(include_workbuddy: bool = False) -> list:
+    mcp_map = {}
+    all_agents = ["Claude", "Gemini", "Codex", "Hermes"] + (["WorkBuddy"] if include_workbuddy else [])
+
+    def add_mcp(name: str, agent: str, editable: bool, detail: str = ""):
+        clean = name.strip()
+        if not clean:
+            return
+        rec = mcp_map.setdefault(clean, {"name": clean, "agents": [], "editableAgents": [], "detail": detail})
+        if agent not in rec["agents"]:
+            rec["agents"].append(agent)
+        if editable and agent not in rec["editableAgents"]:
+            rec["editableAgents"].append(agent)
+        if detail and not rec["detail"]:
+            rec["detail"] = detail
+
+    # 1. Claude (~/.claude.json & ~/.claude/settings.json)
+    for cp in (HOME / ".claude.json", HOME / ".claude" / "settings.json"):
+        if cp.exists():
+            try:
+                d = json.loads(cp.read_text(encoding="utf-8"))
+                for k, v in (d.get("mcpServers") or {}).items():
+                    cmd = v.get("command") or v.get("url") or "" if isinstance(v, dict) else ""
+                    add_mcp(k, "Claude", True, str(cmd)[:60])
+            except Exception:
+                pass
+
+    # 2. Gemini (~/.gemini/antigravity-cli/mcp/)
+    gd = HOME / ".gemini" / "antigravity-cli" / "mcp"
+    if gd.is_dir():
+        for item in sorted(gd.iterdir()):
+            if item.is_dir() and not item.name.startswith("."):
+                add_mcp(item.name, "Gemini", False, "Antigravity MCP")
+
+    # 3. Codex (~/.codex/config.toml)
+    codex_cfg = HOME / ".codex" / "config.toml"
+    if codex_cfg.exists():
+        try:
+            txt = codex_cfg.read_text(encoding="utf-8")
+            for sec in re.findall(r"\[mcp_servers\.([A-Za-z0-9_-]+)\]", txt):
+                add_mcp(sec, "Codex", True, "Codex TOML MCP")
+        except Exception:
+            pass
+
+    # 4. Hermes (~/.hermes/config.yaml)
+    hermes_cfg = HOME / ".hermes" / "config.yaml"
+    if hermes_cfg.exists():
+        try:
+            txt = hermes_cfg.read_text(encoding="utf-8")
+            m = re.search(r"^mcp_servers:\s*\n(.*?)(^\S|\Z)", txt, re.M | re.S)
+            if m:
+                for name in re.findall(r"^\s{2}([A-Za-z0-9_-]+):", m.group(1), re.M):
+                    add_mcp(name, "Hermes", True, "Hermes YAML MCP")
+        except Exception:
+            pass
+
+    # 5. WorkBuddy (~/.workbuddy/mcp.json) - only when explicitly enabled by GUI
+    if include_workbuddy:
+        wb_mcp = HOME / ".workbuddy" / "mcp.json"
+        if wb_mcp.exists():
+            try:
+                d = json.loads(wb_mcp.read_text(encoding="utf-8"))
+                srvs = d.get("mcpServers") if isinstance(d.get("mcpServers"), dict) else d
+                if isinstance(srvs, dict):
+                    for k, v in srvs.items():
+                        if isinstance(v, dict):
+                            add_mcp(k, "WorkBuddy", True, "WorkBuddy MCP")
+            except Exception:
+                pass
+
+    out = []
+    for name, rec in sorted(mcp_map.items(), key=lambda kv: (-len(kv[1]["agents"]), kv[0].lower())):
+        missing = [a for a in all_agents if a not in rec["agents"]]
+        cn_title, cn_desc = KNOWN_MCP_CN.get(name, (name, ""))
+        if not cn_desc:
+            d_raw = rec["detail"]
+            if "Antigravity" in d_raw:
+                cn_desc = "Gemini 内置 MCP 扩展接口"
+            elif "Codex" in d_raw:
+                cn_desc = "Codex 配置的 MCP 工具接口"
+            elif "Hermes" in d_raw:
+                cn_desc = "Hermes 配置的 MCP 工具接口"
+            else:
+                cn_desc = "本地 MCP 工具接口"
+        out.append({
+            "name": name,
+            "title": cn_title,
+            "agents": rec["agents"],
+            "missingAgents": missing,
+            "editableAgents": rec["editableAgents"],
+            "detail": cn_desc,
+        })
+    return out
+
+
+def scan_tools(shared_dir: Path, skills: list) -> list:
+    tools_md = (shared_dir / "hualun-media-hub" / "tools.md") if shared_dir else Path("")
+    if not tools_md.exists():
+        return []
+
+    skills_by_name = {s["name"]: s for s in skills}
+    out = []
+    try:
+        lines = tools_md.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return []
+
+    in_table = False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("## "):
+            if in_table:
+                break
+            continue
+        if s.startswith("| 工具 |"):
+            in_table = True
+            continue
+        if not in_table or not s.startswith("|") or s.startswith("|---"):
+            continue
+        cols = [c.strip() for c in s.strip("|").split("|")]
+        if len(cols) < 3:
+            continue
+        raw_name = re.sub(r"\*\*|`", "", cols[0]).strip()
+        # Strip long parenthetical dates/versions for clean title
+        short_name = re.split(r"（|\(", raw_name)[0].strip() or raw_name[:30]
+        path_info = cols[1]
+        usage = re.sub(r"\*\*|`", "", cols[2]).strip()
+        # Strip URLs before fallback skill name matching to avoid false positives like github.com -> github
+        no_url = re.sub(r"https?://\S+|github\.com/\S+", "", f"{raw_name} {path_info} {usage}").lower()
+
+        # Find related skill (explicit hint or skill name mentioned directly)
+        related_skill = None
+        for keywords, sname in TOOL_SKILL_HINTS:
+            if any(k in no_url for k in keywords) and sname in skills_by_name:
+                related_skill = sname
+                break
+        if not related_skill:
+            skip_generic = {"github", "apple", "notes", "video", "audio", "email", "search"}
+            for sname in skills_by_name:
+                low_s = sname.lower()
+                if len(sname) >= 6 and low_s not in skip_generic and low_s in no_url:
+                    related_skill = sname
+                    break
+
+        sk = skills_by_name.get(related_skill) if related_skill else None
+        out.append({
+            "name": short_name[:36],
+            "usage": usage[:76] + ("…" if len(usage) > 76 else ""),
+            "relatedSkill": related_skill or "",
+            "relatedSkillTitle": (sk.get("title") if sk else "") or (related_skill or ""),
+            "skillInShared": bool(sk["inShared"]) if sk else False,
+            "presentAgents": sk["presentAgents"] if sk else [],
+            "missingAgents": sk["missingAgents"] if sk else [],
+        })
+
+    # Show tools with related skills first
+    out.sort(key=lambda x: (not bool(x["relatedSkill"]), x["name"].lower()))
+    return out
+
+
+def skill_share_script(shared_dir: Path) -> Path:
+    return shared_dir / "skill-share" / "scripts" / "skill_share.sh"
+
+
+def run_skill_share(shared_dir: Path, *args) -> str:
+    sc = skill_share_script(shared_dir)
+    if not sc.exists():
+        raise RuntimeError("找不到 skill_share.sh 脚本")
+    r = subprocess.run(["bash", str(sc), *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or r.stdout.strip() or f"skill_share 执行失败 ({r.returncode})")
+    return r.stdout.strip()
+
+
+def scan_candidates(shared_dir: Path) -> list:
+    """Discover candidate Skill notes under sibling wiki/Skill/候选Skill directory."""
+    if not shared_dir or not shared_dir.is_dir():
+        return []
+    cand_dir = shared_dir.parent.parent / "wiki" / "Skill" / "候选Skill"
+    if not cand_dir.is_dir():
+        return []
+    out = []
+    for p in sorted(cand_dir.rglob("*.md")):
+        if p.name.startswith(".") or p.name == "00-入口.md":
+            continue
+        rel = p.relative_to(cand_dir)
+        cat = rel.parts[0] if len(rel.parts) > 1 else "未分类"
+        title = p.stem
+        desc = ""
+        try:
+            txt = p.read_text(encoding="utf-8", errors="ignore")[:2000]
+            mt = re.search(r"^title:\s*(.+)$", txt, re.M)
+            if mt:
+                title = mt.group(1).strip().strip('"').strip("'")
+            # Extract first non-heading prose line after frontmatter
+            body = re.sub(r"^---.*?---\s*", "", txt, count=1, flags=re.S)
+            for ln in body.splitlines():
+                s = ln.strip()
+                if not s or s.startswith("#") or s.startswith("<!--") or s.startswith(">") or s.startswith("---"):
+                    continue
+                desc = re.sub(r"[`*_]", "", s)[:80]
+                if len(s) > 80:
+                    desc += "…"
+                break
+        except Exception:
+            pass
+        out.append({
+            "name": p.stem,
+            "title": title,
+            "category": cat,
+            "desc": desc,
+            "path": str(p),
+        })
+    out.sort(key=lambda x: (x["category"], x["title"].lower()))
+    return out
+
+
+def validate_skill_name(name: str) -> str:
+    s = (name or "").strip()
+    if not s or s in (".", "..") or "/" in s or "\\" in s or "\0" in s:
+        raise ValueError(f"非法的 Skill 名称：{name}")
+    return s
+
+
+def do_scan(include_workbuddy: bool = False):
+    shared_dir = find_shared_skills_dir()
+    agents = load_agents(shared_dir, include_workbuddy=include_workbuddy)
+    skills = scan_skills(shared_dir, agents)
+    candidates = scan_candidates(shared_dir)
+    mcps = scan_mcps(include_workbuddy=include_workbuddy)
+    tools = scan_tools(shared_dir, skills)
+
+    summary = {
+        "agentCount": len(agents),
+        "skillTotal": len(skills),
+        "skillAllShared": sum(1 for x in skills if x["scope"] == "all_shared"),
+        "skillPartial": sum(1 for x in skills if x["scope"] == "partial_shared"),
+        "skillExclusive": sum(1 for x in skills if x["scope"] == "exclusive"),
+        "candidateTotal": len(candidates),
+        "mcpTotal": len(mcps),
+        "toolTotal": len(tools),
+        "toolLinked": sum(1 for x in tools if x["relatedSkill"]),
+    }
+
+    print(json.dumps({
+        "updatedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "sharedDir": str(shared_dir),
+        "agents": [a["name"] for a in agents],
+        "skills": skills,
+        "candidates": candidates,
+        "mcps": mcps,
+        "tools": tools,
+        "summary": summary,
+    }, ensure_ascii=False))
+
+
+def find_agent_obj(agents: list, name: str) -> dict:
+    for a in agents:
+        if a["name"].lower() == name.lower() or a["rawName"].lower() == name.lower():
+            return a
+    raise ValueError(f"未找到 Agent：{name}")
+
+
+def do_skill_toggle(name: str, agent_name: str, enable: bool, include_workbuddy: bool = False):
+    name = validate_skill_name(name)
+    shared_dir = find_shared_skills_dir()
+    if not shared_dir or not shared_dir.is_dir():
+        raise ValueError("未找到共享 Skill 目录")
+    agents = load_agents(shared_dir, include_workbuddy=include_workbuddy)
+    ag = find_agent_obj(agents, agent_name)
+    cmd = "link" if enable else "unlink"
+    run_skill_share(shared_dir, cmd, ag["dir"], name)
+    run_skill_share(shared_dir, "sync")
+    print(json.dumps({"ok": True, "message": f"已为 {ag['name']} {'接入' if enable else '解除'} Skill「{name}」"}, ensure_ascii=False))
+
+
+def do_skill_promote(name: str, agent_name: str, include_workbuddy: bool = False):
+    name = validate_skill_name(name)
+    shared_dir = find_shared_skills_dir()
+    if not shared_dir or not shared_dir.is_dir():
+        raise ValueError("未找到共享 Skill 目录")
+    agents = load_agents(shared_dir, include_workbuddy=include_workbuddy)
+    ag = find_agent_obj(agents, agent_name)
+    src = Path(ag["dir"]) / name
+    if src.parent.resolve() != Path(ag["dir"]).resolve() or not src.exists():
+        raise ValueError(f"在 {ag['name']} 中找不到 Skill：{name}")
+    if not src.is_symlink():
+        run_skill_share(shared_dir, "share", str(src))
+    for other in agents:
+        if other["dir"] != ag["dir"]:
+            try:
+                run_skill_share(shared_dir, "link", other["dir"], name)
+            except Exception:
+                pass
+    run_skill_share(shared_dir, "sync")
+    print(json.dumps({"ok": True, "message": f"已将「{name}」转为全员共享并同步到各 Agent"}, ensure_ascii=False))
+
+
+def do_skill_delete(name: str, scope: str, agent_name: str, include_workbuddy: bool = False):
+    name = validate_skill_name(name)
+    if name == "skill-share":
+        raise ValueError("skill-share 是共享管理核心，禁止删除")
+    shared_dir = find_shared_skills_dir()
+    agents = load_agents(shared_dir, include_workbuddy=include_workbuddy)
+
+    if scope == "shared":
+        if not shared_dir or not shared_dir.is_dir():
+            raise ValueError("未找到共享 Skill 目录，拒绝删除")
+        for ag in agents:
+            p = Path(ag["dir"]) / name
+            if p.is_symlink():
+                p.unlink(missing_ok=True)
+        target = shared_dir / name
+        if target.parent.resolve() != shared_dir.resolve() or (not target.exists() and not target.is_symlink()):
+            raise ValueError(f"共享区找不到：{name}")
+        r = subprocess.run(["/usr/bin/trash", str(target)], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr.strip() or "移入废纸篓失败")
+        run_skill_share(shared_dir, "sync")
+        print(json.dumps({"ok": True, "message": f"已解除各处链接并将共享 Skill「{name}」移入废纸篓"}, ensure_ascii=False))
+    else:
+        ag = find_agent_obj(agents, agent_name)
+        target = Path(ag["dir"]) / name
+        if target.parent.resolve() != Path(ag["dir"]).resolve() or (not target.exists() and not target.is_symlink()):
+            raise ValueError(f"在 {ag['name']} 中找不到：{name}")
+        if target.is_symlink():
+            target.unlink(missing_ok=True)
+            msg = f"已从 {ag['name']} 解除共享 Skill「{name}」"
+        else:
+            r = subprocess.run(["/usr/bin/trash", str(target)], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError(r.stderr.strip() or "移入废纸篓失败")
+            msg = f"已将 {ag['name']} 独有 Skill「{name}」移入废纸篓"
+        try:
+            if shared_dir and shared_dir.is_dir():
+                run_skill_share(shared_dir, "sync")
+        except Exception:
+            pass
+        print(json.dumps({"ok": True, "message": msg}, ensure_ascii=False))
+
+
+def do_mcp_delete(name: str, agent_name: str):
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    low = agent_name.lower()
+    if low == "claude":
+        removed = False
+        for cp in (HOME / ".claude.json", HOME / ".claude" / "settings.json"):
+            if not cp.exists():
+                continue
+            d = json.loads(cp.read_text(encoding="utf-8"))
+            if isinstance(d.get("mcpServers"), dict) and name in d["mcpServers"]:
+                shutil.copy2(cp, cp.with_name(f"{cp.name}.bak-armory-{ts}"))
+                del d["mcpServers"][name]
+                cp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+                removed = True
+        if not removed:
+            raise ValueError(f"Claude 配置中未找到 MCP：{name}")
+        print(json.dumps({"ok": True, "message": f"已从 Claude 移除 MCP「{name}」（已自动备份）"}, ensure_ascii=False))
+        return
+    elif low == "codex":
+        cp = HOME / ".codex" / "config.toml"
+        if not cp.exists():
+            raise ValueError("找不到 Codex 配置文件")
+        txt = cp.read_text(encoding="utf-8")
+        pat = re.compile(rf"(?ms)^\[mcp_servers\.{re.escape(name)}(?:\.[^\]]+)?\]\n.*?(?=^\[|\Z)")
+        if not pat.search(txt):
+            raise ValueError(f"Codex 配置中未找到 MCP：{name}")
+        shutil.copy2(cp, cp.with_name(f"{cp.name}.bak-armory-{ts}"))
+        new_txt = pat.sub("", txt)
+        cp.write_text(new_txt, encoding="utf-8")
+        print(json.dumps({"ok": True, "message": f"已从 Codex 移除 MCP「{name}」（已自动备份）"}, ensure_ascii=False))
+        return
+    elif low == "hermes":
+        hp = HOME / ".hermes" / "config.yaml"
+        if not hp.exists():
+            raise ValueError("找不到 Hermes 配置文件")
+        txt = hp.read_text(encoding="utf-8")
+        blk_m = re.search(r"(^mcp_servers:\s*\n)(.*?)(?=^\S|\Z)", txt, re.M | re.S)
+        if not blk_m:
+            raise ValueError("Hermes 配置中未找到 mcp_servers 区块")
+        pat = re.compile(rf"(?ms)^  {re.escape(name)}:\s*\n(?:    .*\n|\n)*")
+        if not pat.search(blk_m.group(2)):
+            raise ValueError(f"Hermes mcp_servers 中未找到 MCP：{name}")
+        shutil.copy2(hp, hp.with_name(f"{hp.name}.bak-armory-{ts}"))
+        new_blk = pat.sub("", blk_m.group(2), count=1)
+        new_txt = txt[:blk_m.start(2)] + new_blk + txt[blk_m.end(2):]
+        hp.write_text(new_txt, encoding="utf-8")
+        print(json.dumps({"ok": True, "message": f"已从 Hermes 移除 MCP「{name}」（已自动备份）"}, ensure_ascii=False))
+        return
+    elif low == "workbuddy":
+        cp = HOME / ".workbuddy" / "mcp.json"
+        if not cp.exists():
+            raise ValueError("找不到 WorkBuddy MCP 配置文件")
+        d = json.loads(cp.read_text(encoding="utf-8"))
+        srvs = d.get("mcpServers") if isinstance(d.get("mcpServers"), dict) else d
+        if not isinstance(srvs, dict) or name not in srvs:
+            raise ValueError(f"WorkBuddy 配置中未找到 MCP：{name}")
+        shutil.copy2(cp, cp.with_name(f"{cp.name}.bak-armory-{ts}"))
+        del srvs[name]
+        cp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps({"ok": True, "message": f"已从 WorkBuddy 移除 MCP「{name}」（已自动备份）"}, ensure_ascii=False))
+        return
+    raise ValueError(f"{agent_name} 的 MCP 暂不支持通过面板删除")
+
+
+def do_candidate_delete(path_str: str):
+    shared_dir = find_shared_skills_dir()
+    cand_dir = (shared_dir.parent.parent / "wiki" / "Skill" / "候选Skill").resolve()
+    target = Path(path_str).resolve()
+    if not str(target).startswith(str(cand_dir) + "/") or not target.exists():
+        raise ValueError("非法的候选 Skill 路径")
+    r = subprocess.run(["/usr/bin/trash", str(target)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or "移入废纸篓失败")
+    print(json.dumps({"ok": True, "message": f"已将候选 Skill「{target.stem}」移入废纸篓"}, ensure_ascii=False))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Hualun QQ2007 Armory (Skills, MCP, Tools)")
+    parser.add_argument("--include-workbuddy", action="store_true", help="Include WorkBuddy assets (GUI only; blocked under Claude Code)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("scan")
+
+    p1 = sub.add_parser("skill-toggle")
+    p1.add_argument("--name", required=True)
+    p1.add_argument("--agent", required=True)
+    p1.add_argument("--enable", required=True)
+
+    p2 = sub.add_parser("skill-share")
+    p2.add_argument("--name", required=True)
+    p2.add_argument("--agent", required=True)
+
+    p3 = sub.add_parser("skill-delete")
+    p3.add_argument("--name", required=True)
+    p3.add_argument("--scope", required=True, choices=["shared", "agent"])
+    p3.add_argument("--agent", default="")
+
+    p4 = sub.add_parser("mcp-delete")
+    p4.add_argument("--name", required=True)
+    p4.add_argument("--agent", required=True)
+
+    p5 = sub.add_parser("candidate-delete")
+    p5.add_argument("--path", required=True)
+
+    args = parser.parse_args()
+    # Never expose WorkBuddy when invoked from Claude Code CLI environment
+    inc_wb = bool(args.include_workbuddy) and not bool(os.environ.get("CLAUDECODE"))
+    try:
+        if args.cmd == "scan":
+            do_scan(include_workbuddy=inc_wb)
+        elif args.cmd == "skill-toggle":
+            do_skill_toggle(args.name, args.agent, str(args.enable).lower() == "true", include_workbuddy=inc_wb)
+        elif args.cmd == "skill-share":
+            do_skill_promote(args.name, args.agent, include_workbuddy=inc_wb)
+        elif args.cmd == "skill-delete":
+            do_skill_delete(args.name, args.scope, args.agent, include_workbuddy=inc_wb)
+        elif args.cmd == "mcp-delete":
+            if args.agent.lower() == "workbuddy" and not inc_wb:
+                raise ValueError("当前环境禁止操作 WorkBuddy 配置")
+            do_mcp_delete(args.name, args.agent)
+        elif args.cmd == "candidate-delete":
+            do_candidate_delete(args.path)
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

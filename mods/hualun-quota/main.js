@@ -214,17 +214,6 @@ export default class Quota extends View {
     return bar
       // 聊天窗正在看的那个对话的上下文占比（Claude、Gemini 都有）
       .when(shared("hualun.ctxPct") != null, (el) => el.child(div().w(1).h(12).bg(t.border)).child(this.ctxItem(t)))
-      .child(div().flex_1())
-      // 右栏开关：右栏收起后从这里放出来（同 ⌘⇧J）。
-      .child(div().id("q-drawer").p(3).rounded(5).cursor_pointer().text_color(t.dim)
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip("右栏：协作与交付 / 网页预览（⌘⇧J）")
-        .on_click(() => {
-          const panel = findNode(layout(), "panel");
-          if (panel && !panel.hidden && findNode(layout(), "panel-body")?.active === "drawer") return run("layout.hide", { id: "panel" });
-          run("layout.select", { stack: "panel-body", child: "drawer" });
-          run("layout.show", { id: "panel" });
-        })
-        .child(svg("mods/workspace-chrome/panel-right.svg").size(14)));
+      .child(div().flex_1());
   }
 }

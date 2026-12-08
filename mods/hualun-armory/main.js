@@ -1,0 +1,418 @@
+// 花伦：QQ 2007「⚔️ 武器库」弹窗——统一查看和管理本地 Skill、MCP 与本地工具，支持拖拽/一键转共享、按 Agent 开关接入与安全移入废纸篓。
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { exec, home, props, openOverlay, closeOverlay, shared, setShared, notify } from "herdr";
+
+const DEFAULT_PAL = {
+  label: "QQ 冰蓝", barTop: "#6fb6f5", barBot: "#2f84d4", barBorder: "#17579d",
+  btnTop: "#fbfdff", btnBot: "#d4e8fa", btnBorder: "#4b8bc5", btnText: "#14365a",
+  msgBg: "#ffffff", chatBg: "#eff7fe", text: "#112233", headSub: "#5b7898",
+  border: "#79a7d4", borderSoft: "#b8d4ee", secTop: "#eef5fc", secBot: "#cde2f5",
+  primary: "#2475c9", primaryDark: "#175599", navBg: "#e6f2ff", navText: "#174370",
+  dark: false,
+};
+
+const gloss = (el, top, bottom, h) => el.relative().bg(bottom).child(div().absolute().top(0).left(0).right(0).h(h / 2).bg(top));
+
+const SCOPE_META = {
+  all_shared: { label: "全员共享", bg: "#e6f9ec", fg: "#1f7a34", bd: "#8fd19e" },
+  partial_shared: { label: "部分共享", bg: "#eef5ff", fg: "#1d5ca8", bd: "#a6c8f0" },
+  exclusive: { label: "单家独有", bg: "#fff7e6", fg: "#a85d00", bd: "#f0c986" },
+};
+
+export default class HualunArmory extends View {
+  init(_p, cx) {
+    this.overlayId = props()?.overlay;
+    if (this.overlayId) setShared("hualun.hubOverlayId", this.overlayId);
+    this.tab = "skills"; // skills | mcps | tools
+    this.scopeFilter = "all"; // all | all_shared | partial_shared | exclusive
+    this.agentFilter = "all";
+    this.onlyLinkedTools = true;
+    this.loading = true;
+    this.error = "";
+    this.busyKey = null;
+    this.confirmAct = null;
+    this.draggingSkill = null; // { name, agent }
+    this.dropHover = false;
+    this.data = { updatedAt: "", agents: [], skills: [], candidates: [], mcps: [], tools: [], summary: {} };
+    this.searchIn = InputState.new({ placeholder: "搜 Skill / MCP / 工具名…" });
+    this.refresh(cx);
+  }
+
+  armoryBin() {
+    return `${home()}/.local/bin/herdr-armory`;
+  }
+
+  async refresh(cx) {
+    this.loading = true;
+    this.error = "";
+    cx.notify();
+    try {
+      const out = await exec(this.armoryBin(), ["--include-workbuddy", "scan"], { timeout: 15000 });
+      const text = typeof out === "string" ? out : (out?.stdout ?? "");
+      const parsed = JSON.parse(text || "{}");
+      if (parsed && Array.isArray(parsed.skills)) {
+        this.data = parsed;
+      } else {
+        this.error = parsed?.error || "扫描返回格式异常";
+      }
+    } catch (e) {
+      this.error = `扫描失败：${String(e?.message ?? e).slice(0, 120)}`;
+    } finally {
+      this.loading = false;
+      cx.notify();
+    }
+  }
+
+  insertToChat(text) {
+    setShared("hualun.chatInsert", { text, ts: Date.now() });
+    closeOverlay(this.overlayId ?? props()?.overlay);
+  }
+
+  async runAction(cx, act) {
+    if (!act) return;
+    this.busyKey = act.busyKey || act.name;
+    this.confirmAct = null;
+    cx.notify();
+
+    let args = [];
+    if (act.kind === "skill-toggle") {
+      args = ["skill-toggle", "--name", act.name, "--agent", act.agent, "--enable", act.enable ? "true" : "false"];
+    } else if (act.kind === "skill-share") {
+      args = ["skill-share", "--name", act.name, "--agent", act.agent];
+    } else if (act.kind === "skill-delete") {
+      args = ["skill-delete", "--name", act.name, "--scope", act.scope];
+      if (act.agent) args.push("--agent", act.agent);
+    } else if (act.kind === "mcp-delete") {
+      args = ["mcp-delete", "--name", act.name, "--agent", act.agent];
+    } else if (act.kind === "candidate-delete") {
+      args = ["candidate-delete", "--path", act.path];
+    }
+
+    try {
+      const out = await exec(this.armoryBin(), ["--include-workbuddy", ...args], { timeout: 20000 });
+      const text = typeof out === "string" ? out : (out?.stdout ?? "");
+      let msg = "操作完成";
+      try {
+        const res = JSON.parse(text || "{}");
+        if (res.message) msg = res.message;
+        if (res.ok === false && res.error) throw new Error(res.error);
+      } catch (pe) {
+        if (pe instanceof Error && pe.message && !pe.message.includes("JSON")) throw pe;
+      }
+      notify({ title: "武器库", body: msg });
+      await this.refresh(cx);
+    } catch (e) {
+      notify({ title: "武器库操作失败", body: String(e?.message ?? e).slice(0, 150), level: "warning" });
+    } finally {
+      this.busyKey = null;
+      cx.notify();
+    }
+  }
+
+  renderChip(pal, id, label, active, onClick) {
+    return div().id(id).px(8).h(22).flex().items_center().rounded(3).cursor_pointer().text_size(11.5)
+      .border_1().border_color(active ? pal.primaryDark : pal.borderSoft)
+      .bg(active ? pal.primary : pal.msgBg)
+      .text_color(active ? "#ffffff" : pal.btnText)
+      .hover((s) => s.opacity(0.88))
+      .on_click(onClick)
+      .child(label);
+  }
+
+  renderActionBtn(pal, id, label, tone, disabled, onClick) {
+    const isDanger = tone === "danger";
+    const isGreen = tone === "green";
+    const bd = isDanger ? "#e58c86" : (isGreen ? "#5cb85c" : pal.btnBorder);
+    const bg = isDanger ? (pal.dark ? "#3b1d1d" : "#fff5f5") : (isGreen ? (pal.dark ? "#1b3a24" : "#f0fff4") : pal.btnTop);
+    const fg = isDanger ? "#c9382e" : (isGreen ? "#1f7a34" : pal.btnText);
+    return div().id(id).px(7).h(21).flex().items_center().rounded(3)
+      .cursor_pointer().text_size(11).border_1().border_color(bd).bg(bg).text_color(fg)
+      .when(disabled, (el) => el.opacity(0.45))
+      .hover((s) => s.opacity(0.85))
+      .on_click((_e, cx) => { if (!disabled) onClick(cx); })
+      .child(label);
+  }
+
+  renderAgentToggle(pal, id, agentName, hasIt, clickable, disabled, onClick) {
+    return div().id(id).px(6).h(20).flex().items_center().rounded(3)
+      .when(clickable, (el) => el.cursor_pointer().hover((s) => s.opacity(0.82)))
+      .border_1().border_color(hasIt ? "#8fd19e" : pal.borderSoft)
+      .bg(hasIt ? (pal.dark ? "#1b3a24" : "#e6f9ec") : pal.secTop)
+      .text_size(10.5).font_semibold()
+      .text_color(hasIt ? "#1f7a34" : pal.headSub)
+      .when(disabled, (el) => el.opacity(0.45))
+      .on_click((_e, cx) => { if (clickable && !disabled) onClick(cx); })
+      .child(hasIt ? `✓ ${agentName}` : `+ ${agentName}`);
+  }
+
+  render() {
+    const pal = shared("hualun.qqPalette") ?? DEFAULT_PAL;
+    const sum = this.data.summary || {};
+    const agents = this.data.agents || [];
+    const q = (this.searchIn.value() || "").trim().toLowerCase();
+
+    const skills = (this.data.skills || []).filter((s) => {
+      if (this.scopeFilter !== "all" && s.scope !== this.scopeFilter) return false;
+      if (this.agentFilter !== "all" && !(s.presentAgents || []).includes(this.agentFilter)) return false;
+      if (q && !s.name.toLowerCase().includes(q) && !(s.title || "").toLowerCase().includes(q) && !(s.desc || "").toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    const mcps = (this.data.mcps || []).filter((m) => {
+      if (q && !m.name.toLowerCase().includes(q) && !(m.title || "").toLowerCase().includes(q) && !(m.detail || "").toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    const tools = (this.data.tools || []).filter((t) => {
+      if (this.onlyLinkedTools && !t.relatedSkill) return false;
+      if (q && !t.name.toLowerCase().includes(q) && !(t.usage || "").toLowerCase().includes(q) && !(t.relatedSkill || "").toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    const candidates = (this.data.candidates || []).filter((c) => {
+      if (q && !c.title.toLowerCase().includes(q) && !c.name.toLowerCase().includes(q) && !(c.category || "").toLowerCase().includes(q) && !(c.desc || "").toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    const isDelConfirm = this.confirmAct?.kind === "skill-delete" || this.confirmAct?.kind === "mcp-delete" || this.confirmAct?.kind === "candidate-delete";
+
+    return v_flex().size_full().bg(pal.chatBg).border_1().border_color(pal.barBorder).rounded(6).overflow_hidden()
+      .on_mouse_up("left", (_e, cx) => {
+        if (this.draggingSkill) {
+          this.draggingSkill = null;
+          this.dropHover = false;
+          cx.notify();
+        }
+      })
+      // Title bar (unified Steward Hub tabs)
+      .child(gloss(h_flex().w_full().h(36).px(10).gap(6).items_center(), pal.barTop, pal.barBot, 36)
+        .border_b(1).border_color(pal.barBorder)
+        .child(div().relative().text_size(12.5).font_bold().text_color("#ffffff").mr(4).child("🧰 管家"))
+        .child(div().id("hub-t-bg").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+          .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
+          .on_click(() => {
+            const cur = this.overlayId ?? props()?.overlay;
+            if (cur) closeOverlay(cur);
+            const id = openOverlay({ mod: "hualun-bg", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84 });
+            setShared("hualun.hubOverlayId", id);
+          })
+          .child("⏰ 后台"))
+        .child(div().id("hub-t-arm").relative().px(9).h(24).flex().items_center().rounded(4)
+          .bg("#ffffff").text_size(11.5).font_bold().text_color(pal.primaryDark).child("⚔️ 武器库"))
+        .child(div().id("hub-t-mem").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+          .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
+          .on_click(() => {
+            const cur = this.overlayId ?? props()?.overlay;
+            if (cur) closeOverlay(cur);
+            const id = openOverlay({ mod: "hualun-memory", kind: "dialog", key: "hualun-hub", width: 880, height: 0.85 });
+            setShared("hualun.hubOverlayId", id);
+          })
+          .child((shared("hualun.memoryUnread") || 0) > 0 ? `📒 记忆本 ★${shared("hualun.memoryUnread")}` : "📒 记忆本"))
+        .child(div().flex_1())
+        .child(div().id("arm-refresh").relative().px(8).h(22).flex().items_center().rounded(3).cursor_pointer()
+          .bg(pal.btnTop).border_1().border_color(pal.btnBorder).text_size(11.5).text_color(pal.btnText)
+          .hover((s) => s.opacity(0.85))
+          .on_click((_e, cx) => this.refresh(cx))
+          .child(this.loading ? "…" : "🔄"))
+        .child(div().id("arm-close").relative().px(8).h(22).flex().items_center().rounded(3).cursor_pointer()
+          .bg(pal.btnTop).border_1().border_color(pal.btnBorder).text_size(11.5).text_color(pal.btnText)
+          .hover((s) => s.opacity(0.85))
+          .on_click(() => closeOverlay(this.overlayId ?? props()?.overlay))
+          .child("✕")))
+      // Main tabs + search bar
+      .child(h_flex().w_full().px(10).py(6).gap(6).items_center().bg(pal.secTop).border_b(1).border_color(pal.borderSoft)
+        .child(this.renderChip(pal, "arm-t-skills", `🧩 Skills (${sum.skillTotal ?? 0})`, this.tab === "skills", (_e, cx) => { this.tab = "skills"; cx.notify(); }))
+        .child(this.renderChip(pal, "arm-t-cand", `🌟 候选 (${sum.candidateTotal ?? 0})`, this.tab === "candidates", (_e, cx) => { this.tab = "candidates"; cx.notify(); }))
+        .child(this.renderChip(pal, "arm-t-mcps", `🔌 MCP (${sum.mcpTotal ?? 0})`, this.tab === "mcps", (_e, cx) => { this.tab = "mcps"; cx.notify(); }))
+        .child(this.renderChip(pal, "arm-t-tools", `🛠 本地工具 (${sum.toolTotal ?? 0})`, this.tab === "tools", (_e, cx) => { this.tab = "tools"; cx.notify(); }))
+        .child(div().flex_1())
+        .child(div().w(190).h(24).px(6).flex().items_center().rounded(3).bg(pal.msgBg).border_1().border_color(pal.border)
+          .child(Input.new(this.searchIn).w_full().text_size(11.5).text_color(pal.text))))
+      // Skill sub-filters + drag-to-share drop zone
+      .when(this.tab === "skills", (el) => el.child(v_flex().w_full().bg(pal.msgBg).border_b(1).border_color(pal.borderSoft)
+        .child(h_flex().w_full().px(10).py(5).gap(5).flex_wrap().items_center()
+          .child(this.renderChip(pal, "arm-s-all", "全部", this.scopeFilter === "all", (_e, cx) => { this.scopeFilter = "all"; cx.notify(); }))
+          .child(this.renderChip(pal, "arm-s-full", `全员共享 (${sum.skillAllShared ?? 0})`, this.scopeFilter === "all_shared", (_e, cx) => { this.scopeFilter = "all_shared"; cx.notify(); }))
+          .child(this.renderChip(pal, "arm-s-part", `部分共享 (${sum.skillPartial ?? 0})`, this.scopeFilter === "partial_shared", (_e, cx) => { this.scopeFilter = "partial_shared"; cx.notify(); }))
+          .child(this.renderChip(pal, "arm-s-excl", `单家独有 (${sum.skillExclusive ?? 0})`, this.scopeFilter === "exclusive", (_e, cx) => { this.scopeFilter = "exclusive"; cx.notify(); }))
+          .child(div().w(1).h(14).bg(pal.borderSoft).mx(2))
+          .child(this.renderChip(pal, "arm-a-all", "全部 Agent", this.agentFilter === "all", (_e, cx) => { this.agentFilter = "all"; cx.notify(); }))
+          .children(agents.map((ag) => this.renderChip(pal, `arm-a-${ag}`, ag, this.agentFilter === ag, (_e, cx) => { this.agentFilter = ag; cx.notify(); }))))
+        // Drag-to-share drop zone (only shown while dragging to keep UI airy)
+        .when(Boolean(this.draggingSkill), (z) => z.child(div().id("arm-drop-zone").mx(10).mb(6).px(10).h(34).flex().items_center().justify_center().rounded(4)
+          .border_1().border_color(this.dropHover ? "#1f7a34" : "#5cb85c")
+          .bg(this.dropHover ? "#d4f7dc" : "#eefdf1")
+          .text_size(11.5).font_semibold().text_color("#1f7a34")
+          .on_mouse_move((_e, cx) => { if (this.draggingSkill && !this.dropHover) { this.dropHover = true; cx.notify(); } })
+          .on_mouse_up("left", (_e, cx) => {
+            if (this.draggingSkill) {
+              const ds = this.draggingSkill;
+              this.draggingSkill = null;
+              this.dropHover = false;
+              cx.stop_propagation();
+              this.confirmAct = { kind: "skill-share", name: ds.name, agent: ds.agent, label: `把 ${ds.agent} 独有的「${ds.name}」转为全员共享并同步给各 Agent？` };
+              cx.notify();
+            }
+          })
+          .child(`📦 松开鼠标：立即把「${this.draggingSkill.name}」转为全员共享`)))))
+      // Tools sub-filter
+      .when(this.tab === "tools", (el) => el.child(h_flex().w_full().px(10).py(5).gap(6).items_center().bg(pal.msgBg).border_b(1).border_color(pal.borderSoft)
+        .child(this.renderChip(pal, "arm-tl-linked", `已关联 Skill (${sum.toolLinked ?? 0})`, this.onlyLinkedTools, (_e, cx) => { this.onlyLinkedTools = true; cx.notify(); }))
+        .child(this.renderChip(pal, "arm-tl-all", `全部本地工具 (${sum.toolTotal ?? 0})`, !this.onlyLinkedTools, (_e, cx) => { this.onlyLinkedTools = false; cx.notify(); }))
+        .child(div().flex_1())
+        .child(div().text_size(11).text_color(pal.headSub).child("点击绿色/灰色 Agent 徽章即可手动加入或移出共享名单"))))
+      // Confirmation banner
+      .when(Boolean(this.confirmAct), (el) => el.child(h_flex().w_full().px(12).py(8).gap(8).items_center()
+        .bg(isDelConfirm ? (pal.dark ? "#4a1b1b" : "#fff1f0") : (pal.dark ? "#3b2f10" : "#fff8d6"))
+        .border_b(1).border_color(isDelConfirm ? "#e58c86" : "#d4a017")
+        .child(div().flex_1().text_size(12).font_semibold().text_color(isDelConfirm ? "#cf1322" : (pal.dark ? "#fde68a" : "#7a4d00"))
+          .child(this.confirmAct.label))
+        .child(this.renderActionBtn(pal, "arm-cfm-yes", "确认执行", isDelConfirm ? "danger" : "green", false, (cx) => this.runAction(cx, this.confirmAct)))
+        .child(this.renderActionBtn(pal, "arm-cfm-no", "取消", "normal", false, (cx) => { this.confirmAct = null; cx.notify(); }))))
+      // Error banner
+      .when(Boolean(this.error), (el) => el.child(div().w_full().px(12).py(8).bg("#fff1f0").border_b(1).border_color("#ffa39e")
+        .text_size(12).text_color("#cf1322").child(this.error)))
+      // Scrollable list body
+      .child(v_flex().id("arm-body").flex_1().min_h(0).overflow_y_scroll().p(10).gap(6)
+        // 1. Skills list
+        .when(this.tab === "skills", (el) => el
+          .when(skills.length === 0, (b) => b.child(div().p(12).rounded(4).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
+            .text_size(11.5).text_color(pal.headSub).child(this.loading ? "正在扫描武器库…" : "没有匹配的 Skill")))
+          .children(skills.map((s, i) => {
+            const sm = SCOPE_META[s.scope] || SCOPE_META.exclusive;
+            const busy = this.busyKey === s.name;
+            const isDraggingThis = this.draggingSkill?.name === s.name;
+            const firstExclAgent = (s.exclusiveAgents || [])[0] || "";
+            return h_flex().id(`arm-sk-${i}`).w_full().px(9).py(7).gap(8).items_center().rounded(4)
+              .bg(isDraggingThis ? "#eefdf1" : pal.msgBg)
+              .border_1().border_color(isDraggingThis ? "#5cb85c" : pal.borderSoft)
+              .when(s.scope === "exclusive" && Boolean(firstExclAgent), (row) => row.child(
+                div().id(`arm-drag-${i}`).px(5).h(22).flex().items_center().rounded(3).cursor_pointer()
+                  .bg(pal.secTop).border_1().border_color(pal.borderSoft).text_size(11).text_color(pal.headSub)
+                  .tooltip("按住拖到上方绿色共享框，即可转为全员共享")
+                  .on_mouse_down("left", (_e, cx) => {
+                    cx.stop_propagation();
+                    this.draggingSkill = { name: s.name, agent: firstExclAgent };
+                    this.dropHover = false;
+                    cx.notify();
+                  })
+                  .child("⠿")
+              ))
+              .child(div().flex_none().px(5).py(1).rounded(3).bg(sm.bg).border_1().border_color(sm.bd)
+                .text_size(10.5).font_semibold().text_color(sm.fg).child(sm.label))
+              .child(v_flex().flex_1().min_w(0).gap(4)
+                .child(h_flex().gap(6).items_center().flex_wrap()
+                  .child(div().flex_none().text_size(12.5).font_semibold().text_color(pal.text).child(s.title || s.name))
+                  .when(Boolean(s.title && s.title !== s.name), (t) => t.child(div().flex_none().px(5).py(1).rounded(3).bg(pal.secTop).text_size(10).text_color(pal.headSub).child(s.name))))
+                .when(Boolean(s.desc), (t) => t.child(div().text_size(11).text_color(pal.headSub).truncate().child(s.desc)))
+                .child(h_flex().gap(4).flex_wrap().items_center()
+                  .children(agents.map((ag) => {
+                    const hasIt = (s.presentAgents || []).includes(ag);
+                    const clickable = s.inShared;
+                    return this.renderAgentToggle(pal, `arm-at-${i}-${ag}`, ag, hasIt, clickable, busy, (cx) => {
+                      this.runAction(cx, { kind: "skill-toggle", name: s.name, agent: ag, enable: !hasIt, busyKey: s.name });
+                    });
+                  }))))
+              .child(this.renderActionBtn(pal, `arm-ins-${i}`, "📎 用这个", "normal", busy, () => {
+                const label = s.title && s.title !== s.name ? `「${s.title}」（${s.name}）` : `「${s.name}」`;
+                this.insertToChat(`请使用 Skill ${label} 来处理：`);
+              }).tooltip("把这条 Skill 直接插进当前聊天框"))
+              .when(s.scope === "exclusive" && Boolean(firstExclAgent), (t) => t.child(
+                this.renderActionBtn(pal, `arm-prom-${i}`, busy ? "…" : "↗ 设为共享", "green", busy, (cx) => {
+                  this.confirmAct = { kind: "skill-share", name: s.name, agent: firstExclAgent, label: `把 ${firstExclAgent} 独有的「${s.name}」转为全员共享并同步给各 Agent？` };
+                  cx.notify();
+                })
+              ))
+              .when(s.name !== "skill-share", (t) => t.child(
+                this.renderActionBtn(pal, `arm-sdel-${i}`, "🗑", "danger", busy, (cx) => {
+                  if (s.inShared) {
+                    this.confirmAct = { kind: "skill-delete", name: s.name, scope: "shared", label: `确认删除共享 Skill「${s.name}」？会解除各 Agent 链接并把原件移进废纸篓` };
+                  } else {
+                    this.confirmAct = { kind: "skill-delete", name: s.name, scope: "agent", agent: firstExclAgent, label: `确认删除 ${firstExclAgent} 独有 Skill「${s.name}」？（移进废纸篓）` };
+                  }
+                  cx.notify();
+                }).tooltip("安全删除（移进废纸篓）")
+              ));
+          })))
+        // 1.5 Candidate Skills list
+        .when(this.tab === "candidates", (el) => el
+          .when(candidates.length === 0, (b) => b.child(div().p(12).rounded(4).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
+            .text_size(11.5).text_color(pal.headSub).child(this.loading ? "正在扫描候选 Skill…" : "没有匹配的候选 Skill")))
+          .children(candidates.map((c, i) => {
+            const busy = this.busyKey === c.path;
+            return h_flex().id(`arm-cd-${i}`).w_full().px(9).py(7).gap(8).items_center().rounded(4)
+              .bg(pal.msgBg).border_1().border_color(pal.borderSoft)
+              .child(div().flex_none().px(5).py(1).rounded(3).bg("#fff7e6").border_1().border_color("#f0c986")
+                .text_size(10.5).font_semibold().text_color("#a85d00").child(c.category))
+              .child(v_flex().flex_1().min_w(0).gap(3)
+                .child(div().text_size(12.5).font_semibold().text_color(pal.text).child(c.title))
+                .when(Boolean(c.desc), (t) => t.child(div().text_size(11).text_color(pal.headSub).truncate().child(c.desc))))
+              .child(this.renderActionBtn(pal, `arm-cins-${i}`, "📎 聊聊", "normal", busy, () => {
+                this.insertToChat(`帮我看看这个候选 Skill：${c.title}（${c.path}）`);
+              }).tooltip("把这个候选 Skill 插进聊天框"))
+              .child(this.renderActionBtn(pal, `arm-copen-${i}`, "📄 查看", "normal", busy, () => {
+                exec("open", [c.path]).catch(() => {});
+              }))
+              .child(this.renderActionBtn(pal, `arm-cdel-${i}`, "🗑", "danger", busy, (cx) => {
+                this.confirmAct = { kind: "candidate-delete", name: c.title, path: c.path, busyKey: c.path, label: `确认把候选 Skill「${c.title}」移进废纸篓？` };
+                cx.notify();
+              }));
+          })))
+        // 2. MCP list
+        .when(this.tab === "mcps", (el) => el
+          .when(mcps.length === 0, (b) => b.child(div().p(12).rounded(4).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
+            .text_size(11.5).text_color(pal.headSub).child(this.loading ? "正在扫描 MCP…" : "没有匹配的 MCP")))
+          .children(mcps.map((m, i) => {
+            const busy = this.busyKey === m.name;
+            const editable = m.editableAgents || [];
+            return h_flex().id(`arm-mcp-${i}`).w_full().px(9).py(7).gap(8).items_center().rounded(4)
+              .bg(pal.msgBg).border_1().border_color(pal.borderSoft)
+              .child(div().flex_none().px(5).py(1).rounded(3).bg(pal.navBg).text_size(10.5).font_semibold().text_color(pal.navText).child("MCP"))
+              .child(v_flex().flex_1().min_w(0).gap(4)
+                .child(h_flex().gap(6).items_center().flex_wrap()
+                  .child(div().flex_none().text_size(12.5).font_semibold().text_color(pal.text).child(m.title || m.name))
+                  .when(Boolean(m.title && m.title !== m.name), (t) => t.child(div().flex_none().px(5).py(1).rounded(3).bg(pal.secTop).text_size(10).text_color(pal.headSub).child(m.name))))
+                .when(Boolean(m.detail), (t) => t.child(div().text_size(11).text_color(pal.headSub).truncate().child(m.detail)))
+                .child(h_flex().gap(4).flex_wrap().items_center()
+                  .children(["Claude", "Gemini", "Codex", "Hermes", "WorkBuddy"].map((ag) => {
+                    const hasIt = (m.agents || []).includes(ag);
+                    return this.renderAgentToggle(pal, `arm-ma-${i}-${ag}`, ag, hasIt, false, false, () => {});
+                  }))))
+              .children(editable.map((ag) => this.renderActionBtn(pal, `arm-mdel-${i}-${ag}`, `删 ${ag}`, "danger", busy, (cx) => {
+                this.confirmAct = { kind: "mcp-delete", name: m.name, agent: ag, label: `确认从 ${ag} 移除 MCP「${m.name}」？（原配置会自动留备份）` };
+                cx.notify();
+              })));
+          })))
+        // 3. Local Tools list
+        .when(this.tab === "tools", (el) => el
+          .when(tools.length === 0, (b) => b.child(div().p(12).rounded(4).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
+            .text_size(11.5).text_color(pal.headSub).child(this.loading ? "正在扫描本地工具…" : "没有匹配的本地工具")))
+          .children(tools.map((t, i) => {
+            const busy = this.busyKey === t.relatedSkill;
+            return h_flex().id(`arm-tl-${i}`).w_full().px(9).py(7).gap(8).items_center().rounded(4)
+              .bg(pal.msgBg).border_1().border_color(pal.borderSoft)
+              .child(v_flex().flex_1().min_w(0).gap(4)
+                .child(h_flex().gap(6).items_center().flex_wrap()
+                  .child(div().text_size(12).font_semibold().text_color(pal.text).child(t.name))
+                  .when(Boolean(t.relatedSkill), (b) => b.child(div().px(5).py(1).rounded(3)
+                    .bg(pal.dark ? "#2c2440" : "#f3edff").border_1().border_color(pal.dark ? "#54427a" : "#d9c6f7")
+                    .text_size(10.5).font_semibold().text_color(pal.dark ? "#d3bfff" : "#5b2c83")
+                    .child(t.relatedSkillTitle && t.relatedSkillTitle !== t.relatedSkill
+                      ? `关联：${t.relatedSkillTitle} (${t.relatedSkill})`
+                      : `关联：${t.relatedSkill}`))))
+                .child(div().text_size(11).text_color(pal.headSub).truncate().child(t.usage))
+                .when(Boolean(t.relatedSkill), (b) => b.child(h_flex().gap(4).flex_wrap().items_center()
+                  .children(agents.map((ag) => {
+                    const hasIt = (t.presentAgents || []).includes(ag);
+                    return this.renderAgentToggle(pal, `arm-ta-${i}-${ag}`, ag, hasIt, t.skillInShared, busy, (cx) => {
+                      this.runAction(cx, { kind: "skill-toggle", name: t.relatedSkill, agent: ag, enable: !hasIt, busyKey: t.relatedSkill });
+                    });
+                  })))))
+              .child(this.renderActionBtn(pal, `arm-tins-${i}`, "📎 用这个", "normal", busy, () => {
+                const skHint = t.relatedSkill ? `（对应 Skill：${t.relatedSkill}）` : "";
+                this.insertToChat(`请使用本地工具「${t.name}」${skHint} 来处理：`);
+              }).tooltip("把这个本地工具直接插进当前聊天框"));
+          }))));
+  }
+}

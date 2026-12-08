@@ -23,6 +23,7 @@ export default class HualunWallet extends View {
     this.data = { updatedAt: "", accounts: [], apiBalances: [], credits: [], todayUsd: 0, summary: {} };
     this.editAccId = null;
     this.confirmDelAcc = null;
+    this.confirmSwitch = null; // "claude" | "gemini"
     this.renameIn = InputState.new({ placeholder: "输入账号昵称，如 Gemini 主号" });
     this.refresh(cx, false);
   }
@@ -91,6 +92,19 @@ export default class HualunWallet extends View {
     }
   }
 
+  async runSwitch(cx, provider) {
+    this.confirmSwitch = null;
+    cx.notify();
+    try {
+      const out = await exec(this.walletBin(), ["switch", "--provider", provider], { timeout: 10000 });
+      const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
+      if (res.ok === false) throw new Error(res.error || "启动登录失败");
+      notify({ title: "官方账号切换", body: res.message || "已拉起官方登录流程" });
+    } catch (e) {
+      notify({ title: "启动登录失败", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
+    }
+  }
+
   renderBtn(pal, id, label, tone, onClick) {
     const isDanger = tone === "danger";
     const isGreen = tone === "green";
@@ -147,6 +161,15 @@ export default class HualunWallet extends View {
           .hover((s) => s.opacity(0.85))
           .on_click(() => closeOverlay(this.overlayId ?? props()?.overlay))
           .child("✕")))
+      // Confirmation banner for switching account via official CLI login
+      .when(Boolean(this.confirmSwitch), (el) => el.child(h_flex().w_full().px(12).py(7).gap(8).items_center()
+        .bg(pal.dark ? "#3b2f10" : "#fff8d6").border_b(1).border_color("#d4a017")
+        .child(div().flex_1().text_size(12).font_semibold().text_color(pal.dark ? "#fde68a" : "#7a4d00")
+          .child(this.confirmSwitch === "claude"
+            ? "确认拉起官方 Claude 切号登录？会自动退出旧登录并弹浏览器授权新号"
+            : "确认打开官方 Gemini (agy) 切号窗口？进入后输入 /logout 再 /login 授权新号"))
+        .child(this.renderBtn(pal, "wal-sw-yes", "立即打开官方登录", "green", (_e, cx) => this.runSwitch(cx, this.confirmSwitch)))
+        .child(this.renderBtn(pal, "wal-sw-no", "取消", "normal", (_e, cx) => { this.confirmSwitch = null; cx.notify(); }))))
       // Confirmation banner for deleting an account record
       .when(Boolean(this.confirmDelAcc), (el) => el.child(h_flex().w_full().px(12).py(7).gap(8).items_center()
         .bg("#fff1f0").border_b(1).border_color("#e58c86")
@@ -161,9 +184,11 @@ export default class HualunWallet extends View {
       .child(v_flex().id("wal-body").flex_1().min_h(0).overflow_y_scroll().p(12).gap(12)
         // Section 1: Subscription multi-account tracker (Claude & Gemini)
         .child(v_flex().gap(6)
-          .child(h_flex().items_center().justify_between().px(2)
+          .child(h_flex().items_center().justify_between().px(2).gap(6)
             .child(div().text_size(12.5).font_bold().text_color(pal.navText).child(`🔄 订阅多账号切号监控 (${accounts.length})`))
-            .child(div().text_size(11).text_color(pal.headSub).child("切新号后旧号倒计时会自动保留，重置即亮绿灯")))
+            .child(h_flex().gap(6).items_center()
+              .child(this.renderBtn(pal, "wal-sw-claude", "🔑 换 Claude 号", "normal", (_e, cx) => { this.confirmSwitch = "claude"; cx.notify(); }))
+              .child(this.renderBtn(pal, "wal-sw-gemini", "🔑 换 Gemini 号", "normal", (_e, cx) => { this.confirmSwitch = "gemini"; cx.notify(); }))))
           .when(accounts.length === 0, (b) => b.child(div().p(12).rounded(4).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
             .text_size(11.5).text_color(pal.headSub).child(this.loading ? "正在读取订阅额度…" : "暂无账号记录，聊一句后点右上角刷新即可自动入账")))
           .children(accounts.map((a, i) => {

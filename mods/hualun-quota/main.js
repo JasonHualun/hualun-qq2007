@@ -43,11 +43,14 @@ export default class Quota extends View {
     this.gemBusy = false;
     this.lastAddr = null;
     this.installed = null;   // null = 还没读到 models.json，先当全装了
+    this.gemWorking = new Set();
+    this.lastGemRefreshAt = 0;
     this.load(cx);
     this.refreshGemini(cx, false);
-    // 每分钟刷新本地文件与倒计时，每 5 分钟后台刷新一次 Gemini 实时额度。
+    // 每分钟刷新本地文件与倒计时，每 2 分钟后台刷新一次 Gemini 实时额度；并在任意 Gemini 对话刚聊完一轮（working -> idle）时自动强刷。
     cx.timer.every(60000, (cx) => this.load(cx));
-    cx.timer.every(5 * 60000, (cx) => this.refreshGemini(cx, false));
+    cx.timer.every(2 * 60000, (cx) => this.refreshGemini(cx, false));
+    cx.timer.every(3000, (cx) => this.watchGeminiTurns(cx));
     cx.spawn(async (cx) => {
       await DATA_READY;
       await exec("mkdir", ["-p", this.dir]);
@@ -94,9 +97,26 @@ export default class Quota extends View {
 
   has(p) { return this.installed ? this.installed[p] : true; }
 
+  watchGeminiTurns(cx) {
+    if (!this.has("gemini")) return;
+    let finished = false;
+    const nowWorking = new Set();
+    for (const a of agents()) {
+      const sig = `${a.app || ""} ${a.command || ""} ${a.name || ""}`.toLowerCase();
+      if (!/antigravity|agy|gemini/.test(sig)) continue;
+      if (a.status === "working") nowWorking.add(a.terminal);
+      else if (this.gemWorking.has(a.terminal)) finished = true;
+    }
+    this.gemWorking = nowWorking;
+    if (finished && Date.now() - this.lastGemRefreshAt >= 15000) {
+      this.refreshGemini(cx, true);
+    }
+  }
+
   refreshGemini(cx, force = false) {
     if (this.gemBusy || !this.has("gemini")) return;
     this.gemBusy = true;
+    this.lastGemRefreshAt = Date.now();
     cx.notify();
     cx.spawn(async (cx) => {
       try {

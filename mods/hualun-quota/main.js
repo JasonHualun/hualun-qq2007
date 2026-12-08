@@ -5,7 +5,7 @@
 // 今日花费：hualun-agents 的 scan.py 汇总进 hualun-desk.json 的 today（按 API 价折算，订阅用户只是参考）。
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { exec, home, readTextFile, watchFolder, theme, notify, run, layout, focused, panes, agents, shared } from "herdr";
+import { exec, home, readTextFile, watchFolder, theme, notify, run, layout, focused, panes, agents, shared, setShared, openOverlay, closeOverlay } from "herdr";
 // 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
 // DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
 let DATA = `${home()}/.claude/herdr-quota`;
@@ -234,6 +234,17 @@ export default class Quota extends View {
     return bar
       // 聊天窗正在看的那个对话的上下文占比（Claude、Gemini 都有）
       .when(shared("hualun.ctxPct") != null, (el) => el.child(div().w(1).h(12).bg(t.border)).child(this.ctxItem(t)))
+      .child(div().w(1).h(12).bg(t.border))
+      .child(div().id("q-wallet").px(6).h(18).flex().items_center().rounded(4).cursor_pointer()
+        .text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("打开「💰 额度账本」：看 Claude/Gemini 多账号切号倒计时、DeepSeek 余额、CodeBuddy/豆包积分")
+        .on_click(() => {
+          const prev = shared("hualun.hubOverlayId");
+          if (prev) closeOverlay(prev);
+          const id = openOverlay({ mod: "hualun-wallet", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84 });
+          setShared("hualun.hubOverlayId", id);
+        })
+        .child("💰 账本"))
       .child(div().flex_1());
   }
 }

@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""herdr-wallet: Multi-account AI quota tracker, DeepSeek balance checker, and credit ledger for Hualun QQ2007.
+
+Data stays strictly local in <dataDir>/quota-accounts.json (never uploaded or committed).
+
+Subcommands:
+  scan                                                          Refresh & return JSON of accounts, balances, credits
+  rename-account --id ID --label LABEL                          Set custom nickname for a tracked Claude/Gemini account
+  delete-account --id ID                                        Remove an account record from local ledger
+  set-credit     --id ID --remaining VAL [--unit U] [--note N]  Update manual credit balance (CodeBuddy/Doubao/custom)
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+
+DEFAULT_CREDITS = [
+    {
+        "id": "codebuddy",
+        "name": "CodeBuddy（腾讯）",
+        "remaining": None,
+        "unit": "积分",
+        "warnBelow": 500,
+        "url": "https://copilot.tencent.com/",
+        "note": "点「去官网查」看完余额后点「更新」记一笔",
+        "updatedAt": None,
+    },
+    {
+        "id": "doubao",
+        "name": "豆包（字节）",
+        "remaining": None,
+        "unit": "积分",
+        "warnBelow": 500,
+        "url": "https://console.volcengine.com/ark",
+        "note": "点「去官网查」看完余额后点「更新」记一笔",
+        "updatedAt": None,
+    },
+]
+
+
+def get_data_dir() -> Path:
+    default_dir = HOME / ".claude" / "herdr-quota"
+    ptr = HOME / ".config" / "herdr-app" / "hualun-qq2007.json"
+    if ptr.exists():
+        try:
+            d = json.loads(ptr.read_text(encoding="utf-8")).get("dataDir")
+            if isinstance(d, str) and d.strip():
+                p = Path(os.path.expanduser(d.strip()))
+                if p.is_absolute():
+                    return p
+        except Exception:
+            pass
+    return default_dir
+
+
+def ledger_path(data_dir: Path) -> Path:
+    return data_dir / "quota-accounts.json"
+
+
+def load_ledger(data_dir: Path) -> dict:
+    p = ledger_path(data_dir)
+    if p.exists():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                d.setdefault("accounts", [])
+                d.setdefault("credits", [dict(x) for x in DEFAULT_CREDITS])
+                return d
+        except Exception:
+            pass
+    return {"accounts": [], "credits": [dict(x) for x in DEFAULT_CREDITS]}
+
+
+def save_ledger(data_dir: Path, data: dict):
+    data_dir.mkdir(parents=True, exist_ok=True)
+    tmp = ledger_path(data_dir).with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, ledger_path(data_dir))
+
+
+def parse_iso_ts(val) -> float:
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val) if val < 1e12 else float(val) / 1000.0
+    s = str(val).strip()
+    if not s or s.startswith("1970-01-01"):
+        return 0.0
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return 0.0
+
+
+def fmt_countdown(reset_ts: float, now_ts: float) -> tuple:
+    """Return (is_reset_ready, human_text)."""
+    if not reset_ts:
+        return False, "未知"
+    diff = reset_ts - now_ts
+    if diff <= 0:
+        return True, "已重置（满血可用）"
+    mins = max(1, int(round(diff / 60)))
+    if mins < 60:
+        return False, f"{mins} 分钟后重置"
+    hrs = mins // 60
+    rem_m = mins % 60
+    if hrs < 24:
+        return False, f"{hrs} 小时 {rem_m} 分后重置" if rem_m else f"{hrs} 小时后重置"
+    days = hrs // 24
+    rem_h = hrs % 24
+    return False, f"{days} 天 {rem_h} 小时后重置" if rem_h else f"{days} 天后重置"
+
+
+def detect_claude_account_fp() -> str:
+    """Return anonymized short fingerprint for currently logged-in Claude account."""
+    p = HOME / ".claude.json"
+    if p.exists():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            oa = d.get("oauthAccount") or {}
+            seed = str(oa.get("accountUuid") or oa.get("emailAddress") or oa.get("organizationUuid") or "").strip()
+            if seed:
+                return "claude:" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:8]
+        except Exception:
+            pass
+    return "claude:default"
+
+
+def detect_gemini_account_fp(weekly_reset_iso: str = "") -> str:
+    """Return anonymized short fingerprint for currently logged-in Gemini (agy) account."""
+    for cand in (HOME / ".gemini" / "antigravity-cli" / "auth.json", HOME / ".gemini" / "antigravity-cli" / "settings.json"):
+        if cand.exists():
+            try:
+                txt = cand.read_text(encoding="utf-8", errors="ignore")
+                m = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", txt)
+                if m:
+                    return "gemini:" + hashlib.sha1(m.group(0).lower().encode("utf-8")).hexdigest()[:8]
+            except Exception:
+                pass
+    # Fallback: weekly reset day-of-week + hour is stable per account window
+    if weekly_reset_iso and not weekly_reset_iso.startswith("1970"):
+        ts = parse_iso_ts(weekly_reset_iso)
+        if ts:
+            dt = datetime.fromtimestamp(ts, timezone.utc)
+            bucket = f"{dt.weekday()}-{dt.hour}"
+            return "gemini:w" + hashlib.sha1(bucket.encode("utf-8")).hexdigest()[:6]
+    return "gemini:default"
+
+
+def sync_live_quotas(data_dir: Path, ledger: dict, force_refresh: bool = False):
+    """Merge live Claude & Gemini quotas into local multi-account ledger."""
+    now_ts = time.time()
+    accounts = ledger.get("accounts", [])
+    by_id = {a["id"]: a for a in accounts if isinstance(a, dict) and a.get("id")}
+
+    # Mark all inactive first; active ones will be flagged below
+    for a in by_id.values():
+        a["active"] = False
+
+    # 1. Claude live quota (<dataDir>/quota.json)
+    qp = data_dir / "quota.json"
+    if qp.exists():
+        try:
+            q = json.loads(qp.read_text(encoding="utf-8"))
+            rl = q.get("rate_limits") or {}
+            w5 = rl.get("five_hour") or {}
+            w7 = rl.get("seven_day") or {}
+            if w5 or w7:
+                aid = detect_claude_account_fp()
+                rec = by_id.get(aid)
+                if not rec:
+                    cnt = sum(1 for x in by_id.values() if x.get("provider") == "claude") + 1
+                    rec = {"id": aid, "provider": "claude", "label": f"Claude {cnt}号"}
+                    by_id[aid] = rec
+                rec["active"] = True
+                rec["fiveHourPct"] = round(float(w5.get("used_percentage", 0)), 1) if w5 else None
+                rec["fiveHourResetTs"] = parse_iso_ts(w5.get("resets_at"))
+                rec["weeklyPct"] = round(float(w7.get("used_percentage", 0)), 1) if w7 else None
+                rec["weeklyResetTs"] = parse_iso_ts(w7.get("resets_at"))
+                rec["updatedAt"] = float(q.get("updated") or now_ts)
+        except Exception:
+            pass
+
+    # 2. Gemini live quota (<dataDir>/gemini-quota.json, optionally force refresh)
+    if force_refresh:
+        agy_py = HOME / ".config" / "herdr-app" / "mods" / "hualun-quota" / "agy_usage.py"
+        if agy_py.exists():
+            try:
+                subprocess.run([sys.executable, str(agy_py), "--force"], capture_output=True, timeout=20)
+            except Exception:
+                pass
+
+    gp = data_dir / "gemini-quota.json"
+    if gp.exists():
+        try:
+            g = json.loads(gp.read_text(encoding="utf-8"))
+            wins = dict(g.get("windows") or [])
+            w5 = wins.get("5小时") or {}
+            w7 = wins.get("本周") or {}
+            if w5 or w7:
+                aid = detect_gemini_account_fp(str(w7.get("resets_at") or ""))
+                rec = by_id.get(aid)
+                if not rec:
+                    cnt = sum(1 for x in by_id.values() if x.get("provider") == "gemini") + 1
+                    rec = {"id": aid, "provider": "gemini", "label": f"Gemini {cnt}号"}
+                    by_id[aid] = rec
+                rec["active"] = True
+                rec["fiveHourPct"] = round(float(w5.get("used_percentage", 0)), 1) if w5 else None
+                rec["fiveHourResetTs"] = parse_iso_ts(w5.get("resets_at"))
+                rec["weeklyPct"] = round(float(w7.get("used_percentage", 0)), 1) if w7 else None
+                rec["weeklyResetTs"] = parse_iso_ts(w7.get("resets_at"))
+                at_val = g.get("at") or now_ts
+                rec["updatedAt"] = float(at_val) / 1000.0 if float(at_val) > 1e12 else float(at_val)
+        except Exception:
+            pass
+
+    ledger["accounts"] = list(by_id.values())
+
+
+def find_deepseek_api_key() -> str:
+    if os.environ.get("DEEPSEEK_API_KEY"):
+        return os.environ["DEEPSEEK_API_KEY"].strip()
+    for env_path in (HOME / ".hermes" / ".env", HOME / ".claude-deepseek" / ".env", HOME / ".env"):
+        if env_path.exists():
+            try:
+                for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    m = re.match(r"^\s*(?:export\s+)?DEEPSEEK_API_KEY\s*=\s*(.+)$", line)
+                    if m:
+                        val = m.group(1).strip().strip('"').strip("'")
+                        if val:
+                            return val
+            except Exception:
+                pass
+    return ""
+
+
+def fetch_deepseek_balance() -> dict:
+    key = find_deepseek_api_key()
+    if not key:
+        return {"provider": "deepseek", "name": "DeepSeek API", "available": False, "status": "未配置 API Key", "balances": []}
+    try:
+        req = urllib.request.Request(
+            "https://api.deepseek.com/user/balance",
+            headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        infos = data.get("balance_infos") or []
+        balances = []
+        for b in infos:
+            cur = str(b.get("currency") or "CNY")
+            sym = "¥" if cur == "CNY" else ("$" if cur == "USD" else cur + " ")
+            total = float(b.get("total_balance") or 0)
+            topped = float(b.get("topped_up_balance") or 0)
+            granted = float(b.get("granted_balance") or 0)
+            balances.append({
+                "currency": cur,
+                "symbol": sym,
+                "total": round(total, 2),
+                "toppedUp": round(topped, 2),
+                "granted": round(granted, 2),
+                "low": (cur == "CNY" and total < 20.0) or (cur == "USD" and total < 3.0),
+            })
+        return {
+            "provider": "deepseek",
+            "name": "DeepSeek API 钱包",
+            "available": bool(data.get("is_available", True)),
+            "status": "正常可用" if data.get("is_available", True) else "余额不足",
+            "balances": balances,
+            "url": "https://platform.deepseek.com/usage",
+        }
+    except Exception as e:
+        return {
+            "provider": "deepseek",
+            "name": "DeepSeek API 钱包",
+            "available": False,
+            "status": f"查询失败：{str(e)[:48]}",
+            "balances": [],
+            "url": "https://platform.deepseek.com/usage",
+        }
+
+
+def enrich_accounts(accounts: list, now_ts: float) -> list:
+    out = []
+    for a in accounts:
+        r5_ready, r5_txt = fmt_countdown(float(a.get("fiveHourResetTs") or 0), now_ts)
+        r7_ready, r7_txt = fmt_countdown(float(a.get("weeklyResetTs") or 0), now_ts)
+        # If reset time has already passed while account was inactive, show effective 0% ready!
+        eff5 = 0.0 if (not a.get("active") and r5_ready and a.get("fiveHourResetTs")) else a.get("fiveHourPct")
+        eff7 = 0.0 if (not a.get("active") and r7_ready and a.get("weeklyResetTs")) else a.get("weeklyPct")
+        upd = float(a.get("updatedAt") or 0)
+        upd_str = datetime.fromtimestamp(upd).strftime("%m-%d %H:%M") if upd else ""
+        out.append({
+            "id": a["id"],
+            "provider": a.get("provider", "other"),
+            "label": a.get("label") or a["id"],
+            "active": bool(a.get("active")),
+            "fiveHourPct": eff5,
+            "fiveHourReady": r5_ready,
+            "fiveHourCountdown": r5_txt,
+            "weeklyPct": eff7,
+            "weeklyReady": r7_ready,
+            "weeklyCountdown": r7_txt,
+            "updatedStr": upd_str,
+            "canSwitchBack": (not a.get("active")) and ((r5_ready and bool(a.get("fiveHourResetTs"))) or (r7_ready and bool(a.get("weeklyResetTs")))),
+        })
+    out.sort(key=lambda x: (not x["active"], x["provider"], x["label"]))
+    return out
+
+
+def do_scan(force: bool = False):
+    data_dir = get_data_dir()
+    ledger = load_ledger(data_dir)
+    sync_live_quotas(data_dir, ledger, force_refresh=force)
+    save_ledger(data_dir, ledger)
+
+    now_ts = time.time()
+    accounts = enrich_accounts(ledger.get("accounts", []), now_ts)
+    deepseek = fetch_deepseek_balance()
+    credits = ledger.get("credits", [])
+
+    # Today's estimated Claude API spend from hualun-desk.json if present
+    today_usd = 0.0
+    desk_p = data_dir / "hualun-desk.json"
+    if desk_p.exists():
+        try:
+            today_usd = round(float(json.loads(desk_p.read_text(encoding="utf-8")).get("today") or 0), 2)
+        except Exception:
+            pass
+
+    print(json.dumps({
+        "updatedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "accounts": accounts,
+        "apiBalances": [deepseek],
+        "credits": credits,
+        "todayUsd": today_usd,
+        "summary": {
+            "accountCount": len(accounts),
+            "readySwitchCount": sum(1 for x in accounts if x["canSwitchBack"]),
+        },
+    }, ensure_ascii=False))
+
+
+def do_rename_account(acc_id: str, label: str):
+    label = (label or "").strip()[:24]
+    if not label:
+        raise ValueError("账号昵称不能为空")
+    data_dir = get_data_dir()
+    ledger = load_ledger(data_dir)
+    for a in ledger.get("accounts", []):
+        if a.get("id") == acc_id:
+            a["label"] = label
+            save_ledger(data_dir, ledger)
+            print(json.dumps({"ok": True, "message": f"已重命名为「{label}」"}, ensure_ascii=False))
+            return
+    raise ValueError(f"未找到账号：{acc_id}")
+
+
+def do_delete_account(acc_id: str):
+    data_dir = get_data_dir()
+    ledger = load_ledger(data_dir)
+    old = ledger.get("accounts", [])
+    new = [a for a in old if a.get("id") != acc_id]
+    if len(new) == len(old):
+        raise ValueError(f"未找到账号：{acc_id}")
+    ledger["accounts"] = new
+    save_ledger(data_dir, ledger)
+    print(json.dumps({"ok": True, "message": "已移除该账号记录"}, ensure_ascii=False))
+
+
+def do_set_credit(cid: str, remaining_str: str, unit: str, note: str):
+    data_dir = get_data_dir()
+    ledger = load_ledger(data_dir)
+    try:
+        val = round(float(remaining_str), 2)
+    except ValueError:
+        raise ValueError("剩余积分/余额请填数字")
+    for c in ledger.get("credits", []):
+        if c.get("id") == cid:
+            c["remaining"] = val
+            if unit:
+                c["unit"] = unit
+            if note:
+                c["note"] = note
+            c["updatedAt"] = datetime.now().strftime("%m-%d %H:%M")
+            save_ledger(data_dir, ledger)
+            print(json.dumps({"ok": True, "message": f"已更新「{c['name']}」为 {val} {c.get('unit', '积分')}"}, ensure_ascii=False))
+            return
+    raise ValueError(f"未找到积分项：{cid}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Hualun QQ2007 AI Quota & Wallet Ledger")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_scan = sub.add_parser("scan")
+    p_scan.add_argument("--force", action="store_true")
+
+    p_ren = sub.add_parser("rename-account")
+    p_ren.add_argument("--id", required=True)
+    p_ren.add_argument("--label", required=True)
+
+    p_del = sub.add_parser("delete-account")
+    p_del.add_argument("--id", required=True)
+
+    p_cred = sub.add_parser("set-credit")
+    p_cred.add_argument("--id", required=True)
+    p_cred.add_argument("--remaining", required=True)
+    p_cred.add_argument("--unit", default="")
+    p_cred.add_argument("--note", default="")
+
+    args = parser.parse_args()
+    try:
+        if args.cmd == "scan":
+            do_scan(force=args.force)
+        elif args.cmd == "rename-account":
+            do_rename_account(args.id, args.label)
+        elif args.cmd == "delete-account":
+            do_delete_account(args.id)
+        elif args.cmd == "set-credit":
+            do_set_credit(args.id, args.remaining, args.unit, args.note)
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

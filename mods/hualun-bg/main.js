@@ -213,6 +213,15 @@ export default class HualunBg extends View {
             setShared("hualun.hubOverlayId", id);
           })
           .child((shared("hualun.memoryUnread") || 0) > 0 ? `📒 记忆本 ★${shared("hualun.memoryUnread")}` : "📒 记忆本"))
+        .child(div().id("hub-t-wal").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+          .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
+          .on_click(() => {
+            const cur = this.overlayId ?? props()?.overlay;
+            if (cur) closeOverlay(cur);
+            const id = openOverlay({ mod: "hualun-wallet", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84 });
+            setShared("hualun.hubOverlayId", id);
+          })
+          .child("💰 额度"))
         .child(div().flex_1())
         .child(div().relative().text_size(11).text_color("#e6f2ff").mr(4).child(
           `${sum.daemonRunning ?? 0} 运行 · ${fmtMem(sum.daemonMemoryMb ?? 0)}`

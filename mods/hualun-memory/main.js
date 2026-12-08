@@ -256,6 +256,15 @@ export default class HualunMemory extends View {
         .child(div().id("hub-t-mem").relative().px(9).h(24).flex().items_center().rounded(4)
           .bg("#ffffff").text_size(11.5).font_bold().text_color(pal.primaryDark)
           .child(unreadTotal > 0 ? `📒 记忆本 ★${unreadTotal}` : "📒 记忆本"))
+        .child(div().id("hub-t-wal").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+          .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
+          .on_click((_e, cx) => this.requestSwitch(cx, () => {
+            const cur = this.overlayId ?? props()?.overlay;
+            if (cur) closeOverlay(cur);
+            const id = openOverlay({ mod: "hualun-wallet", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84 });
+            setShared("hualun.hubOverlayId", id);
+          }))
+          .child("💰 额度"))
         .child(div().flex_1())
         .child(div().id("mem-refresh").relative().px(8).h(22).flex().items_center().rounded(3).cursor_pointer()
           .bg(pal.btnTop).border_1().border_color(pal.btnBorder).text_size(11.5).text_color(pal.btnText)

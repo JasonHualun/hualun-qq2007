@@ -209,6 +209,15 @@ export default class HualunArmory extends View {
             setShared("hualun.hubOverlayId", id);
           })
           .child((shared("hualun.memoryUnread") || 0) > 0 ? `📒 记忆本 ★${shared("hualun.memoryUnread")}` : "📒 记忆本"))
+        .child(div().id("hub-t-wal").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+          .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
+          .on_click(() => {
+            const cur = this.overlayId ?? props()?.overlay;
+            if (cur) closeOverlay(cur);
+            const id = openOverlay({ mod: "hualun-wallet", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84 });
+            setShared("hualun.hubOverlayId", id);
+          })
+          .child("💰 额度"))
         .child(div().flex_1())
         .child(div().id("arm-refresh").relative().px(8).h(22).flex().items_center().rounded(3).cursor_pointer()
           .bg(pal.btnTop).border_1().border_color(pal.btnBorder).text_size(11.5).text_color(pal.btnText)

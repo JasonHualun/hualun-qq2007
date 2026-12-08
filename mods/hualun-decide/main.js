@@ -1,8 +1,9 @@
 // 花伦：快速拍板条，放在对话窗口正下方。选项由 hualun-agents 从屏幕读出来放进 shared("hualun.choice")，
 // 支持跨上下文随时点击或按 ⌘1/2/3 直选；自动汉化常见英文权限选项，配色融入 QQ 2007 冰蓝主题。
+// 跨对话拍板时自动拉取对方 AI 拍板前的完整说明，就地滚动阅读，不再逼着去终端看。
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { shared, setShared, theme, run } from "herdr";
+import { h_flex, v_flex, InputState, Input, TextView } from "gpui-base";
+import { shared, setShared, theme, run, exec, home, focused, panes } from "herdr";
 
 // 换皮肤：下面代码里写的是冰蓝配色，显示时按当前皮肤换成对应颜色（皮肤表在 hualun-agents 的 SKINS）
 const SKIN_KEY = {"#ffffff": "msgBg", "#5b9ad5": "border", "#d4e9fc": "secBot", "#5aaaf5": "barTop", "#2475c9": "primary", "#2f84d4": "barBot", "#17579d": "barBorder", "#175599": "primaryDark", "#15569c": "primaryDark", "#14365a": "btnText", "#5b7898": "headSub", "#6f8aa4": "headSub", "#79a7d4": "border", "#7aaed8": "border", "#8abae8": "border", "#4b8bc5": "btnBorder", "#e6f2ff": "navBg", "#e8f3ff": "navBg", "#e4f2fd": "navBg", "#9cc3e6": "borderSoft", "#b8d4ee": "borderSoft", "#a9cbea": "borderSoft", "#b5d4f0": "borderSoft", "#a6c9e8": "secBorder", "#0b2c52": "headText", "#f3f9ff": "headTop", "#f7fbff": "headTop", "#f6fbff": "toolTop", "#dbeeff": "btnBot", "#d4e8fa": "btnBot", "#f5faff": "btnTop", "#fbfdff": "btnTop", "#f3f8fd": "btnTop", "#174370": "navText", "#eff7fe": "chatBg", "#eef7ff": "codeBg", "#eef5fc": "secTop", "#e1f0fc": "secTop", "#cde2f5": "secBot", "#cce4f8": "secBot", "#e2f0fc": "toolBot", "#dceefc": "codeHead", "#d7ebfb": "headBot", "#0b5cb8": "aiColor"};
@@ -42,13 +43,113 @@ function zhChoice(raw) {
   return prefix + (zhCore(body) || body);
 }
 
+// 切到该对话的 QQ 聊天窗；找不到对应 pane 时才兜底弹终端小窗。
+function openChat(addr) {
+  const p = panes().find((x) => x.terminal === addr);
+  if (p) {
+    setShared("hualun.group", null);
+    setShared("hualun.chatTarget", null);
+    run("pane.focus", { pane: p.id });
+    run("layout.select", { stack: "main-stack", child: "chat" });
+    return;
+  }
+  run("terminal.peek", { terminal: addr });
+}
+
 export default class Decide extends View {
   init(_p, cx) {
-    cx.timer.every(1000, (cx) => cx.notify());
+    this.ctxKey = "";
+    this.ctxText = "";
+    this.ctxOpen = false;
+    this.ctxManual = false;
+    this.ctxLoading = false;
+    cx.timer.every(500, (cx) => {
+      this.syncContext(cx);
+      cx.notify();
+    });
     // 多选题「改口 / 自己说」：在卡片上直接打字，点「勾好了，下一题」时一起填进去
     this.say = InputState.new({ placeholder: "在这里写你想说的，写完按回车" });
     this.say.on("submit", () => (shared("hualun.choice")?.multi ? this.next() : this.sayOne()));
   }
+
+  // 拉取拍板来源对话的最后一条 AI 说明，供拍板条内就地阅读（支持全部 6 家引擎）。
+  syncContext(cx) {
+    const c = shared("hualun.choice");
+    if (!c) {
+      this.ctxKey = "";
+      this.ctxText = "";
+      this.ctxOpen = false;
+      this.ctxManual = false;
+      this.ctxLoading = false;
+      return;
+    }
+    const isOther = focused()?.terminal !== c.addr;
+    const key = `${c.addr}\0${c.summary || ""}`;
+    if (key === this.ctxKey) {
+      // 用户没手动点过收起/展开时，切到别的对话自动展开，切回本对话自动收起
+      if (!this.ctxManual && this.ctxText) this.ctxOpen = isOther;
+      return;
+    }
+    this.ctxKey = key;
+    this.ctxText = "";
+    this.ctxManual = false;
+    this.ctxOpen = false;
+    this.ctxLoading = true;
+    const addr = c.addr;
+    cx.spawn(async (cx) => {
+      try {
+        const gr = await exec("hc", ["get", addr, "--json"]);
+        if (this.ctxKey !== key || gr.code !== 0) return;
+        const g = JSON.parse(gr.stdout);
+        const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
+        const argv = g.argv ?? [];
+        const fargv = g.foreground?.argv ?? [];
+        const hasBin = (k) => argv.some((x) => x === k) || fargv.some((x) => x === k);
+        const isAgy = /antigravity|agy|gemini/.test(app) || hasBin("agy");
+        const isCodex = /codex/.test(app) || hasBin("codex");
+        const isPi = app === "pi" || hasBin("pi");
+        const isCodebuddy = /codebuddy|cbc/.test(app) || hasBin("codebuddy") || hasBin("cbc");
+        const isDoubao = /doubao/.test(app) || hasBin("doubao");
+        const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
+        const pid = String(g.foreground?.pid ?? g.pid ?? "");
+        const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
+        const cms = String(g.created_ms ?? 0);
+        const hint = String(g.labels?.["qq.session"] || "");
+        const sessArgs = hint ? ["--hint", hint] : [];
+        let args;
+        if (isAgy) args = [script, "agy", pid, cwd, cms, ...sessArgs];
+        else if (isCodex) args = [script, "codex", pid, cwd, cms, ...sessArgs];
+        else if (isPi) args = [script, "pi", pid, cwd, cms, ...sessArgs];
+        else if (isCodebuddy) args = [script, "codebuddy", pid, cwd, cms, ...sessArgs];
+        else if (isDoubao) args = [script, "doubao", pid, cwd, cms, ...sessArgs];
+        else {
+          const sid = g.labels?.["revive.session"] || hint;
+          args = sid ? [script, sid] : null;
+        }
+        if (!args) return;
+        const tr = await exec("python3", args);
+        if (this.ctxKey !== key || tr.code !== 0) return;
+        const data = JSON.parse(tr.stdout || "{}");
+        const msgs = Array.isArray(data.msgs) ? data.msgs : [];
+        let txt = "";
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          if (msgs[i]?.who === "ai" && String(msgs[i]?.text || "").trim()) {
+            txt = String(msgs[i].text).trim();
+            break;
+          }
+        }
+        if (txt) {
+          this.ctxText = txt.slice(0, 3500);
+          if (!this.ctxManual) this.ctxOpen = focused()?.terminal !== addr;
+        }
+      } catch {}
+      finally {
+        if (this.ctxKey === key) this.ctxLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
   // 单选题「改口 / 自己说」：写的话交给 hualun-agents，由它移到打字那一行、粘进去回车
   sayOne() {
     const c = shared("hualun.choice");
@@ -81,9 +182,11 @@ export default class Decide extends View {
     const otherN = c.multi ? Math.max(0, ...c.items.filter((x) => /^\[[ xX✔✓☑]\]/.test(x.label)).map((x) => x.n))
       : (c.items.find((x) => zhChoice(x.label) === "改口 / 自己说")?.n ?? 0);
     if (this.sayAddr !== c.addr) { this.sayAddr = c.addr; this.sayOn = false; this.say.set_value(""); }
-    const px = 50 + rows * 32 + (otherN && this.sayOn ? 32 : 0);
+    const showCtx = Boolean(this.ctxOpen && this.ctxText);
+    const ctxH = showCtx ? Math.min(200, Math.max(88, Math.ceil(this.ctxText.length / 44) * 20 + 22)) : 0;
+    const px = 50 + rows * 32 + (otherN && this.sayOn ? 32 : 0) + (showCtx ? ctxH + 6 : 0);
     if (px !== this.px) { this.px = px; run("layout.resize", { id: "decide", px }); }
-    // 两行：上面是「等你拍板 + 哪个对话 + 问的什么」（最多两行），下面一排按钮放不下就换行。
+    // 上面是「等你拍板 + 哪个对话 + 问的什么 + 看说明开关」，中间是可滚动的 AI 说明（按需展开），下面一排按钮放不下就换行。
     const card = v_flex().size_full().px(10).py(8).gap(6).rounded(qq ? 6 : 10).border_1().overflow_hidden();
     const box = qq
       ? gloss(card.border_color(skc("#5b9ad5")), skc("#eef7ff"), skc("#d4e9fc"), 40)
@@ -96,8 +199,9 @@ export default class Decide extends View {
         .px(6).h(20).flex().items_center().rounded(3).cursor_pointer()
         .bg(qq ? skc("#ffffff") : t.background).border_1().border_color(qq ? skc("#9cc3e6") : t.border)
         .text_size(11).text_color(qq ? skc("#14365a") : t.muted)
-        .tooltip("点击查看这个对话的完整终端")
-        .on_click(() => run("terminal.peek", { terminal: c.addr }))
+        .hover((s) => s.opacity(0.85))
+        .tooltip("点击切到这个对话的 QQ 聊天窗")
+        .on_click(() => openChat(c.addr))
         .child(c.name)))
       .when(Boolean(c.rec && c.deadline), (el) => {
         const left = Math.max(0, Math.ceil((c.deadline - Date.now()) / 1000));
@@ -110,10 +214,31 @@ export default class Decide extends View {
       })
       .child(div().id("dc-sum").relative().flex_1().min_w(0).max_h(34).overflow_hidden().whitespace_normal()
         .cursor_pointer().text_size(11.5).text_color(qq ? skc("#14365a") : t.foreground)
-        .tooltip((c.detail || c.summary || "点击查看完整内容") + "\n\n（点击查看完整终端）")
-        .on_click(() => run("terminal.peek", { terminal: c.addr }))
+        .tooltip((c.detail || c.summary || "点击切到这个对话") + "\n\n（点击切到对应 QQ 聊天窗）")
+        .on_click(() => openChat(c.addr))
         // Gemini 题头带「Question 1/2: 」：只有一题就去掉，多题翻成「第 1/2 题：」
-        .child(String(c.summary || "点击查看详情后再拍板").replace(/^question\s+(\d+)\s*\/\s*(\d+)\s*[:：]\s*/i, (_m, i, n) => n === "1" ? "" : `第 ${i}/${n} 题：`)));
+        .child(String(c.summary || "点击查看详情后再拍板").replace(/^question\s+(\d+)\s*\/\s*(\d+)\s*[:：]\s*/i, (_m, i, n) => n === "1" ? "" : `第 ${i}/${n} 题：`)))
+      .when(Boolean(this.ctxText), (el) => el.child(div().id("dc-ctx-btn").relative().flex_none().px(7).h(20).flex().items_center().rounded(3).cursor_pointer()
+        .bg(showCtx ? (qq ? skc("#e6f2ff") : t.accent + "22") : (qq ? skc("#ffffff") : t.background))
+        .border_1().border_color(qq ? skc("#7aaed8") : t.border)
+        .text_size(11).font_semibold().text_color(qq ? skc("#175599") : t.accent)
+        .hover((s) => s.opacity(0.85))
+        .tooltip(showCtx ? "收起 AI 说明" : "展开查看 AI 拍板前说的完整说明")
+        .on_click((_e, cx) => { this.ctxManual = true; this.ctxOpen = !this.ctxOpen; cx?.notify?.(); })
+        .child(showCtx ? "▲ 收起说明" : "📖 看说明")))
+      .child(div().id("dc-term").relative().flex_none().px(6).h(20).flex().items_center().rounded(3).cursor_pointer()
+        .bg(qq ? skc("#ffffff") : t.background).border_1().border_color(qq ? skc("#9cc3e6") : t.border)
+        .text_size(10.5).text_color(qq ? skc("#5b7898") : t.muted)
+        .hover((s) => s.opacity(0.85))
+        .tooltip("临时瞄一眼原始终端")
+        .on_click(() => run("terminal.peek", { terminal: c.addr }))
+        .child("终端"));
+    const ctxBox = showCtx ? div().id("dc-ctx").relative().w_full().h(ctxH).px(10).py(7).rounded(4).border_1()
+      .bg(qq ? skc("#ffffff") : t.background).border_color(qq ? skc("#a9cbea") : t.border)
+      .font_family("PingFang SC").text_size(12).text_color(qq ? skc("#14365a") : t.foreground)
+      .overflow_y_scrollbar()
+      .child(TextView.markdown(`dc-md-${c.addr}-${this.ctxText.length}`, this.ctxText)
+        .text_color(qq ? skc("#14365a") : t.foreground).selectable(true).raw_html(false)) : null;
     const btns = h_flex().relative().w_full().flex_wrap().gap(6)
       .children(c.items.map((x) => {
         // 接了 API 网关（DeepSeek、中转站等）的对话里，「切到自动模式」选了就会卡住（安全检查只认 Anthropic 官方接口），标出来
@@ -158,9 +283,13 @@ export default class Decide extends View {
       .bg(qq ? skc("#ffffff") : t.background).border_color(qq ? skc("#9cc3e6") : t.border)
       .child(div().relative().flex_none().text_size(11.5).font_semibold().text_color(qq ? skc("#175599") : t.accent).child("✍ 改口 / 自己说："))
       .child(Input.new(this.say).flex_1().text_size(11.5).text_color(qq ? skc("#14365a") : t.foreground))
-      .when(!c.multi, (el) => el.child(div().id("dc-say").relative().flex_none().h(20).px(10).flex().items_center().rounded(qq ? 3 : 6)
+      .when(!c.multi, (el) => el.child(div().id("dc-say").relative().flex_none().h(20).px(10).flex().items_center().rounded(3)
         .cursor_pointer().text_size(11.5).font_semibold().bg(qq ? skc("#2475c9") : t.accent).text_color("#ffffff")
         .hover((s) => s.opacity(0.88)).on_click(() => this.sayOne()).child("发送"))) : null;
-    return box.child(head).child(nextBtn ? btns.child(nextBtn) : btns).when(Boolean(sayRow), (el) => el.child(sayRow));
+    return box
+      .child(head)
+      .when(Boolean(ctxBox), (el) => el.child(ctxBox))
+      .child(nextBtn ? btns.child(nextBtn) : btns)
+      .when(Boolean(sayRow), (el) => el.child(sayRow));
   }
 }

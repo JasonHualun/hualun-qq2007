@@ -226,6 +226,9 @@ def to_ts(ts):
     except Exception:
         return 0.0
 
+# 停下来问用户/等拍板的工具：同轮附带的正文是拍板依据，不能当普通调工具前的碎碎念滤掉
+USER_PROMPT_TOOLS = {"AskUserQuestion", "ask_question", "ExitPlanMode", "notify_user"}
+
 def run_claude(sid):
     files = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{sid}.jsonl")) or glob.glob(os.path.expanduser(f"~/.claude-deepseek/projects/*/{sid}.jsonl"))  # 后者是 DeepSeek（deepseek-code）的记录
     if not files:
@@ -282,8 +285,12 @@ def run_claude(sid):
                 ai = rounds[-1][1]
                 sr = (e.get("message") or {}).get("stop_reason")
                 a = text(c).strip()
-                # 只把最终回复（非 tool_use 中间自言自语）展示到聊天框；干活中的过程只记工具次数和当前动作。
-                if a and sr != "tool_use":
+                # 只把最终回复（或同轮调提问/拍板工具时附带的说明）展示到聊天框；干活中的过程只记工具次数和当前动作。
+                has_prompt_tool = isinstance(c, list) and any(
+                    isinstance(x, dict) and x.get("type") == "tool_use" and x.get("name") in USER_PROMPT_TOOLS
+                    for x in c
+                )
+                if a and (sr != "tool_use" or has_prompt_tool):
                     ai["text"].append(a[:6000])
                     last_mid = ""
                 elif a:
@@ -511,8 +518,9 @@ def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
                 ai = rounds[-1][1]
                 tcs = e.get("tool_calls") or []
                 c = clean_agy_system_noise(e.get("content") or "")
-                # 只把最终回复（不带 tool_calls）展示到聊天框，滤掉调工具前的中间碎碎念。
-                if c and not tcs:
+                # 只把最终回复（或同轮调提问/拍板工具时附带的说明）展示到聊天框，滤掉调普通工具前的中间碎碎念。
+                has_prompt_tool = any(isinstance(tc, dict) and (tc.get("name") or "") in USER_PROMPT_TOOLS for tc in tcs)
+                if c and (not tcs or has_prompt_tool):
                     ai["text"].append(c[:6000])
                 if not ai["t"]:
                     ai["t"] = hm(e.get("created_at", ""))

@@ -229,6 +229,20 @@ def to_ts(ts):
 # 停下来问用户/等拍板的工具：同轮附带的正文是拍板依据，不能当普通调工具前的碎碎念滤掉
 USER_PROMPT_TOOLS = {"AskUserQuestion", "ask_question", "ExitPlanMode", "notify_user"}
 
+# 聊天窗单条消息展示上限（不影响实际发给 AI 的完整内容）；真超过时在末尾标明，不再静默截断
+USER_MSG_MAX = 20000
+AI_MSG_MAX = 20000
+
+def clip_msg(text, limit, is_user=False):
+    if len(text) <= limit:
+        return text
+    tip = (
+        f"\n\n……（共 {len(text)} 字，已完整发给 AI，仅折叠后半段显示）"
+        if is_user
+        else f"\n\n……（共 {len(text)} 字，仅折叠后半段显示）"
+    )
+    return text[:limit] + tip
+
 def run_claude(sid):
     files = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{sid}.jsonl")) or glob.glob(os.path.expanduser(f"~/.claude-deepseek/projects/*/{sid}.jsonl"))  # 后者是 DeepSeek（deepseek-code）的记录
     if not files:
@@ -264,7 +278,7 @@ def run_claude(sid):
                     continue
                 last_tool = last_doing = last_mid = ""
                 ts = to_ts(e.get("timestamp", ""))
-                me = {"who": "me", "t": hm(e.get("timestamp", "")), "ts": ts, "text": q[:2000]}
+                me = {"who": "me", "t": hm(e.get("timestamp", "")), "ts": ts, "text": clip_msg(q, USER_MSG_MAX, True)}
                 if relay_from:
                     me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
                 rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
@@ -277,7 +291,7 @@ def run_claude(sid):
                         last_tool = ""
                         raw_ts = att.get("timestamp") or e.get("timestamp", "")
                         ts = to_ts(raw_ts)
-                        me = {"who": "me", "t": hm(raw_ts), "ts": ts, "text": q[:2000]}
+                        me = {"who": "me", "t": hm(raw_ts), "ts": ts, "text": clip_msg(q, USER_MSG_MAX, True)}
                         if relay_from:
                             me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
                         rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
@@ -291,7 +305,7 @@ def run_claude(sid):
                     for x in c
                 )
                 if a and (sr != "tool_use" or has_prompt_tool):
-                    ai["text"].append(a[:6000])
+                    ai["text"].append(clip_msg(a, AI_MSG_MAX))
                     last_mid = ""
                 elif a:
                     last_mid = a
@@ -507,7 +521,7 @@ def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
                 ts = to_ts(e.get("created_at", ""))
                 me = None
                 if q:
-                    me = {"who": "me", "t": hm(e.get("created_at", "")), "ts": ts, "text": q[:2000]}
+                    me = {"who": "me", "t": hm(e.get("created_at", "")), "ts": ts, "text": clip_msg(q, USER_MSG_MAX, True)}
                     if relay_from:
                         me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
                 rounds.append([
@@ -521,7 +535,7 @@ def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
                 # 只把最终回复（或同轮调提问/拍板工具时附带的说明）展示到聊天框，滤掉调普通工具前的中间碎碎念。
                 has_prompt_tool = any(isinstance(tc, dict) and (tc.get("name") or "") in USER_PROMPT_TOOLS for tc in tcs)
                 if c and (not tcs or has_prompt_tool):
-                    ai["text"].append(c[:6000])
+                    ai["text"].append(clip_msg(c, AI_MSG_MAX))
                 if not ai["t"]:
                     ai["t"] = hm(e.get("created_at", ""))
                     t_ai = to_ts(e.get("created_at", ""))
@@ -675,7 +689,7 @@ def run_codex(pid, cwd, created_ms=0, sid=""):
             ts = to_ts(ts_raw)
             me = None
             if q:
-                me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": q[:2000]}
+                me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": clip_msg(q, USER_MSG_MAX, True)}
                 if relay_from:
                     me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
             rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
@@ -683,7 +697,7 @@ def run_codex(pid, cwd, created_ms=0, sid=""):
             ai = rounds[-1][1]
             a = "\n".join(x.get("text", "") for x in (p.get("content") or []) if x.get("type") == "output_text").strip()
             if a:
-                ai["text"].append(a[:6000])
+                ai["text"].append(clip_msg(a, AI_MSG_MAX))
             if not ai["t"]:
                 ai["t"] = hm(ts_raw)
                 t_ai = to_ts(ts_raw)
@@ -783,7 +797,7 @@ def run_pi(pid, cwd, created_ms=0, sid=""):
             ts = to_ts(ts_raw)
             me = None
             if q:
-                me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": q[:2000]}
+                me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": clip_msg(q, USER_MSG_MAX, True)}
                 if relay_from:
                     me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
             rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
@@ -791,7 +805,7 @@ def run_pi(pid, cwd, created_ms=0, sid=""):
             ai = rounds[-1][1]
             a = "\n".join(x.get("text", "") for x in parts if x.get("type") == "text").strip()
             if a:
-                ai["text"].append(a[:6000])
+                ai["text"].append(clip_msg(a, AI_MSG_MAX))
             for x in parts:
                 if x.get("type") == "toolCall":
                     ai["tools"] += 1
@@ -908,7 +922,7 @@ def run_codebuddy(pid, cwd, created_ms=0, sid=""):
                 ts = to_ts(ts_raw)
                 me = None
                 if q:
-                    me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": q[:2000]}
+                    me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": clip_msg(q, USER_MSG_MAX, True)}
                     if relay_from:
                         me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
                 rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
@@ -916,7 +930,7 @@ def run_codebuddy(pid, cwd, created_ms=0, sid=""):
                 ai = rounds[-1][1]
                 a = "\n".join(str(x.get("text", "")) for x in parts if isinstance(x, dict) and x.get("type") in ("output_text", "text")).strip()
                 if a:
-                    ai["text"].append(a[:6000])
+                    ai["text"].append(clip_msg(a, AI_MSG_MAX))
                 for x in parts:
                     if isinstance(x, dict) and x.get("type") in ("tool_use", "toolCall", "function_call"):
                         ai["tools"] += 1

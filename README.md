@@ -106,6 +106,15 @@ cd hualun-qq2007
 - Claude Code 和 DeepSeek 都勾：Claude 照常用你的账号，DeepSeek 另作一家（`deepseek-code`）
 - 卸载不会删帮你装的 Herdr、AI 工具和 Node.js（已经是你的软件了），也不删数据文件夹里你的数据，只在最后告诉你怎么删
 
+## macOS 权限排查（遇到 `Operation not permitted`）
+
+在 macOS 上（尤其是更新过 Herdr 或系统后），如果 Agent 读写 `~/Documents/`（如 Obsidian 知识库、桌面或文稿里的项目）时报 `Operation not permitted`，只给桌面上的 `Herdr.app` 开权限往往不够——实际拉起终端和 Agent 的后台核心进程是 **`Herdr Core.app`**，它藏在隐藏目录里，访达默认搜不到：
+
+1. 打开 **系统设置 → 隐私与安全性 → 完全磁盘访问权限**，点左下角 `+` 号；
+2. 在弹出的文件选择窗里按 **`⌘ + Shift + G`**，粘贴 `~/.local/share/herdr-core/active/` 后回车；
+3. 选中里面的 **`Herdr Core.app`** 点「打开」，把开关打开；
+4. **重启后台核心进程**（只 ⌘Q 退出 `Herdr.app` 不会重启后台 `herdr-core`）：在外部终端执行 `killall herdr-core` 后重新打开 Herdr，或直接重启电脑即可生效。
+
 ## 版本和反馈
 
 当前版本见 [VERSION](VERSION)，每版改了什么见 [CHANGELOG.md](CHANGELOG.md)。遇到问题或有建议，到 [Issues](../../issues) 里提，报 Bug 时写上版本号。

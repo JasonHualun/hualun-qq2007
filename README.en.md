@@ -98,6 +98,15 @@ Picking Gemini (or already having agy) also installs the hualun-flow skill for G
 
 Gemini, Codex and Pi chats are brought back by the sidebar plugin: for 5 minutes after Herdr starts, it finds chats lost to the restart (the terminal is there, only an empty shell is left, and that shell is newer than the chat) and resumes each one in its own terminal by its recorded session ID. Chats you `/exit`ed, put to sleep or archived are left alone; one that fails to resume goes to the sleep list so you can retry with a click. A Gemini chat with no message yet has no session ID and can't come back. Sub-chats close when their parent stops and don't come back by themselves.
 
+## macOS Permissions (`Operation not permitted`)
+
+On macOS (especially after updating Herdr or macOS), if agents hit `Operation not permitted` when reading or writing `~/Documents/` (e.g. Obsidian vaults or project folders), granting permission only to `Herdr.app` is often not enough — the background daemon that actually spawns terminals and agents is **`Herdr Core.app`**, which lives in a hidden directory and won't show up in normal Finder search:
+
+1. Open **System Settings → Privacy & Security → Full Disk Access**, then click `+`;
+2. In the file picker, press **`⌘ + Shift + G`**, paste `~/.local/share/herdr-core/active/`, and press Enter;
+3. Select **`Herdr Core.app`**, click Open, and toggle it on;
+4. **Restart the background core daemon** (quitting `Herdr.app` with ⌘Q leaves `herdr-core` running): run `killall herdr-core` in an external terminal and reopen Herdr, or simply reboot your Mac.
+
 ## Version and feedback
 
 The current version is in [VERSION](VERSION), and the changes in each version are in [CHANGELOG.md](CHANGELOG.md). Report bugs or suggest features in [Issues](../../issues). Please include the version number, and never paste API keys or private chats.

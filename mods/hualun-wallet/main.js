@@ -24,6 +24,8 @@ export default class HualunWallet extends View {
     this.editAccId = null;
     this.confirmDelAcc = null;
     this.confirmSwitch = null; // "claude" | "gemini"
+    this.confirmRestart = false;
+    this.restarting = false;
     this.renameIn = InputState.new({ placeholder: "输入账号昵称，如 Gemini 主号" });
     this.refresh(cx, false);
   }
@@ -105,6 +107,23 @@ export default class HualunWallet extends View {
     }
   }
 
+  async runRestart(cx) {
+    this.confirmRestart = false;
+    this.restarting = true;
+    cx.notify();
+    try {
+      const out = await exec(this.walletBin(), ["restart-sessions", "--provider", "gemini"], { timeout: 30000 });
+      const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
+      if (res.ok === false) throw new Error(res.error || "重连会话失败");
+      notify({ title: "会话已重连新号", body: res.message || "已完成重连" });
+    } catch (e) {
+      notify({ title: "重连失败", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
+    } finally {
+      this.restarting = false;
+      cx.notify();
+    }
+  }
+
   renderBtn(pal, id, label, tone, onClick) {
     const isDanger = tone === "danger";
     const isGreen = tone === "green";
@@ -167,9 +186,16 @@ export default class HualunWallet extends View {
         .child(div().flex_1().text_size(12).font_semibold().text_color(pal.dark ? "#fde68a" : "#7a4d00")
           .child(this.confirmSwitch === "claude"
             ? "确认拉起官方 Claude 切号登录？会自动退出旧登录并弹浏览器授权新号"
-            : "确认打开官方 Gemini (agy) 切号窗口？进入后输入 /logout 再 /login 授权新号"))
+            : "确认打开官方 Gemini (agy) 切号窗口？进入后输入 /logout，再点弹出的网页链接授权新号"))
         .child(this.renderBtn(pal, "wal-sw-yes", "立即打开官方登录", "green", (_e, cx) => this.runSwitch(cx, this.confirmSwitch)))
         .child(this.renderBtn(pal, "wal-sw-no", "取消", "normal", (_e, cx) => { this.confirmSwitch = null; cx.notify(); }))))
+      // Confirmation banner for reconnecting old Gemini sessions to newly logged-in account
+      .when(Boolean(this.confirmRestart), (el) => el.child(h_flex().w_full().px(12).py(7).gap(8).items_center()
+        .bg(pal.dark ? "#1b3a24" : "#f0fff4").border_b(1).border_color("#5cb85c")
+        .child(div().flex_1().text_size(12).font_semibold().text_color(pal.dark ? "#a7f3d0" : "#1f7a34")
+          .child("用当前新号原地重连所有空闲/报错的 Gemini 会话并接回上下文？（正在干活的对话会自动跳过）"))
+        .child(this.renderBtn(pal, "wal-rs-yes", "立即重连", "green", (_e, cx) => this.runRestart(cx)))
+        .child(this.renderBtn(pal, "wal-rs-no", "取消", "normal", (_e, cx) => { this.confirmRestart = false; cx.notify(); }))))
       // Confirmation banner for deleting an account record
       .when(Boolean(this.confirmDelAcc), (el) => el.child(h_flex().w_full().px(12).py(7).gap(8).items_center()
         .bg("#fff1f0").border_b(1).border_color("#e58c86")
@@ -187,8 +213,9 @@ export default class HualunWallet extends View {
           .child(h_flex().items_center().justify_between().px(2).gap(6)
             .child(div().text_size(12.5).font_bold().text_color(pal.navText).child(`🔄 订阅多账号切号监控 (${accounts.length})`))
             .child(h_flex().gap(6).items_center()
-              .child(this.renderBtn(pal, "wal-sw-claude", "🔑 换 Claude 号", "normal", (_e, cx) => { this.confirmSwitch = "claude"; cx.notify(); }))
-              .child(this.renderBtn(pal, "wal-sw-gemini", "🔑 换 Gemini 号", "normal", (_e, cx) => { this.confirmSwitch = "gemini"; cx.notify(); }))))
+              .child(this.renderBtn(pal, "wal-sw-claude", "🔑 换 Claude 号", "normal", (_e, cx) => { this.confirmRestart = false; this.confirmSwitch = "claude"; cx.notify(); }))
+              .child(this.renderBtn(pal, "wal-sw-gemini", "🔑 换 Gemini 号", "normal", (_e, cx) => { this.confirmRestart = false; this.confirmSwitch = "gemini"; cx.notify(); }))
+              .child(this.renderBtn(pal, "wal-rs-gemini", this.restarting ? "重连中…" : "♻️ 重连旧会话", "green", (_e, cx) => { if (!this.restarting) { this.confirmSwitch = null; this.confirmRestart = true; cx.notify(); } }))))
           .when(accounts.length === 0, (b) => b.child(div().p(12).rounded(4).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
             .text_size(11.5).text_color(pal.headSub).child(this.loading ? "正在读取订阅额度…" : "暂无账号记录，聊一句后点右上角刷新即可自动入账")))
           .children(accounts.map((a, i) => {

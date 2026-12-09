@@ -128,8 +128,26 @@ const asleepOf = (g) => ["zsh", "bash", "fish", "sh"].includes(String(g?.foregro
 const authBlocked = (g) => stateOf(g) === "blocked" && String(g?.status?.kind ?? "") === "auth";
 const erroredOf = (g) => stateOf(g) === "error" && !["zsh", "bash", "fish", "sh"].includes(String(g?.foreground?.name ?? "").toLowerCase());
 const retryable = (g) => authBlocked(g) || erroredOf(g);
+const isAgyOf = (g) => /antigravity|agy|gemini/i.test(String(g?.status?.app ?? g?.foreground?.name ?? ""));
+// Gemini (agy) 写完 Artifact 后屏幕角落留着「1 artifact · /artifact to review」，
+// herdr-core 会误报 blocked (Approve plan)，其实底部已经是空闲的「>」输入框 +「? for shortcuts」，直接放行并带 --force。
+async function isFalseAgyBlocked(addr, g) {
+  if (!addr || stateOf(g) !== "blocked" || retryable(g) || !isAgyOf(g)) return false;
+  try {
+    const rd = await exec("hc", ["read", addr]);
+    if (rd.code !== 0) return false;
+    const lines = String(rd.stdout || "").split("\n").map((s) => s.trimEnd()).filter((s) => s.trim() && !s.startsWith("[hc]"));
+    const tail = lines.slice(-8).join("\n");
+    const hasIdlePrompt = /\?\s*for shortcuts/i.test(tail) && /(?:^|\n)\s*>(?:\s|$)/.test(tail);
+    const hasRealDialog = /enter to select|esc to cancel|to navigate|allow once|yes,\s*allow|deny|question\s+\d+\/\d+/i.test(tail);
+    return hasIdlePrompt && !hasRealDialog;
+  } catch { return false; }
+}
 const forceIfRetry = async (addr) => {
-  try { return retryable(JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout)) ? ["--force"] : []; } catch { return []; }
+  try {
+    const g = JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout);
+    return (retryable(g) || await isFalseAgyBlocked(addr, g)) ? ["--force"] : [];
+  } catch { return []; }
 };
 const ASLEEP = "它睡着了，点一下侧栏「休眠」里的它唤醒再发";
 // hc 报错翻成人话（原文是英文 JSON，不糊屏幕）。
@@ -171,7 +189,7 @@ async function whyCantSend(addr) {
   } catch { return "这个对话已经关了"; }
   if (g.state && g.state !== "live") return "这个对话已经关了";
   if (asleepOf(g)) return ASLEEP;
-  if (stateOf(g) === "blocked" && !retryable(g)) return hcErr("blocked");
+  if (stateOf(g) === "blocked" && !retryable(g) && !(await isFalseAgyBlocked(addr, g))) return hcErr("blocked");
   return null;
 }
 // 划重点：==文字== 去掉等号涂黄色荧光笔；<u>文字</u> 显示真下划线。
@@ -627,7 +645,8 @@ export default class Chat extends View {
           }
         }
         // 排队消息自动发：必须放在 this.msgs = msgs 更新之后，并用最新 msgs 拍快照，避免快照滞后导致排队消息被误消。
-        if (!this.working && !this.asleep && (st !== "blocked" || retryable(g))) this.flushWaiting(cx, addr, msgs);
+        if (this.expireStaleQueued(addr, g)) cx.notify();
+        if (!this.working && !this.asleep && (st !== "blocked" || retryable(g) || await isFalseAgyBlocked(addr, g))) this.flushWaiting(cx, addr, msgs);
       } catch {
         if (myReq === this.reqId && !this.msgs.length) this.note = "读不到这个对话的记录。";
       } finally {
@@ -1207,6 +1226,26 @@ export default class Chat extends View {
     notify({ title: wasWaiting ? "已从排队撤回，上一个任务不受影响" : (wasSent ? "已打断并撤回，放回输入框了" : "已撤回，放回输入框了") });
   }
 
+  // 兜底防死锁：若某条「已发送，等待处理」超过 15 秒仍未进真实记录，且对方已经空闲（idle/done），
+  // 说明在任务切换瞬间被终端吞掉了；转为可一键「重试」，避免永久堵死后面排队的 waiting 消息。
+  expireStaleQueued(addr, g) {
+    const q = this.pendingByAddr.get(addr);
+    if (!q || !q.length) return false;
+    if (busyOf(g) || asleepOf(g)) return false;
+    const st = stateOf(g);
+    if (st !== "idle" && st !== "done") return false;
+    const now = Date.now();
+    let changed = false;
+    for (const p of q) {
+      if (p.status === "queued" && p.queuedAt && now - p.queuedAt > 15000) {
+        p.status = "failed";
+        p.error = "对方已空闲但没收到这条消息（可能任务收尾时被终端吞了），点「重试」补发";
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   // 把指定对话本地排队区（waiting）的第一条消息发出去（仅在当前无在途消息时触发）。
   flushWaiting(cx, addr, freshMsgs = null) {
     const q = this.pendingByAddr.get(addr);
@@ -1223,16 +1262,18 @@ export default class Chat extends View {
 
   // 切换到其他对话时，也替后台有本地排队消息的对话检查状态，一旦对方干完活就自动发出下一条。
   flushWaitingBg(cx) {
+    const now = Date.now();
     for (const [key, q] of this.pendingByAddr.entries()) {
       if (key === this.shown || key.startsWith("grp:")) continue;
       if (!q.some((p) => p.status === "waiting")) continue;
-      if (q.some((p) => p.status === "sending" || p.status === "queued")) continue;
+      if (q.some((p) => p.status === "sending" || (p.status === "queued" && (!p.queuedAt || now - p.queuedAt <= 15000)))) continue;
       cx.spawn(async (cx) => {
         try {
           const gr = await exec("hc", ["get", key, "--json"]);
           const g = JSON.parse(gr.stdout);
+          if (this.expireStaleQueued(key, g)) cx.notify();
           // 睡着了 / 正等拍板时不自动发，继续排着
-          if (!busyOf(g) && !asleepOf(g) && (stateOf(g) !== "blocked" || retryable(g))) this.flushWaiting(cx, key);
+          if (!busyOf(g) && !asleepOf(g) && (stateOf(g) !== "blocked" || retryable(g) || await isFalseAgyBlocked(key, g))) this.flushWaiting(cx, key);
         } catch {}
       });
     }
@@ -1306,12 +1347,16 @@ export default class Chat extends View {
         // 等了 4 秒前台还是裸 shell：它已经睡了（/exit 了），绝不能把字打进 zsh 当命令执行
         if (lastG && asleepOf(lastG)) throw new Error("__asleep__");
         // 它正弹着拍板卡等你选：这时打字会被拦下。不算失败、不让点「重试」，转成排队，拍完板自动发（flushWaiting 会在不再 blocked 时发出）
-        if (lastG && stateOf(lastG) === "blocked" && !retryable(lastG)) throw new Error("__card__");
+        const falseBlocked = Boolean(lastG && await isFalseAgyBlocked(item.addr, lastG));
+        if (lastG && stateOf(lastG) === "blocked" && !retryable(lastG) && !falseBlocked) throw new Error("__card__");
         const wasError = Boolean(lastG && erroredOf(lastG));
-        const r = await exec("hc", ["send", ...(lastG && retryable(lastG) ? ["--force"] : []), item.addr, item.text]);
+        const r = await exec("hc", ["send", ...(lastG && (retryable(lastG) || falseBlocked) ? ["--force"] : []), item.addr, item.text]);
         if (r.code !== 0) throw new Error(r.stderr || "发送失败");
         if (item.attempt !== attempt) return;
-        if (item.status === "sending") item.status = "queued";
+        if (item.status === "sending") {
+          item.status = "queued";
+          item.queuedAt = Date.now();
+        }
         if (String(item.queueKey || "").startsWith("grp:") && item.queueKey !== `grp:${item.addr}`) {
           this.dropPending(cx, item.queueKey, item.id);
           return;
@@ -1430,7 +1475,7 @@ export default class Chat extends View {
         let g = null;
         try {
           g = JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout);
-          if (kind !== "pi" && String(g.status?.state ?? "") === "blocked" && !retryable(g)) throw new Error(waitingCard);
+          if (kind !== "pi" && String(g.status?.state ?? "") === "blocked" && !retryable(g) && !(await isFalseAgyBlocked(addr, g))) throw new Error(waitingCard);
           if (kind !== "pi" && asleepOf(g)) throw new Error(ASLEEP);
         } catch (e) { if ([waitingCard, ASLEEP].includes(String(e?.message))) throw e; }
         if (kind === "pi") {
@@ -1521,7 +1566,8 @@ export default class Chat extends View {
         }
         if (g.state && g.state !== "live") throw new Error("这个对话已经关了");
         if (asleepOf(g)) throw new Error(ASLEEP);
-        if (stateOf(g) === "blocked" && !retryable(g)) throw new Error("它正等你在卡片里拍板，先把卡片点完再压缩");
+        const falseBlocked = await isFalseAgyBlocked(targetAddr, g);
+        if (stateOf(g) === "blocked" && !retryable(g) && !falseBlocked) throw new Error("它正等你在卡片里拍板，先把卡片点完再压缩");
         if (busyOf(g)) throw new Error("它还在干活，等这轮停下来再压缩");
         const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
         if (isOllamaOf(app, g)) {
@@ -1534,7 +1580,7 @@ export default class Chat extends View {
         const beforeCtx = this.ctxOf(targetAddr, cx);
         const extra = String(focus || "").trim();
         const cmd = extra ? `/compact ${extra}` : "/compact";
-        const r = await exec("hc", ["send", ...(retryable(g) ? ["--force"] : []), targetAddr, cmd]);
+        const r = await exec("hc", ["send", ...((retryable(g) || falseBlocked) ? ["--force"] : []), targetAddr, cmd]);
         if (r.code !== 0) throw new Error(hcErr(r.stderr || r.stdout));
         notify({ title: "正在压缩上下文…", body: targetLabel });
 

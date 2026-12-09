@@ -47,6 +47,55 @@ export default class HualunMemory extends View {
     return `${home()}/.local/bin/herdr-memory`;
   }
 
+  filteredItems(items = this.data.items, layerFilter = this.layerFilter, onlyUnread = this.onlyUnread, pinBotId = this.initBotId) {
+    const q = (this.searchIn.value() || "").trim().toLowerCase();
+    const list = (items || []).filter((it) => {
+      if (onlyUnread && !it.hasNew) return false;
+      if (layerFilter !== "all" && it.layer !== layerFilter) return false;
+      if (q && !it.title.toLowerCase().includes(q) && !it.group.toLowerCase().includes(q) && !it.path.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    if (pinBotId && (layerFilter === "bot_memory" || layerFilter === "all")) {
+      const pinned = list.filter((it) => it.botId === pinBotId);
+      if (pinned.length > 0) {
+        pinned.sort((a, b) => (a.title === "主记忆本" ? -1 : (b.title === "主记忆本" ? 1 : 0)));
+        const rest = list.filter((it) => it.botId !== pinBotId);
+        return [...pinned, ...rest];
+      }
+    }
+    return list;
+  }
+
+  setFilter(cx, nextLayer, nextOnlyUnread) {
+    const nextPin = nextLayer === "bot_memory" ? this.initBotId : "";
+    const nextList = this.filteredItems(this.data.items, nextLayer, nextOnlyUnread, nextPin);
+    const stillVisible = Boolean(this.selected && nextList.some((x) => x.path === this.selected.path));
+    const apply = async (cx2) => {
+      this.layerFilter = nextLayer;
+      this.onlyUnread = nextOnlyUnread;
+      this.initBotId = nextPin;
+      if (!stillVisible) {
+        if (nextList.length > 0) {
+          await this.openItem(cx2, nextList[0]);
+        } else {
+          this.selected = null;
+          this.origContent = "";
+          this.curHasNew = false;
+          this.curNewLines = [];
+          this.editorIn.set_value("");
+          cx2.notify();
+        }
+      } else {
+        cx2.notify();
+      }
+    };
+    if (stillVisible) {
+      apply(cx);
+    } else {
+      this.requestSwitch(cx, apply);
+    }
+  }
+
   async refresh(cx, autoPick = false) {
     this.loading = true;
     this.error = "";
@@ -59,18 +108,31 @@ export default class HualunMemory extends View {
         this.data = parsed;
         setShared("hualun.memoryUnread", parsed.summary?.unreadTotal ?? 0);
         if (autoPick) {
+          const visible = this.filteredItems(parsed.items);
           let pick = null;
           if (this.initBotId) {
-            pick = parsed.items.find((x) => x.botId === this.initBotId && x.title === "主记忆本")
-              || parsed.items.find((x) => x.botId === this.initBotId);
+            pick = visible.find((x) => x.botId === this.initBotId && x.title === "主记忆本")
+              || visible.find((x) => x.botId === this.initBotId);
           }
-          if (!pick) pick = parsed.items.find((x) => x.hasNew) || parsed.items[0] || null;
+          if (!pick) pick = visible[0] || null;
           if (pick) await this.openItem(cx, pick);
         } else if (this.selected) {
           const fresh = parsed.items.find((x) => x.path === this.selected.path);
-          if (fresh) {
+          const visible = this.filteredItems(parsed.items);
+          const inVisible = Boolean(fresh && visible.some((x) => x.path === fresh.path));
+          if (inVisible) {
             this.selected = fresh;
             this.curHasNew = Boolean(fresh.hasNew);
+          } else if (this.editorIn.value() === this.origContent) {
+            if (visible.length > 0) {
+              await this.openItem(cx, visible[0]);
+            } else {
+              this.selected = null;
+              this.origContent = "";
+              this.curHasNew = false;
+              this.curNewLines = [];
+              this.editorIn.set_value("");
+            }
           }
         }
       } else {
@@ -218,15 +280,8 @@ export default class HualunMemory extends View {
   render() {
     const pal = shared("hualun.qqPalette") ?? DEFAULT_PAL;
     const sum = this.data.summary || {};
-    const q = (this.searchIn.value() || "").trim().toLowerCase();
     const dirty = Boolean(this.selected && this.editorIn.value() !== this.origContent);
-
-    const list = (this.data.items || []).filter((it) => {
-      if (this.onlyUnread && !it.hasNew) return false;
-      if (this.layerFilter !== "all" && it.layer !== this.layerFilter) return false;
-      if (q && !it.title.toLowerCase().includes(q) && !it.group.toLowerCase().includes(q) && !it.path.toLowerCase().includes(q)) return false;
-      return true;
-    });
+    const list = this.filteredItems();
 
     const unreadTotal = sum.unreadTotal ?? 0;
 
@@ -278,12 +333,12 @@ export default class HualunMemory extends View {
           .child("✕")))
       // Filter bar
       .child(h_flex().w_full().px(10).py(6).gap(5).flex_wrap().items_center().bg(pal.secTop).border_b(1).border_color(pal.borderSoft)
-        .child(this.renderChip(pal, "mem-l-all", `全部 (${sum.total ?? 0})`, this.layerFilter === "all" && !this.onlyUnread, (_e, cx) => { this.layerFilter = "all"; this.onlyUnread = false; cx.notify(); }))
-        .child(this.renderChip(pal, "mem-l-new", `★ 新变动 (${unreadTotal})`, this.onlyUnread, (_e, cx) => { this.onlyUnread = !this.onlyUnread; cx.notify(); }))
-        .child(this.renderChip(pal, "mem-l-gs", `🌐 共享规则 (${sum.globalShared ?? 0})`, this.layerFilter === "global_shared", (_e, cx) => { this.layerFilter = "global_shared"; this.onlyUnread = false; cx.notify(); }))
-        .child(this.renderChip(pal, "mem-l-ag", `🤖 Agent (${sum.agentRules ?? 0})`, this.layerFilter === "agent_rules", (_e, cx) => { this.layerFilter = "agent_rules"; this.onlyUnread = false; cx.notify(); }))
-        .child(this.renderChip(pal, "mem-l-bot", `👥 Bot (${sum.botMemory ?? 0})`, this.layerFilter === "bot_memory", (_e, cx) => { this.layerFilter = "bot_memory"; this.onlyUnread = false; cx.notify(); }))
-        .child(this.renderChip(pal, "mem-l-proj", `📁 项目层 (${sum.projectMemory ?? 0})`, this.layerFilter === "project_memory", (_e, cx) => { this.layerFilter = "project_memory"; this.onlyUnread = false; cx.notify(); }))
+        .child(this.renderChip(pal, "mem-l-all", `全部 (${sum.total ?? 0})`, this.layerFilter === "all" && !this.onlyUnread, (_e, cx) => this.setFilter(cx, "all", false)))
+        .child(this.renderChip(pal, "mem-l-new", `★ 新变动 (${unreadTotal})`, this.onlyUnread, (_e, cx) => this.setFilter(cx, this.layerFilter, !this.onlyUnread)))
+        .child(this.renderChip(pal, "mem-l-gs", `🌐 共享规则 (${sum.globalShared ?? 0})`, this.layerFilter === "global_shared", (_e, cx) => this.setFilter(cx, "global_shared", false)))
+        .child(this.renderChip(pal, "mem-l-ag", `🤖 Agent (${sum.agentRules ?? 0})`, this.layerFilter === "agent_rules", (_e, cx) => this.setFilter(cx, "agent_rules", false)))
+        .child(this.renderChip(pal, "mem-l-bot", `👥 Bot (${sum.botMemory ?? 0})`, this.layerFilter === "bot_memory", (_e, cx) => this.setFilter(cx, "bot_memory", false)))
+        .child(this.renderChip(pal, "mem-l-proj", `📁 项目层 (${sum.projectMemory ?? 0})`, this.layerFilter === "project_memory", (_e, cx) => this.setFilter(cx, "project_memory", false)))
         .child(div().flex_1())
         .when(unreadTotal > 0, (el) => el.child(this.renderActionBtn(pal, "mem-seen-all", "✓ 全部已读", "gold", false, (cx) => this.markSeen(cx, "", true))))
         .child(div().w(160).h(23).px(6).flex().items_center().rounded(3).bg(pal.msgBg).border_1().border_color(pal.border)
@@ -339,17 +394,20 @@ export default class HualunMemory extends View {
         // Right editor pane
         .child(v_flex().flex_1().min_w(0).h_full().p(10).gap(8).bg(pal.chatBg)
           .when(!this.selected, (b) => b.child(div().p(16).text_size(12).text_color(pal.headSub).child("在左侧点选任意一条规则、Bot 记忆本或项目记忆即可查看并直接编辑")))
-          .when(Boolean(this.selected), (b) => b
+          .when(Boolean(this.selected), (b) => {
+            const isUncreated = this.selected.exists === false;
+            return b
             // Selected item header + actions
             .child(h_flex().w_full().gap(6).items_center().flex_wrap()
               .child(v_flex().flex_1().min_w(0).gap(2)
                 .child(h_flex().gap(6).items_center()
                   .when(this.curHasNew, (s) => s.child(div().flex_none().text_size(13).font_bold().text_color("#d48806").child("★")))
                   .child(div().text_size(13).font_bold().text_color(pal.text).truncate().child(`${this.selected.group} · ${this.selected.title}`))
-                  .when(dirty, (d) => d.child(div().flex_none().px(5).py(1).rounded(3).bg("#fff1f0").text_size(10).text_color("#cf1322").child("未保存"))))
+                  .when(dirty, (d) => d.child(div().flex_none().px(5).py(1).rounded(3).bg("#fff1f0").text_size(10).text_color("#cf1322").child("未保存")))
+                  .when(isUncreated && !dirty, (d) => d.child(div().flex_none().px(5).py(1).rounded(3).bg(pal.secTop).text_size(10).text_color(pal.headSub).child("未创建"))))
                 .child(div().text_size(10.5).text_color(pal.headSub).truncate().child(this.selected.displayPath || this.selected.path)))
               .when(this.curHasNew, (t) => t.child(this.renderActionBtn(pal, "mem-seen-one", "✓ 标为已读（灭星）", "gold", false, (cx) => this.markSeen(cx, this.selected.path, false))))
-              .child(this.renderActionBtn(pal, "mem-save", this.saving ? "保存中…" : "💾 保存", dirty ? "green" : "normal", this.saving || !dirty, (cx) => {
+              .child(this.renderActionBtn(pal, "mem-save", this.saving ? "保存中…" : (isUncreated ? "💾 新建并保存" : "💾 保存"), dirty ? "green" : "normal", this.saving || !dirty, (cx) => {
                 if (this.selected.isSharedMaster) {
                   this.confirmAct = { kind: "save", label: `确认保存全员共享母本「${this.selected.title}」？（原文件会自动留备份）` };
                   cx.notify();
@@ -367,7 +425,7 @@ export default class HualunMemory extends View {
                 this.renderActionBtn(pal, "mem-move", "📂 改项目文件夹", "normal", false, (cx) => this.moveSelectedToProject(cx))
                   .tooltip("选择新的目标项目文件夹，自动转移这条项目记忆并更新两边索引")
               ))
-              .child(this.renderActionBtn(pal, "mem-open", "📄 外部打开", "normal", false, () => exec("open", [this.selected.path]).catch(() => {}))))
+              .child(this.renderActionBtn(pal, "mem-open", "📄 外部打开", "normal", isUncreated, () => exec("open", [this.selected.path]).catch(() => {}))))
             // New lines highlight box (when unread)
             .when(Boolean(this.curHasNew && this.curNewLines.length > 0), (box) => box.child(v_flex().w_full().px(10).py(7).gap(3).rounded(4)
               .bg(pal.dark ? "#352c14" : "#fffbe6").border_1().border_color("#e6b800")
@@ -375,8 +433,13 @@ export default class HualunMemory extends View {
               .children(this.curNewLines.slice(0, 6).map((ln, idx) =>
                 div().id(`mem-nl-${idx}`).text_size(11).text_color(pal.dark ? "#fde68a" : "#613400").truncate().child(`+ ${ln}`)
               ))))
+            .when(isUncreated, (box) => box.child(div().w_full().px(10).py(6).rounded(4)
+              .bg(pal.secTop).border_1().border_color(pal.borderSoft)
+              .text_size(11.5).text_color(pal.headSub)
+              .child("该 Bot 还没有创建主记忆本，在下方填写后点「新建并保存」会自动创建")))
             // Editable textarea
             .child(div().flex_1().min_h(0).w_full().p(8).rounded(4).bg(pal.msgBg).border_1().border_color(pal.border)
-              .child(Textarea.new(this.editorIn).size_full().text_size(12).text_color(pal.text))))));
+              .child(Textarea.new(this.editorIn).size_full().text_size(12).text_color(pal.text)));
+          })));
   }
 }

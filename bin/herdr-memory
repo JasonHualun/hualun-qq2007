@@ -186,10 +186,18 @@ def collect_items(data_dir: Path, include_workbuddy: bool = False) -> tuple:
     allowed_paths = set()
     sync_script = ""
 
-    def add_item(layer: str, group: str, title: str, path: Path, bot_id: str = "", editable: bool = True, is_shared_master: bool = False, display_path: str = "", movable: bool = False):
+    def add_item(layer: str, group: str, title: str, path: Path, bot_id: str = "", editable: bool = True, is_shared_master: bool = False, display_path: str = "", movable: bool = False, exists: bool = True):
         rp = str(path.resolve())
         allowed_paths.add(rp)
-        st = path.stat()
+        if exists:
+            st = path.stat()
+            mtime = st.st_mtime
+            updated_at = fmt_time(st.st_mtime)
+            size = st.st_size
+        else:
+            mtime = 0.0
+            updated_at = "未创建"
+            size = 0
         home_s = str(HOME)
         short_rp = ("~" + rp[len(home_s):]) if rp.startswith(home_s) else rp
         items.append({
@@ -203,9 +211,10 @@ def collect_items(data_dir: Path, include_workbuddy: bool = False) -> tuple:
             "editable": editable,
             "movable": movable,
             "isSharedMaster": is_shared_master,
-            "mtime": st.st_mtime,
-            "updatedAt": fmt_time(st.st_mtime),
-            "size": st.st_size,
+            "exists": exists,
+            "mtime": mtime,
+            "updatedAt": updated_at,
+            "size": size,
         })
 
     # Layer 1: Global shared rules
@@ -271,6 +280,12 @@ def collect_items(data_dir: Path, include_workbuddy: bool = False) -> tuple:
 
     # Layer 3: Bot memory books (<dataDir>/bots/<id>/*.md)
     bots_dir = data_dir / "bots"
+    safe_friends = {}
+    for raw_bid, fobj in friends.items():
+        s_bid = re.sub(r"[^A-Za-z0-9_-]+", "_", str(raw_bid))
+        if s_bid:
+            safe_friends[s_bid] = (str(raw_bid), fobj)
+    seen_bot_main = set()
     if bots_dir.is_dir():
         rule_md = bots_dir / "记忆规矩.md"
         if rule_md.exists():
@@ -278,14 +293,32 @@ def collect_items(data_dir: Path, include_workbuddy: bool = False) -> tuple:
         for sub in sorted(bots_dir.iterdir()):
             if not sub.is_dir() or sub.name.startswith("."):
                 continue
-            bid = sub.name
-            f = friends.get(bid)
-            bname = f["name"] if f else bid
+            if sub.name in friends:
+                bid, f = sub.name, friends[sub.name]
+            elif sub.name in safe_friends:
+                bid, f = safe_friends[sub.name]
+            else:
+                bid, f = sub.name, None
+            bname = f["name"] if f else sub.name
             for md in sorted(sub.glob("*.md")):
                 if md.name.startswith("."):
                     continue
-                t = "主记忆本" if md.name == "MEMORY.md" else md.stem
+                if md.name == "MEMORY.md":
+                    seen_bot_main.add(bid)
+                    seen_bot_main.add(sub.name)
+                    t = "主记忆本"
+                else:
+                    t = md.stem
                 add_item("bot_memory", bname, t, md, bot_id=bid)
+
+    for bid, f in sorted(friends.items(), key=lambda kv: kv[0]):
+        safe_id = re.sub(r"[^A-Za-z0-9_-]+", "_", str(bid))
+        if not safe_id:
+            continue
+        if bid not in seen_bot_main and safe_id not in seen_bot_main:
+            mem_path = bots_dir / safe_id / "MEMORY.md"
+            bname = f.get("name") or bid
+            add_item("bot_memory", bname, "主记忆本", mem_path, bot_id=bid, exists=False)
 
     # Layer 4: Project-level rules & memories (grouped by project folder)
     seen_real_proj = set()
@@ -365,6 +398,11 @@ def compute_diff_state(items: list, data_dir: Path) -> list:
     changed_seen = False
 
     for it in items:
+        if not it.get("exists", True):
+            it["hasNew"] = False
+            it["newCount"] = 0
+            it["newLines"] = []
+            continue
         p = Path(it["path"])
         fp = file_fingerprint(p)
         rec = files_map.get(it["path"])
@@ -450,6 +488,16 @@ def validate_allowed_path(path_str: str, data_dir: Path, include_workbuddy: bool
 def do_read(path_str: str, include_workbuddy: bool = False):
     data_dir = get_data_dir()
     p = validate_allowed_path(path_str, data_dir, include_workbuddy=include_workbuddy)
+    if not p.exists():
+        print(json.dumps({
+            "ok": True,
+            "path": str(p),
+            "exists": False,
+            "content": "",
+            "hasNew": False,
+            "newLines": [],
+        }, ensure_ascii=False))
+        return
     content = p.read_text(encoding="utf-8", errors="replace")
     seen = load_seen(data_dir)
     rec = seen.get("files", {}).get(str(p))
@@ -463,6 +511,7 @@ def do_read(path_str: str, include_workbuddy: bool = False):
     print(json.dumps({
         "ok": True,
         "path": str(p),
+        "exists": True,
         "content": content,
         "hasNew": has_new,
         "newLines": new_lines,
@@ -485,13 +534,16 @@ def do_save(path_str: str, from_file: str = "", include_workbuddy: bool = False)
             pass
     else:
         new_content = sys.stdin.read()
-    # Backup to <dataDir>/memory-backups/
-    bak_dir = data_dir / "memory-backups"
-    bak_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    bak_name = f"{p.parent.name}_{p.name}.{ts}.bak"
-    shutil.copy2(p, bak_dir / bak_name)
+    # Backup to <dataDir>/memory-backups/ if file already exists
+    existed = p.exists()
+    if existed:
+        bak_dir = data_dir / "memory-backups"
+        bak_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        bak_name = f"{p.parent.name}_{p.name}.{ts}.bak"
+        shutil.copy2(p, bak_dir / bak_name)
 
+    p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(new_content, encoding="utf-8")
 
     # Update seen snapshot so user's own edit isn't flagged as unread
@@ -500,7 +552,8 @@ def do_save(path_str: str, from_file: str = "", include_workbuddy: bool = False)
     seen.setdefault("files", {})[str(p)] = file_fingerprint(p)
     save_seen(data_dir, seen)
 
-    print(json.dumps({"ok": True, "message": f"已保存「{p.name}」（原文件已自动备份）"}, ensure_ascii=False))
+    msg = f"已保存「{p.name}」（原文件已自动备份）" if existed else f"已新建并保存「{p.name}」"
+    print(json.dumps({"ok": True, "message": msg}, ensure_ascii=False))
 
 
 def do_mark_seen(path_str: str, mark_all: bool, include_workbuddy: bool = False):
@@ -512,12 +565,20 @@ def do_mark_seen(path_str: str, mark_all: bool, include_workbuddy: bool = False)
 
     if mark_all:
         for it in items:
-            files_map[it["path"]] = file_fingerprint(Path(it["path"]))
+            if not it.get("exists", True):
+                continue
+            p_it = Path(it["path"])
+            if not p_it.exists():
+                continue
+            files_map[it["path"]] = file_fingerprint(p_it)
         save_seen(data_dir, seen)
         print(json.dumps({"ok": True, "message": "已将全部记忆和规则标为已读"}, ensure_ascii=False))
         return
 
     p = validate_allowed_path(path_str, data_dir, include_workbuddy=include_workbuddy)
+    if not p.exists():
+        print(json.dumps({"ok": True, "message": f"「{p.name}」尚未创建"}, ensure_ascii=False))
+        return
     files_map[str(p)] = file_fingerprint(p)
     save_seen(data_dir, seen)
     print(json.dumps({"ok": True, "message": f"已标为已读：{p.name}"}, ensure_ascii=False))

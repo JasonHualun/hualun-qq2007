@@ -476,6 +476,71 @@ def first_user_cn(f):
         pass
     return ""
 
+def _agy_parse_arg(args, key):
+    if not isinstance(args, dict) or key not in args:
+        return None
+    val = args.get(key)
+    if isinstance(val, str):
+        try:
+            return json.loads(val)
+        except Exception:
+            return val
+    return val
+
+def _agy_prompt_fallback(tcs, artifacts):
+    """Gemini 只写方案文档或直接弹拍板卡而未输出聊天正文时，兜底拼出方案摘要、文件路径与完整选项。"""
+    parts = []
+    for art_path, art_summary in artifacts:
+        name = os.path.basename(art_path) if art_path else "方案文档"
+        block = [f"📄 已生成方案文档：{name}"]
+        if art_summary:
+            block.append(f"摘要：{art_summary}")
+        elif art_path and os.path.isfile(art_path):
+            try:
+                with open(art_path, encoding="utf-8", errors="ignore") as af:
+                    preview = af.read(600).strip()
+                if preview:
+                    block.append(preview)
+            except Exception:
+                pass
+        if art_path:
+            block.append(art_path)
+        parts.append("\n".join(block))
+    for tc in tcs:
+        if not isinstance(tc, dict):
+            continue
+        tname = tc.get("name") or ""
+        if tname not in USER_PROMPT_TOOLS:
+            continue
+        args = tc.get("args") or {}
+        if tname in ("ask_question", "AskUserQuestion"):
+            qs = _agy_parse_arg(args, "questions")
+            if isinstance(qs, list):
+                for qobj in qs:
+                    if not isinstance(qobj, dict):
+                        continue
+                    qtxt = str(qobj.get("question") or "").strip()
+                    opts = qobj.get("options") or []
+                    lines = []
+                    if qtxt:
+                        lines.append(f"❓ {qtxt}")
+                    for idx, opt in enumerate(opts, 1):
+                        if isinstance(opt, dict):
+                            lbl = str(opt.get("label") or opt.get("text") or "").strip()
+                            desc = str(opt.get("description") or "").strip()
+                            otxt = f"{lbl} — {desc}" if lbl and desc else (lbl or desc)
+                        else:
+                            otxt = str(opt).strip()
+                        if otxt:
+                            lines.append(f"{idx}. {otxt}")
+                    if lines:
+                        parts.append("\n".join(lines))
+        elif tname == "notify_user":
+            msg = _agy_parse_arg(args, "Message")
+            if isinstance(msg, str) and msg.strip():
+                parts.append(msg.strip())
+    return "\n\n".join(p for p in parts if p)
+
 def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
     # 进程开着的会话优先（agy 里 /new 换了对话也跟得上），找不到再用启动参数 / 侧栏记下的会话号
     cid = find_agy_cid(pid, cwd, created_ms, guess=not sid) or sid
@@ -498,6 +563,7 @@ def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
         return {"stamp": "", "cid": cid, "title": title, "msgs": []}
     rounds = []
     last_tool = ""
+    round_artifacts = []
     with open(f, encoding="utf-8", errors="ignore") as fh:
         for line in fh:
             if '"USER_INPUT"' not in line and '"PLANNER_RESPONSE"' not in line:
@@ -518,6 +584,7 @@ def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
                 if not q and not boot:
                     continue
                 last_tool = ""
+                round_artifacts = []
                 ts = to_ts(e.get("created_at", ""))
                 me = None
                 if q:
@@ -531,11 +598,25 @@ def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
             elif et == "PLANNER_RESPONSE" and rounds:
                 ai = rounds[-1][1]
                 tcs = e.get("tool_calls") or []
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    if (tc.get("name") or "") in ("write_file", "edit_file"):
+                        meta = _agy_parse_arg(tc.get("args"), "ArtifactMetadata")
+                        apath = _agy_parse_arg(tc.get("args"), "Path")
+                        if isinstance(meta, dict) and meta.get("UserFacing") is not False and isinstance(apath, str) and apath.strip():
+                            ap = apath.strip()
+                            summ = str(meta.get("Summary") or "").strip()
+                            round_artifacts = [x for x in round_artifacts if x[0] != ap] + [(ap, summ)]
                 c = clean_agy_system_noise(e.get("content") or "")
                 # 只把最终回复（或同轮调提问/拍板工具时附带的说明）展示到聊天框，滤掉调普通工具前的中间碎碎念。
                 has_prompt_tool = any(isinstance(tc, dict) and (tc.get("name") or "") in USER_PROMPT_TOOLS for tc in tcs)
                 if c and (not tcs or has_prompt_tool):
                     ai["text"].append(clip_msg(c, AI_MSG_MAX))
+                elif has_prompt_tool and not ai["text"]:
+                    fb = _agy_prompt_fallback(tcs, round_artifacts)
+                    if fb:
+                        ai["text"].append(clip_msg(fb, AI_MSG_MAX))
                 if not ai["t"]:
                     ai["t"] = hm(e.get("created_at", ""))
                     t_ai = to_ts(e.get("created_at", ""))

@@ -725,6 +725,7 @@ export default class Agents extends View {
     // 手里拿的是打开时那份旧休眠清单，会把刚休眠的对话当成空壳把标签关掉（手机控制对话丢失就是这么来的）。
     if (props()?.friendCard) {
       this.modelsCfg = DEFAULT_MODELS_CFG;
+      this.qzoneMenuOpen = false;
       dread(`models.json`).then((raw) => {
         try { const d = raw ? JSON.parse(raw) : null; if (d?.providers?.length) this.modelsCfg = d; } catch {}
         cx.notify();
@@ -1961,25 +1962,35 @@ export default class Agents extends View {
           })
           .child(div().relative().text_size(11.5).font_bold().text_color("#7a3d00").child(f.qzoneLabel || "★ 我的 QQ 空间"))
           .child(div().relative().text_size(11).text_color("#9a5a00").child("进入 ↗"))))
-        .when(Boolean(!f.qzoneUrl && f.id), (el) => el.child(h_flex().gap(6)
-          .child(gloss(div().id("qq-card-bg").flex_1().h(26).px(8).flex().items_center().justify_center().rounded(5).cursor_pointer()
-            .border_1().border_color(skc("#4b8bc5")), skc("#fbfdff"), skc("#d4e8fa"), 26)
+        .when(Boolean(!f.isMe && !f.qzoneUrl && f.id), (el) => el.child(v_flex().gap(6)
+          .child(gloss(div().id("qq-bot-qzone").h(28).px(10).flex().items_center().justify_between().rounded(5).cursor_pointer()
+            .border_1().border_color("#d69d2c"), "#fff8cc", "#ffe27a", 28)
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-            .on_click(() => {
-              setShared("hualun.cardInside", false);
-              if (overlayId) closeOverlay(overlayId);
-              openOverlay({ mod: "hualun-bg", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84, props: { ownerId: f.id, ownerName: f.name } });
+            .on_click((_e, cx) => {
+              this.qzoneMenuOpen = !this.qzoneMenuOpen;
+              cx.notify();
             })
-            .child(div().relative().text_size(11).font_semibold().text_color(skc("#14365a")).child("⏰ TA 的后台")))
-          .child(gloss(div().id("qq-card-mem").flex_1().h(26).px(8).flex().items_center().justify_center().rounded(5).cursor_pointer()
-            .border_1().border_color(skc("#4b8bc5")), skc("#fbfdff"), skc("#d4e8fa"), 26)
-            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-            .on_click(() => {
-              setShared("hualun.cardInside", false);
-              if (overlayId) closeOverlay(overlayId);
-              openOverlay({ mod: "hualun-memory", kind: "dialog", key: "hualun-hub", width: 880, height: 0.85, props: { botId: f.id } });
-            })
-            .child(div().relative().text_size(11).font_semibold().text_color(skc("#14365a")).child("📒 TA 的记忆本"))))));
+            .child(div().relative().text_size(11.5).font_bold().text_color("#7a3d00").child("★ QQ 空间"))
+            .child(div().relative().text_size(11).text_color("#9a5a00").child(this.qzoneMenuOpen ? "收起 ▴" : "进入 ▾")))
+          .when(Boolean(this.qzoneMenuOpen), (sub) => sub.child(h_flex().gap(6)
+            .child(gloss(div().id("qq-card-bg").flex_1().h(26).px(8).flex().items_center().justify_center().rounded(5).cursor_pointer()
+              .border_1().border_color("#dfb046"), "#fffdf2", "#ffefc2", 26)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click(() => {
+                setShared("hualun.cardInside", false);
+                if (overlayId) closeOverlay(overlayId);
+                openOverlay({ mod: "hualun-bg", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84, props: { ownerId: f.id, ownerName: f.name } });
+              })
+              .child(div().relative().text_size(11).font_semibold().text_color("#7a3d00").child("⏰ TA 的后台")))
+            .child(gloss(div().id("qq-card-mem").flex_1().h(26).px(8).flex().items_center().justify_center().rounded(5).cursor_pointer()
+              .border_1().border_color("#dfb046"), "#fffdf2", "#ffefc2", 26)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click(() => {
+                setShared("hualun.cardInside", false);
+                if (overlayId) closeOverlay(overlayId);
+                openOverlay({ mod: "hualun-memory", kind: "dialog", key: "hualun-hub", width: 880, height: 0.85, props: { botId: f.id } });
+              })
+              .child(div().relative().text_size(11).font_semibold().text_color("#7a3d00").child("📒 TA 的记忆本"))))))));
   }
 
   commitGroupEdit(cx) {

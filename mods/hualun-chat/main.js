@@ -170,11 +170,13 @@ const isDoubaoOf = (app, g) => /\bdoubao\b/.test(app) || [g.foreground?.argv, g.
 const isOllamaOf = (app, g) => /ollama/.test(app)
   || (g.argv ?? []).some((x) => /(^|\/)ollama(\s|$)/.test(String(x)))
   || (g.foreground?.argv ?? []).some((x) => /(^|\/)ollama(\s|$)/.test(String(x)));
+// CodeBuddy / 豆包不发 OSC 7501，由 hualun-agents 每 3 秒轻扫屏幕写入 hualun.noOscStatus
+const noOscState = (addr) => String(shared("hualun.noOscStatus")?.[addr] ?? "");
 // 先 hc get 确认在干活再按 Esc；等拍板 / 空闲 / 睡着的一律不按。返回是否按了。
 async function escIfWorking(addr) {
   try {
     const g = JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout);
-    if (!busyOf(g)) return false;
+    if (!busyOf(g) && noOscState(addr) !== "working") return false;
     await exec("hc", ["keys", addr, "esc"]);
     return true;
   } catch { return false; }
@@ -537,8 +539,8 @@ export default class Chat extends View {
         const g = JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout);
         if (myReq !== this.reqId) return;
         const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
-        const st = String(g.status?.state ?? g.status ?? "").toLowerCase();
-        this.working = busyOf(g);
+        const st = String(g.status?.state ?? g.status ?? "").toLowerCase() || noOscState(addr);
+        this.working = busyOf(g) || noOscState(addr) === "working";
         this.bgNote = bgOnly(g) ? `这一轮已经停下等你了，后台还挂着 ${bgCount(g)} 个任务（计时、渲染之类），消息可以直接发；想看它在跑什么，点右下「聊天记录 / 终端」。` : "";
         const isAgy = /antigravity|agy|gemini/.test(app) || (g.argv ?? []).some((x) => x === "agy");
         const isCodex = /codex/.test(app) || (g.argv ?? []).some((x) => x === "codex");
@@ -1231,9 +1233,9 @@ export default class Chat extends View {
   expireStaleQueued(addr, g) {
     const q = this.pendingByAddr.get(addr);
     if (!q || !q.length) return false;
-    if (busyOf(g) || asleepOf(g)) return false;
-    const st = stateOf(g);
-    if (st !== "idle" && st !== "done") return false;
+    const effSt = stateOf(g) || noOscState(addr);
+    if (busyOf(g) || effSt === "working" || asleepOf(g)) return false;
+    if (effSt !== "idle" && effSt !== "done") return false;
     const now = Date.now();
     let changed = false;
     for (const p of q) {
@@ -1273,7 +1275,8 @@ export default class Chat extends View {
           const g = JSON.parse(gr.stdout);
           if (this.expireStaleQueued(key, g)) cx.notify();
           // 睡着了 / 正等拍板时不自动发，继续排着
-          if (!busyOf(g) && !asleepOf(g) && (stateOf(g) !== "blocked" || retryable(g) || await isFalseAgyBlocked(key, g))) this.flushWaiting(cx, key);
+          const bgSt = stateOf(g) || noOscState(key);
+          if (!busyOf(g) && bgSt !== "working" && !asleepOf(g) && (bgSt !== "blocked" || retryable(g) || await isFalseAgyBlocked(key, g))) this.flushWaiting(cx, key);
         } catch {}
       });
     }
@@ -1348,7 +1351,8 @@ export default class Chat extends View {
         if (lastG && asleepOf(lastG)) throw new Error("__asleep__");
         // 它正弹着拍板卡等你选：这时打字会被拦下。不算失败、不让点「重试」，转成排队，拍完板自动发（flushWaiting 会在不再 blocked 时发出）
         const falseBlocked = Boolean(lastG && await isFalseAgyBlocked(item.addr, lastG));
-        if (lastG && stateOf(lastG) === "blocked" && !retryable(lastG) && !falseBlocked) throw new Error("__card__");
+        const effSt = (lastG ? stateOf(lastG) : "") || noOscState(item.addr);
+        if (lastG && effSt === "blocked" && !retryable(lastG) && !falseBlocked) throw new Error("__card__");
         const wasError = Boolean(lastG && erroredOf(lastG));
         const r = await exec("hc", ["send", ...(lastG && (retryable(lastG) || falseBlocked) ? ["--force"] : []), item.addr, item.text]);
         if (r.code !== 0) throw new Error(r.stderr || "发送失败");

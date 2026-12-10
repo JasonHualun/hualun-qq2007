@@ -70,13 +70,13 @@ export default class HualunMemory extends View {
     const nextPin = nextLayer === "bot_memory" ? this.initBotId : "";
     const nextList = this.filteredItems(this.data.items, nextLayer, nextOnlyUnread, nextPin);
     const stillVisible = Boolean(this.selected && nextList.some((x) => x.path === this.selected.path));
-    const apply = async (cx2) => {
+    const apply = (cx2) => {
       this.layerFilter = nextLayer;
       this.onlyUnread = nextOnlyUnread;
       this.initBotId = nextPin;
       if (!stillVisible) {
         if (nextList.length > 0) {
-          await this.openItem(cx2, nextList[0]);
+          this.openItem(cx2, nextList[0]);
         } else {
           this.selected = null;
           this.origContent = "";
@@ -96,7 +96,7 @@ export default class HualunMemory extends View {
     }
   }
 
-  async refresh(cx, autoPick = false) {
+  async _doRefresh(cx, autoPick = false) {
     this.loading = true;
     this.error = "";
     cx.notify();
@@ -115,7 +115,7 @@ export default class HualunMemory extends View {
               || visible.find((x) => x.botId === this.initBotId);
           }
           if (!pick) pick = visible[0] || null;
-          if (pick) await this.openItem(cx, pick);
+          if (pick) await this._doOpenItem(cx, pick);
         } else if (this.selected) {
           const fresh = parsed.items.find((x) => x.path === this.selected.path);
           const visible = this.filteredItems(parsed.items);
@@ -125,7 +125,7 @@ export default class HualunMemory extends View {
             this.curHasNew = Boolean(fresh.hasNew);
           } else if (this.editorIn.value() === this.origContent) {
             if (visible.length > 0) {
-              await this.openItem(cx, visible[0]);
+              await this._doOpenItem(cx, visible[0]);
             } else {
               this.selected = null;
               this.origContent = "";
@@ -146,6 +146,12 @@ export default class HualunMemory extends View {
     }
   }
 
+  refresh(cx, autoPick = false) {
+    cx.spawn(async (cx) => {
+      await this._doRefresh(cx, autoPick);
+    });
+  }
+
   requestSwitch(cx, nextAction) {
     const dirty = Boolean(this.selected && this.editorIn.value() !== this.origContent);
     if (dirty) {
@@ -156,7 +162,7 @@ export default class HualunMemory extends View {
     nextAction(cx);
   }
 
-  async openItem(cx, item) {
+  async _doOpenItem(cx, item) {
     this.selected = item;
     this.confirmAct = null;
     this.error = "";
@@ -176,80 +182,96 @@ export default class HualunMemory extends View {
     cx.notify();
   }
 
-  async saveCurrent(cx) {
+  openItem(cx, item) {
+    cx.spawn(async (cx) => {
+      await this._doOpenItem(cx, item);
+    });
+  }
+
+  saveCurrent(cx) {
     if (!this.selected || this.saving) return;
+    const targetPath = this.selected.path;
+    const content = this.editorIn.value();
     this.saving = true;
     this.confirmAct = null;
     cx.notify();
     const tmp = `/tmp/.mem-save-${Date.now()}-${Math.floor(Math.random() * 10000)}.tmp`;
-    try {
-      const content = this.editorIn.value();
-      await writeTextFile(tmp, content);
-      const out = await exec(this.memBin(), ["--include-workbuddy", "save", "--path", this.selected.path, "--from", tmp], { timeout: 15000 });
-      const text = typeof out === "string" ? out : (out?.stdout ?? "");
-      const res = JSON.parse(text || "{}");
-      if (res.ok === false) throw new Error(res.error || "保存失败");
-      this.origContent = content;
-      this.curHasNew = false;
-      this.curNewLines = [];
-      notify({ title: "记忆本", body: res.message || "已保存" });
-      await this.refresh(cx, false);
-    } catch (e) {
-      notify({ title: "保存失败", body: String(e?.message ?? e).slice(0, 140), level: "warning" });
-    } finally {
-      this.saving = false;
-      cx.notify();
-    }
-  }
-
-  async markSeen(cx, pathStr, all = false) {
-    try {
-      const args = all ? ["--include-workbuddy", "mark-seen", "--all"] : ["--include-workbuddy", "mark-seen", "--path", pathStr];
-      const out = await exec(this.memBin(), args, { timeout: 10000 });
-      const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
-      if (res.ok === false) throw new Error(res.error || "标记失败");
-      if (all || (this.selected && this.selected.path === pathStr)) {
+    cx.spawn(async (cx) => {
+      try {
+        await writeTextFile(tmp, content);
+        const out = await exec(this.memBin(), ["--include-workbuddy", "save", "--path", targetPath, "--from", tmp], { timeout: 15000 });
+        const text = typeof out === "string" ? out : (out?.stdout ?? "");
+        const res = JSON.parse(text || "{}");
+        if (res.ok === false) throw new Error(res.error || "保存失败");
+        this.origContent = content;
         this.curHasNew = false;
         this.curNewLines = [];
+        notify({ title: "记忆本", body: res.message || "已保存" });
+        await this._doRefresh(cx, false);
+      } catch (e) {
+        notify({ title: "保存失败", body: String(e?.message ?? e).slice(0, 140), level: "warning" });
+      } finally {
+        this.saving = false;
+        cx.notify();
       }
-      notify({ title: "记忆本", body: res.message || "已标为已读" });
-      await this.refresh(cx, false);
-    } catch (e) {
-      notify({ title: "操作失败", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
-    }
+    });
   }
 
-  async moveSelectedToProject(cx) {
+  markSeen(cx, pathStr, all = false) {
+    cx.spawn(async (cx) => {
+      try {
+        const args = all ? ["--include-workbuddy", "mark-seen", "--all"] : ["--include-workbuddy", "mark-seen", "--path", pathStr];
+        const out = await exec(this.memBin(), args, { timeout: 10000 });
+        const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
+        if (res.ok === false) throw new Error(res.error || "标记失败");
+        if (all || (this.selected && this.selected.path === pathStr)) {
+          this.curHasNew = false;
+          this.curNewLines = [];
+        }
+        notify({ title: "记忆本", body: res.message || "已标为已读" });
+        await this._doRefresh(cx, false);
+      } catch (e) {
+        notify({ title: "操作失败", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
+      }
+    });
+  }
+
+  moveSelectedToProject(cx) {
     if (!this.selected || !this.selected.movable) return;
-    try {
-      const folder = await pickFolder();
-      if (!folder) return;
-      const out = await exec(this.memBin(), ["move-project", "--path", this.selected.path, "--target-dir", folder], { timeout: 15000 });
-      const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
-      if (res.ok === false) throw new Error(res.error || "转移失败");
-      notify({ title: "记忆本", body: res.message || "已转移到目标项目" });
-      await this.refresh(cx, false);
-      if (res.newPath) {
-        const hit = (this.data.items || []).find((x) => x.path === res.newPath);
-        if (hit) await this.openItem(cx, hit);
+    const targetPath = this.selected.path;
+    cx.spawn(async (cx) => {
+      try {
+        const folder = await pickFolder();
+        if (!folder) return;
+        const out = await exec(this.memBin(), ["move-project", "--path", targetPath, "--target-dir", folder], { timeout: 15000 });
+        const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
+        if (res.ok === false) throw new Error(res.error || "转移失败");
+        notify({ title: "记忆本", body: res.message || "已转移到目标项目" });
+        await this._doRefresh(cx, false);
+        if (res.newPath) {
+          const hit = (this.data.items || []).find((x) => x.path === res.newPath);
+          if (hit) await this._doOpenItem(cx, hit);
+        }
+      } catch (e) {
+        notify({ title: "转移失败", body: String(e?.message ?? e).slice(0, 140), level: "warning" });
       }
-    } catch (e) {
-      notify({ title: "转移失败", body: String(e?.message ?? e).slice(0, 140), level: "warning" });
-    }
+    });
   }
 
-  async syncShared(cx) {
+  syncShared(cx) {
     this.confirmAct = null;
     cx.notify();
-    try {
-      const out = await exec(this.memBin(), ["sync-shared"], { timeout: 20000 });
-      const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
-      if (res.ok === false) throw new Error(res.error || "同步失败");
-      notify({ title: "全员共享规则", body: res.message || "已同步到各 Agent" });
-      await this.refresh(cx, false);
-    } catch (e) {
-      notify({ title: "同步失败", body: String(e?.message ?? e).slice(0, 140), level: "warning" });
-    }
+    cx.spawn(async (cx) => {
+      try {
+        const out = await exec(this.memBin(), ["sync-shared"], { timeout: 20000 });
+        const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
+        if (res.ok === false) throw new Error(res.error || "同步失败");
+        notify({ title: "全员共享规则", body: res.message || "已同步到各 Agent" });
+        await this._doRefresh(cx, false);
+      } catch (e) {
+        notify({ title: "同步失败", body: String(e?.message ?? e).slice(0, 140), level: "warning" });
+      }
+    });
   }
 
   renderChip(pal, id, label, active, onClick) {

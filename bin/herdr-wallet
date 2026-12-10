@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 HOME = Path.home()
@@ -109,7 +109,7 @@ def fmt_countdown(reset_ts: float, now_ts: float) -> tuple:
         return False, "未知"
     diff = reset_ts - now_ts
     if diff <= 0:
-        return True, "已重置（满血可用）"
+        return True, "已重置"
     mins = max(1, int(round(diff / 60)))
     if mins < 60:
         return False, f"{mins} 分钟后重置"
@@ -291,6 +291,52 @@ def fetch_deepseek_balance() -> dict:
         }
 
 
+BJ_TZ = timezone(timedelta(hours=8))
+
+
+def compute_expiry_info(expires_at: str) -> dict:
+    s = str(expires_at or "").strip()
+    if not s:
+        return {"expiresAt": "", "expiryDaysLeft": None, "expiryStatus": "none", "expiryText": "", "expiryBadge": ""}
+    try:
+        exp_d = date.fromisoformat(s)
+    except Exception:
+        return {"expiresAt": s, "expiryDaysLeft": None, "expiryStatus": "none", "expiryText": s, "expiryBadge": ""}
+    today_bj = datetime.now(BJ_TZ).date()
+    days = (exp_d - today_bj).days
+    if days < 0:
+        return {
+            "expiresAt": s,
+            "expiryDaysLeft": days,
+            "expiryStatus": "expired",
+            "expiryText": f"已过期 {-days} 天（{s}）",
+            "expiryBadge": f"🚨 已过期 {-days} 天",
+        }
+    if days == 0:
+        return {
+            "expiresAt": s,
+            "expiryDaysLeft": 0,
+            "expiryStatus": "urgent",
+            "expiryText": f"今天到期（{s}）",
+            "expiryBadge": "🚨 今天到期",
+        }
+    if days <= 7:
+        return {
+            "expiresAt": s,
+            "expiryDaysLeft": days,
+            "expiryStatus": "soon",
+            "expiryText": f"剩 {days} 天到期（{s}）",
+            "expiryBadge": f"⏰ 剩 {days} 天到期",
+        }
+    return {
+        "expiresAt": s,
+        "expiryDaysLeft": days,
+        "expiryStatus": "ok",
+        "expiryText": f"剩 {days} 天（{s} 到期）",
+        "expiryBadge": "",
+    }
+
+
 def enrich_accounts(accounts: list, now_ts: float) -> list:
     out = []
     for a in accounts:
@@ -301,6 +347,24 @@ def enrich_accounts(accounts: list, now_ts: float) -> list:
         eff7 = 0.0 if (not a.get("active") and r7_ready and a.get("weeklyResetTs")) else a.get("weeklyPct")
         upd = float(a.get("updatedAt") or 0)
         upd_str = datetime.fromtimestamp(upd).strftime("%m-%d %H:%M") if upd else ""
+        has5 = bool(a.get("fiveHourResetTs"))
+        has7 = bool(a.get("weeklyResetTs"))
+        w7_ok = (eff7 is None) or (eff7 < 80.0)
+        w7_tight = (eff7 is not None) and (80.0 <= eff7 < 100.0)
+        w5_ok = (eff5 is None) or (eff5 < 80.0)
+        can_switch_back = False
+        switch_level = "none"
+        switch_label = ""
+        if not a.get("active"):
+            if (r7_ready and has7 and w5_ok) or (r5_ready and has5 and w7_ok):
+                can_switch_back = True
+                switch_level = "full"
+                switch_label = "✅ 已满血重置，可切回"
+            elif r5_ready and has5 and w7_tight:
+                rem7 = max(0, int(round(100.0 - eff7)))
+                switch_level = "partial"
+                switch_label = f"⚡ 5h 已重置（本周仅剩 {rem7}%）"
+        exp_info = compute_expiry_info(a.get("expiresAt", ""))
         out.append({
             "id": a["id"],
             "provider": a.get("provider", "other"),
@@ -313,7 +377,10 @@ def enrich_accounts(accounts: list, now_ts: float) -> list:
             "weeklyReady": r7_ready,
             "weeklyCountdown": r7_txt,
             "updatedStr": upd_str,
-            "canSwitchBack": (not a.get("active")) and ((r5_ready and bool(a.get("fiveHourResetTs"))) or (r7_ready and bool(a.get("weeklyResetTs")))),
+            "canSwitchBack": can_switch_back,
+            "switchBackLevel": switch_level,
+            "switchBackLabel": switch_label,
+            **exp_info,
         })
     out.sort(key=lambda x: (not x["active"], x["provider"], x["label"]))
     return out
@@ -348,6 +415,7 @@ def do_scan(force: bool = False):
         "summary": {
             "accountCount": len(accounts),
             "readySwitchCount": sum(1 for x in accounts if x["canSwitchBack"]),
+            "expiringSoonCount": sum(1 for x in accounts if x.get("expiryStatus") in ("expired", "urgent", "soon")),
         },
     }, ensure_ascii=False))
 
@@ -363,6 +431,60 @@ def do_rename_account(acc_id: str, label: str):
             a["label"] = label
             save_ledger(data_dir, ledger)
             print(json.dumps({"ok": True, "message": f"已重命名为「{label}」"}, ensure_ascii=False))
+            return
+    raise ValueError(f"未找到账号：{acc_id}")
+
+
+def parse_flexible_date(raw: str) -> str:
+    """Parse common Chinese & shorthand date formats into YYYY-MM-DD (Beijing time)."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    # Normalize full-width digits and separators
+    trans = str.maketrans("０１２３４５６７８９－—–／．。、", "0123456789---/...")
+    s = s.translate(trans)
+    s = re.sub(r"[./年\s]+", "-", s).replace("月", "-").replace("日", "").replace("号", "").strip("-")
+    # Pure 8 digits: YYYYMMDD, or 6 digits: YYMMDD
+    if s.isdigit() and len(s) == 8:
+        return date(int(s[:4]), int(s[4:6]), int(s[6:8])).isoformat()
+    if s.isdigit() and len(s) == 6:
+        return date(2000 + int(s[:2]), int(s[2:4]), int(s[4:6])).isoformat()
+    parts = [p for p in s.split("-") if p]
+    if len(parts) == 3 and all(p.isdigit() for p in parts):
+        y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
+        if y < 100:
+            y += 2000
+        return date(y, m, d).isoformat()
+    if len(parts) == 2 and all(p.isdigit() for p in parts):
+        m, d = int(parts[0]), int(parts[1])
+        today_bj = datetime.now(BJ_TZ).date()
+        cand = date(today_bj.year, m, d)
+        if cand < today_bj:
+            cand = date(today_bj.year + 1, m, d)
+        return cand.isoformat()
+    return date.fromisoformat(s).isoformat()
+
+
+def do_set_expiry(acc_id: str, date_str: str):
+    raw = (date_str or "").strip()
+    norm = ""
+    if raw:
+        try:
+            norm = parse_flexible_date(raw)
+        except ValueError:
+            raise ValueError("日期没认出来，支持如 2027-03-09、20270309、3月9号、3.9")
+    data_dir = get_data_dir()
+    ledger = load_ledger(data_dir)
+    for a in ledger.get("accounts", []):
+        if a.get("id") == acc_id:
+            if norm:
+                a["expiresAt"] = norm
+                msg = f"已设置「{a.get('label') or acc_id}」会员到期日为 {norm}"
+            else:
+                a.pop("expiresAt", None)
+                msg = f"已清除「{a.get('label') or acc_id}」的会员到期日"
+            save_ledger(data_dir, ledger)
+            print(json.dumps({"ok": True, "message": msg}, ensure_ascii=False))
             return
     raise ValueError(f"未找到账号：{acc_id}")
 
@@ -614,6 +736,10 @@ def main():
     p_ren.add_argument("--id", required=True)
     p_ren.add_argument("--label", required=True)
 
+    p_exp = sub.add_parser("set-expiry")
+    p_exp.add_argument("--id", required=True)
+    p_exp.add_argument("--date", default="")
+
     p_del = sub.add_parser("delete-account")
     p_del.add_argument("--id", required=True)
 
@@ -635,6 +761,8 @@ def main():
             do_scan(force=args.force)
         elif args.cmd == "rename-account":
             do_rename_account(args.id, args.label)
+        elif args.cmd == "set-expiry":
+            do_set_expiry(args.id, args.date)
         elif args.cmd == "delete-account":
             do_delete_account(args.id)
         elif args.cmd == "set-credit":

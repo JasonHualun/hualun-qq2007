@@ -589,7 +589,7 @@ def do_sync_shared():
     _, _, sync_script = collect_items(data_dir)
     if not sync_script or not os.path.exists(sync_script):
         raise ValueError("未找到 shared_sync.py")
-    r = subprocess.run([sys.executable, sync_script], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, sync_script, "sync"], capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or r.stdout.strip() or "同步失败")
     print(json.dumps({"ok": True, "message": "已同步全员共享规则到各 Agent"}, ensure_ascii=False))

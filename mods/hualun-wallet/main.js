@@ -22,11 +22,13 @@ export default class HualunWallet extends View {
     this.error = "";
     this.data = { updatedAt: "", accounts: [], apiBalances: [], credits: [], todayUsd: 0, summary: {} };
     this.editAccId = null;
+    this.editExpAccId = null;
     this.confirmDelAcc = null;
     this.confirmSwitch = null; // "claude" | "gemini"
     this.confirmRestart = false;
     this.restarting = false;
     this.renameIn = InputState.new({ placeholder: "输入账号昵称，如 Gemini 主号" });
+    this.expIn = InputState.new({ placeholder: "到期日 YYYY-MM-DD（如 2027-03-09）" });
     this.refresh(cx, false);
   }
 
@@ -41,7 +43,7 @@ export default class HualunWallet extends View {
     setShared("hualun.hubOverlayId", id);
   }
 
-  async refresh(cx, force = false) {
+  async _doRefresh(cx, force = false) {
     this.loading = true;
     this.error = "";
     cx.notify();
@@ -63,65 +65,98 @@ export default class HualunWallet extends View {
     }
   }
 
-  async saveRename(cx) {
+  refresh(cx, force = false) {
+    cx.spawn(async (cx) => {
+      await this._doRefresh(cx, force);
+    });
+  }
+
+  saveRename(cx) {
     const id = this.editAccId;
     const label = (this.renameIn.value() || "").trim();
     if (!id || !label) return;
     this.editAccId = null;
     cx.notify();
-    try {
-      const out = await exec(this.walletBin(), ["rename-account", "--id", id, "--label", label], { timeout: 10000 });
-      const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
-      if (res.ok === false) throw new Error(res.error || "改名失败");
-      notify({ title: "额度账本", body: res.message || "已更新昵称" });
-      await this.refresh(cx, false);
-    } catch (e) {
-      notify({ title: "改名失败", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
-    }
+    cx.spawn(async (cx) => {
+      try {
+        const out = await exec(this.walletBin(), ["rename-account", "--id", id, "--label", label], { timeout: 10000 });
+        const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
+        if (res.ok === false) throw new Error(res.error || "改名失败");
+        notify({ title: "额度账本", body: res.message || "已更新昵称" });
+        await this._doRefresh(cx, false);
+      } catch (e) {
+        notify({ title: "改名失败", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
+      }
+    });
   }
 
-  async deleteAcc(cx, id) {
+  saveExpiry(cx, clear = false) {
+    const id = this.editExpAccId;
+    const val = clear ? "" : (this.expIn.value() || "").trim();
+    if (!id) return;
+    this.editExpAccId = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const out = await exec(this.walletBin(), ["set-expiry", "--id", id, "--date", val], { timeout: 10000 });
+        const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
+        if (res.ok === false) throw new Error(res.error || "设置到期日失败");
+        notify({ title: "额度账本", body: res.message || "已更新会员到期日" });
+        await this._doRefresh(cx, false);
+      } catch (e) {
+        notify({ title: "设置到期日失败", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
+      }
+    });
+  }
+
+  deleteAcc(cx, id) {
     this.confirmDelAcc = null;
     cx.notify();
-    try {
-      const out = await exec(this.walletBin(), ["delete-account", "--id", id], { timeout: 10000 });
-      const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
-      if (res.ok === false) throw new Error(res.error || "删除失败");
-      notify({ title: "额度账本", body: res.message || "已移除账号记录" });
-      await this.refresh(cx, false);
-    } catch (e) {
-      notify({ title: "删除失败", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
-    }
+    cx.spawn(async (cx) => {
+      try {
+        const out = await exec(this.walletBin(), ["delete-account", "--id", id], { timeout: 10000 });
+        const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
+        if (res.ok === false) throw new Error(res.error || "删除失败");
+        notify({ title: "额度账本", body: res.message || "已移除账号记录" });
+        await this._doRefresh(cx, false);
+      } catch (e) {
+        notify({ title: "删除失败", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
+      }
+    });
   }
 
-  async runSwitch(cx, provider) {
+  runSwitch(cx, provider) {
     this.confirmSwitch = null;
     cx.notify();
-    try {
-      const out = await exec(this.walletBin(), ["switch", "--provider", provider], { timeout: 10000 });
-      const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
-      if (res.ok === false) throw new Error(res.error || "启动登录失败");
-      notify({ title: "官方账号切换", body: res.message || "已拉起官方登录流程" });
-    } catch (e) {
-      notify({ title: "启动登录失败", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
-    }
+    cx.spawn(async () => {
+      try {
+        const out = await exec(this.walletBin(), ["switch", "--provider", provider], { timeout: 10000 });
+        const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
+        if (res.ok === false) throw new Error(res.error || "启动登录失败");
+        notify({ title: "官方账号切换", body: res.message || "已拉起官方登录流程" });
+      } catch (e) {
+        notify({ title: "启动登录失败", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
+      }
+    });
   }
 
-  async runRestart(cx) {
+  runRestart(cx) {
     this.confirmRestart = false;
     this.restarting = true;
     cx.notify();
-    try {
-      const out = await exec(this.walletBin(), ["restart-sessions", "--provider", "gemini"], { timeout: 30000 });
-      const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
-      if (res.ok === false) throw new Error(res.error || "重连会话失败");
-      notify({ title: "会话已重连新号", body: res.message || "已完成重连" });
-    } catch (e) {
-      notify({ title: "重连失败", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
-    } finally {
-      this.restarting = false;
-      cx.notify();
-    }
+    cx.spawn(async (cx) => {
+      try {
+        const out = await exec(this.walletBin(), ["restart-sessions", "--provider", "gemini"], { timeout: 30000 });
+        const res = JSON.parse((typeof out === "string" ? out : out?.stdout) || "{}");
+        if (res.ok === false) throw new Error(res.error || "重连会话失败");
+        notify({ title: "会话已重连新号", body: res.message || "已完成重连" });
+      } catch (e) {
+        notify({ title: "重连失败", body: String(e?.message ?? e).slice(0, 120), level: "warning" });
+      } finally {
+        this.restarting = false;
+        cx.notify();
+      }
+    });
   }
 
   renderBtn(pal, id, label, tone, onClick) {
@@ -220,9 +255,13 @@ export default class HualunWallet extends View {
             .text_size(11.5).text_color(pal.headSub).child(this.loading ? "正在读取订阅额度…" : "暂无账号记录，聊一句后点右上角刷新即可自动入账")))
           .children(accounts.map((a, i) => {
             const isEditing = this.editAccId === a.id;
+            const isEditingExp = this.editExpAccId === a.id;
             const provTag = a.provider === "claude" ? "Claude" : (a.provider === "gemini" ? "Gemini" : a.provider);
+            const expRed = a.expiryStatus === "expired" || a.expiryStatus === "urgent";
+            const expWarn = a.expiryStatus === "soon";
+            const cardBorder = expRed ? "#e5534b" : (a.canSwitchBack ? "#5cb85c" : ((a.switchBackLevel === "partial" || expWarn) ? "#e6a23c" : (a.active ? pal.primary : pal.borderSoft)));
             return v_flex().id(`wal-acc-${i}`).w_full().p(10).gap(6).rounded(5)
-              .bg(pal.msgBg).border_1().border_color(a.canSwitchBack ? "#5cb85c" : (a.active ? pal.primary : pal.borderSoft))
+              .bg(pal.msgBg).border_1().border_color(cardBorder)
               .child(h_flex().gap(6).items_center()
                 .child(div().px(5).py(1).rounded(3).bg(a.active ? "#e6f9ec" : pal.secTop).border_1()
                   .border_color(a.active ? "#8fd19e" : pal.borderSoft)
@@ -236,10 +275,22 @@ export default class HualunWallet extends View {
                   .child(this.renderBtn(pal, `wal-rn-ok-${i}`, "保存", "green", (_e, cx) => this.saveRename(cx)))
                   .child(this.renderBtn(pal, `wal-rn-no-${i}`, "取消", "normal", (_e, cx) => { this.editAccId = null; cx.notify(); }))))
                 .when(a.canSwitchBack, (t) => t.child(div().px(6).py(1).rounded(3).bg("#e6f9ec").border_1().border_color("#5cb85c")
-                  .text_size(10.5).font_bold().text_color("#1f7a34").child("✅ 已满血重置，可切回")))
+                  .text_size(10.5).font_bold().text_color("#1f7a34").child(a.switchBackLabel || "✅ 已满血重置，可切回")))
+                .when(!a.canSwitchBack && a.switchBackLevel === "partial" && Boolean(a.switchBackLabel), (t) => t.child(div().px(6).py(1).rounded(3).bg("#fff8e6").border_1().border_color("#e6a23c")
+                  .text_size(10.5).font_bold().text_color("#a85d00").child(a.switchBackLabel)))
+                .when(Boolean(a.expiryBadge), (t) => t.child(div().px(6).py(1).rounded(3)
+                  .bg(expRed ? "#fff1f0" : "#fff8e6").border_1().border_color(expRed ? "#e5534b" : "#e6a23c")
+                  .text_size(10.5).font_bold().text_color(expRed ? "#cf1322" : "#a85d00").child(a.expiryBadge)))
                 .child(div().flex_1())
                 .when(Boolean(a.updatedStr), (t) => t.child(div().text_size(10.5).text_color(pal.headSub).child(`同步 ${a.updatedStr}`)))
+                .when(!isEditingExp, (t) => t.child(this.renderBtn(pal, `wal-exp-${i}`, "📅 到期日", "normal", (_e, cx) => {
+                  this.editAccId = null;
+                  this.editExpAccId = a.id;
+                  this.expIn.set_value(a.expiresAt || "");
+                  cx.notify();
+                })))
                 .when(!isEditing, (t) => t.child(this.renderBtn(pal, `wal-rn-${i}`, "✎ 改名", "normal", (_e, cx) => {
+                  this.editExpAccId = null;
                   this.editAccId = a.id;
                   this.renameIn.set_value(a.label);
                   cx.notify();
@@ -249,7 +300,17 @@ export default class HualunWallet extends View {
                   cx.notify();
                 })))
               .child(this.renderMeter(pal, "5 小时", a.fiveHourPct, a.fiveHourCountdown, a.fiveHourReady))
-              .child(this.renderMeter(pal, "本 周", a.weeklyPct, a.weeklyCountdown, a.weeklyReady));
+              .child(this.renderMeter(pal, "本 周", a.weeklyPct, a.weeklyCountdown, a.weeklyReady))
+              .when(isEditingExp, (el) => el.child(h_flex().gap(6).items_center().pt(2)
+                .child(div().w(44).text_size(11).text_color(pal.headSub).child("会 员"))
+                .child(div().w(180).h(22).px(6).flex().items_center().rounded(3).bg(pal.msgBg).border_1().border_color(pal.primary)
+                  .child(Input.new(this.expIn).w_full().text_size(11.5).text_color(pal.text)))
+                .child(this.renderBtn(pal, `wal-exp-ok-${i}`, "保存", "green", (_e, cx) => this.saveExpiry(cx, false)))
+                .when(Boolean(a.expiresAt), (c) => c.child(this.renderBtn(pal, `wal-exp-clr-${i}`, "清空", "danger", (_e, cx) => this.saveExpiry(cx, true))))
+                .child(this.renderBtn(pal, `wal-exp-no-${i}`, "取消", "normal", (_e, cx) => { this.editExpAccId = null; cx.notify(); }))))
+              .when(!isEditingExp && Boolean(a.expiresAt), (el) => el.child(h_flex().gap(8).items_center()
+                .child(div().w(44).text_size(11).text_color(pal.headSub).child("会 员"))
+                .child(div().text_size(11).font_semibold().text_color(expRed ? "#cf1322" : (expWarn ? "#a85d00" : pal.text)).child(a.expiryText || a.expiresAt))));
           })))
         // Section 2: API Wallets (DeepSeek live balance)
         .child(v_flex().gap(6)

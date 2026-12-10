@@ -57,7 +57,7 @@ export default class HualunBg extends View {
     return `${home()}/.local/bin/herdr-bg`;
   }
 
-  async refresh(cx) {
+  async _doRefresh(cx) {
     this.loading = true;
     this.error = "";
     cx.notify();
@@ -78,7 +78,13 @@ export default class HualunBg extends View {
     }
   }
 
-  async runControl(cx, action, item) {
+  refresh(cx) {
+    cx.spawn(async (cx) => {
+      await this._doRefresh(cx);
+    });
+  }
+
+  runControl(cx, action, item) {
     const ctrl = item?.control;
     if (!ctrl) return;
     this.busyId = item.id;
@@ -99,25 +105,27 @@ export default class HualunBg extends View {
       args = ["stop", "--kind", "pid", "--pid", String(ctrl.pid)];
     }
 
-    try {
-      const out = await exec(this.bgBin(), args, { timeout: 15000 });
-      const text = typeof out === "string" ? out : (out?.stdout ?? "");
-      let msg = `已${ACT_TEXT[action] || action}「${item.name}」`;
+    cx.spawn(async (cx) => {
       try {
-        const res = JSON.parse(text || "{}");
-        if (res.message) msg = res.message;
-        if (res.ok === false && res.error) throw new Error(res.error);
-      } catch (pe) {
-        if (pe instanceof Error && pe.message && !pe.message.includes("JSON")) throw pe;
+        const out = await exec(this.bgBin(), args, { timeout: 15000 });
+        const text = typeof out === "string" ? out : (out?.stdout ?? "");
+        let msg = `已${ACT_TEXT[action] || action}「${item.name}」`;
+        try {
+          const res = JSON.parse(text || "{}");
+          if (res.message) msg = res.message;
+          if (res.ok === false && res.error) throw new Error(res.error);
+        } catch (pe) {
+          if (pe instanceof Error && pe.message && !pe.message.includes("JSON")) throw pe;
+        }
+        notify({ title: "后台管家", body: msg });
+        await this._doRefresh(cx);
+      } catch (e) {
+        notify({ title: "后台管家操作失败", body: String(e?.message ?? e).slice(0, 140), level: "warning" });
+      } finally {
+        this.busyId = null;
+        cx.notify();
       }
-      notify({ title: "后台管家", body: msg });
-      await this.refresh(cx);
-    } catch (e) {
-      notify({ title: "后台管家操作失败", body: String(e?.message ?? e).slice(0, 140), level: "warning" });
-    } finally {
-      this.busyId = null;
-      cx.notify();
-    }
+    });
   }
 
   matchFilter(item) {

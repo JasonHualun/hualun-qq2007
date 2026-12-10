@@ -474,13 +474,14 @@ function parseKeyMenu(lines) {
 }
 
 function parseMenu(lines) {
-  const km = parseKeyMenu(lines);
+  const cleanLines = lines.map((l) => String(l ?? "").replace(/^\s*[│┃]\s?/, "").replace(/\s*[│┃]\s*$/, ""));
+  const km = parseKeyMenu(cleanLines);
   if (km) return km;
   const items = [];
   let cur = 0;
   let menuStart = -1;
-  for (let i = 0; i < lines.length; i++) {
-    const m = /^\s*([❯>›▶]\s*)?(\d)[.)]\s+(.+?)\s*$/.exec(lines[i]);
+  for (let i = 0; i < cleanLines.length; i++) {
+    const m = /^\s*([❯>›▶]\s*)?(\d)[.)]\s+(.+?)\s*$/.exec(cleanLines[i]);
     if (!m) continue;
     const n = Number(m[2]);
     if (n === 1) { items.length = 0; menuStart = i; cur = 0; }
@@ -492,22 +493,30 @@ function parseMenu(lines) {
   if (items.length >= 2) return cur > 0 ? { items, cur, menuStart } : { items: [], cur: 0, menuStart: -1 };
   // 没编号的菜单（如 Gemini/反重力、Claude 的「信任这个文件夹吗」）：认底部「↑/↓ Navigate」或「Enter to confirm」提示上方那一串选项，
   // 有光标的一行以 > ❯ › ▶ 开头，其余缩进对齐。
-  const hint = lines.findLastIndex((l) => /↑\s*\/\s*↓|up\/down|navigate|enter to (confirm|select)/i.test(l));
+  const hint = cleanLines.findLastIndex((l) => /↑\s*\/\s*↓|up\/down|navigate|enter to (confirm|select)/i.test(l));
   if (hint < 0) return { items: [], cur: 0, menuStart: -1 };
   let end = hint - 1;
-  while (end >= 0 && !lines[end].trim()) end--;
+  while (end >= 0 && !cleanLines[end].trim()) end--;
   let start = end;
-  while (start >= 0 && lines[start].trim() && /^\s*([❯>›▶●]\s+)?\S/.test(lines[start]) && /^\s{2,}\S|^\s*[❯>›▶●]\s+\S/.test(lines[start])) start--;
+  while (start >= 0 && cleanLines[start].trim() && /^\s*([❯>›▶●]\s+)?\S/.test(cleanLines[start]) && /^\s{2,}\S|^\s*[❯>›▶●]\s+\S/.test(cleanLines[start])) start--;
   start++;
   const flat = [];
   let fcur = 0;
   for (let i = start; i <= end; i++) {
-    const m = /^\s*([❯>›▶●]\s+)?(.+?)\s*$/.exec(lines[i]);
+    const m = /^\s*([❯>›▶●]\s+)?(.+?)\s*$/.exec(cleanLines[i]);
     flat.push({ n: flat.length + 1, label: m[2] });
     if (m[1]) fcur = flat.length;
   }
   if (flat.length >= 2 && flat.length <= 9 && fcur) return { items: flat, cur: fcur, menuStart: start };
   return { items: [], cur: 0, menuStart: -1 };
+}
+
+function detectNoOscState(lines) {
+  if (parseMenu(lines).items.length >= 2) return "blocked";
+  const tail = lines.filter((l) => String(l ?? "").trim()).slice(-14).join("\n");
+  if (/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✶✷✸✹✺✻✼✽✢✣✤✥✦✧⣾⣽⣻⢿⡿⣟⣯⣷]\s+\S/.test(tail)) return "working";
+  if (/\bwaiting for model\b|\besc to (?:cancel|interrupt)\b|\b(?:thinking|working|running|generating)(?:…|\.{2,3})\s*\(/i.test(tail)) return "working";
+  return "idle";
 }
 
 // hc 报错翻成人话（原文是英文 JSON，不糊给用户看）。
@@ -2323,7 +2332,8 @@ export default class Agents extends View {
       try {
         const g = JSON.parse((await exec("hc", ["get", c.addr, "--json"])).stdout);
         const st = String(g.status?.state ?? g.status ?? "").toLowerCase();
-        if (st !== "blocked") return notify({ title: "它已经不在等你拍板了，这次没按键" });
+        const isNoOsc = ["codebuddy", "doubao"].includes(cliKindOf(g.argv) || g.labels?.["qq.agent"]);
+        if (st !== "blocked" && !isNoOsc) return notify({ title: "它已经不在等你拍板了，这次没按键" });
         const r = await exec("hc", ["read", c.addr], { timeout: 5000 });
         const now = parseMenu((r.stdout ?? "").split("\n").slice(-50));
         const hit = now.items.find((x) => x.n === n);
@@ -3038,15 +3048,58 @@ export default class Agents extends View {
         if (!loc) continue;
         const ts = Number(k.labels?.["qq.at"]) || k.created_ms || 0;
         const _disp = _ck === "doubao" ? "豆包" : "CodeBuddy";
+        const _pollSt = this.pollState?.get(p.terminal) || "idle";
+        const _since = (_pollSt === "done" && this.pollDoneAt?.get(p.terminal)) || ts || null;
         list.push({
           address: p.terminal, pane: p.pane, space: loc.sp.id, space_name: loc.sp.name,
           tab: p.tab, tab_index: loc.ti, tab_name: loc.tb.name || "",
-          status: "idle", since: ts || null, app: _ck,
+          status: _pollSt, since: _since, app: _ck,
           program: { ...(p.program || {}), key: _ck, name: _disp, icon: _ck === "doubao" ? DB_ICON : CB_ICON, tint: false, agent: true, shell: false },
           title: p.title || _disp, pane_name: p.name ?? null,
           seq: ts, pinned: Boolean(k.pinned), focused: Boolean(p.focused),
         });
         _seenAddr.add(p.terminal);
+      }
+      // CodeBuddy / 豆包 不发 OSC 7501，每 3 秒轻扫它们的屏幕末尾：识别 blocked（弹窗）/ working（干活中）/ done（刚干完）/ idle，
+      // 同步写入 shared("hualun.noOscStatus")，让聊天窗也自动具备排队、插队发与停止打断能力。
+      const _noOscAddrs = list.filter((a) => a.app === "codebuddy" || a.app === "doubao").map((a) => a.address);
+      if (_noOscAddrs.length && !this.pollNoOscBusy && Date.now() - (this.pollNoOscAt ?? 0) > 3000) {
+        this.pollNoOscBusy = true;
+        this.pollNoOscAt = Date.now();
+        cx.spawn(async (cx) => {
+          const prevMap = this.pollState ?? new Map();
+          this.pollDoneAt ??= new Map();
+          const nextMap = new Map();
+          for (const addr of _noOscAddrs) {
+            try {
+              const r = await exec("hc", ["read", addr], { timeout: 4000 });
+              const lines = (r.stdout ?? "").split("\n").slice(-45);
+              const raw = detectNoOscState(lines);
+              const prevSt = prevMap.get(addr) || "idle";
+              if (raw === "idle" && prevSt === "working") {
+                nextMap.set(addr, "done");
+                this.pollDoneAt.set(addr, Date.now());
+              } else if (raw === "idle" && prevSt === "done") {
+                nextMap.set(addr, "done");
+              } else {
+                nextMap.set(addr, raw);
+              }
+            } catch {
+              nextMap.set(addr, prevMap.get(addr) || "idle");
+            }
+          }
+          const prevKey = JSON.stringify([...prevMap.entries()].sort());
+          const nextKey = JSON.stringify([...nextMap.entries()].sort());
+          this.pollState = nextMap;
+          this.pollNoOscBusy = false;
+          if (prevKey !== nextKey) {
+            setShared("hualun.noOscStatus", Object.fromEntries(nextMap));
+            cx.notify();
+          }
+        });
+      } else if (!_noOscAddrs.length && this.pollState?.size) {
+        this.pollState = new Map();
+        setShared("hualun.noOscStatus", {});
       }
     }
     this.alert(this.alertList(list));
@@ -3094,7 +3147,8 @@ export default class Agents extends View {
     const blockedCands = (() => {
       const seen = new Set(), out = [];
       const push = (a) => { if (a && a.address && !seen.has(a.address)) { seen.add(a.address); out.push(a); } };
-      // error（额度用完、掉登录这类）也当「在等你」：它就是卡在那儿等人处理
+      // error（额度用完、掉登录这类）也当「在等你」：它就是卡在那儿等人处理；同时也包含 CodeBuddy/豆包 屏幕扫出的 blocked
+      for (const a of list) if (a.status === "blocked" || a.status === "error") push(a);
       for (const a of agents()) if (a.status === "blocked" || a.status === "error") push(a);
       for (const k of all) {
         if (k.state !== "live" || (kidStatus(k, this.listed) !== "blocked" && !hcWaits(k.address))) continue;

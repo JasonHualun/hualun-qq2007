@@ -40,6 +40,7 @@ export default class Quota extends View {
     Object.defineProperty(this, "dir", { get: () => `${DATA}` });
     this.data = null;
     this.gemini = null;
+    this.expiring = [];
     this.gemBusy = false;
     this.lastAddr = null;
     this.installed = null;   // null = 还没读到 models.json，先当全装了
@@ -90,9 +91,46 @@ export default class Quota extends View {
         const g = gtext ? JSON.parse(gtext) : null;
         if (g?.windows?.length) this.gemini = g;
       } catch {}
+      const ltext = await dread(`quota-accounts.json`).catch(() => "");
+      try { this.checkExpiryAlerts(ltext ? JSON.parse(ltext) : null); } catch {}
       this.warn();
       cx.notify();
     });
+  }
+
+  checkExpiryAlerts(ledger) {
+    const accs = Array.isArray(ledger?.accounts) ? ledger.accounts : [];
+    const nowBj = new Date(Date.now() + 8 * 3600000);
+    const todayIso = nowBj.toISOString().slice(0, 10);
+    const todayUtc = Date.parse(`${todayIso}T00:00:00Z`);
+    const soon = [];
+    for (const a of accs) {
+      const s = String(a?.expiresAt || "").trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) continue;
+      const expUtc = Date.parse(`${s}T00:00:00Z`);
+      if (Number.isNaN(expUtc)) continue;
+      const days = Math.round((expUtc - todayUtc) / 86400000);
+      if (days <= 7) {
+        const name = a.label || a.id || "订阅账号";
+        const desc = days < 0 ? `${name} 已过期 ${-days} 天（${s}）` : (days === 0 ? `${name} 今天到期（${s}）` : `${name} 剩 ${days} 天到期（${s}）`);
+        soon.push({ name, expiresAt: s, days, desc });
+      }
+    }
+    soon.sort((a, b) => a.days - b.days);
+    this.expiring = soon;
+    if (soon.length > 0) {
+      const key = `${todayIso}:${soon.map((x) => `${x.name}=${x.expiresAt}`).join(",")}`;
+      let prev = "";
+      try { prev = localStorage.getItem("wallet_exp_notified") || ""; } catch {}
+      if (prev !== key) {
+        try { localStorage.setItem("wallet_exp_notified", key); } catch {}
+        notify({
+          title: "会员到期提醒",
+          body: soon.map((x) => x.desc).join("；"),
+          level: "warning",
+        });
+      }
+    }
   }
 
   has(p) { return this.installed ? this.installed[p] : true; }
@@ -235,16 +273,25 @@ export default class Quota extends View {
       // 聊天窗正在看的那个对话的上下文占比（Claude、Gemini 都有）
       .when(shared("hualun.ctxPct") != null, (el) => el.child(div().w(1).h(12).bg(t.border)).child(this.ctxItem(t)))
       .child(div().w(1).h(12).bg(t.border))
-      .child(div().id("q-wallet").px(6).h(18).flex().items_center().rounded(4).cursor_pointer()
-        .text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip("打开「💰 额度账本」：看 Claude/Gemini 多账号切号倒计时、DeepSeek 余额、CodeBuddy/豆包积分")
-        .on_click(() => {
-          const prev = shared("hualun.hubOverlayId");
-          if (prev) closeOverlay(prev);
-          const id = openOverlay({ mod: "hualun-wallet", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84 });
-          setShared("hualun.hubOverlayId", id);
-        })
-        .child("💰 账本"))
+      .child((() => {
+        const exp = this.expiring || [];
+        const hasExp = exp.length > 0;
+        const hasUrgent = exp.some((x) => x.days <= 0);
+        const tip = hasExp
+          ? `会员到期提醒：${exp.map((x) => x.desc).join("；")}（点击打开「💰 额度账本」）`
+          : "打开「💰 额度账本」：看 Claude/Gemini 多账号切号倒计时、会员到期提醒、DeepSeek 余额、CodeBuddy/豆包积分";
+        return div().id("q-wallet").px(6).h(18).flex().items_center().rounded(4).cursor_pointer()
+          .text_size(11).text_color(hasUrgent ? (t.blocked ?? "#e5534b") : (hasExp ? "#d69d2c" : t.muted))
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip(tip)
+          .on_click(() => {
+            const prev = shared("hualun.hubOverlayId");
+            if (prev) closeOverlay(prev);
+            const id = openOverlay({ mod: "hualun-wallet", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84 });
+            setShared("hualun.hubOverlayId", id);
+          })
+          .child(hasExp ? `💰 账本 ⏰${exp.length}` : "💰 账本");
+      })())
       .child(div().flex_1());
   }
 }

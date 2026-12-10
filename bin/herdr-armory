@@ -445,7 +445,7 @@ def scan_mcps(include_workbuddy: bool = False) -> list:
     if gd.is_dir():
         for item in sorted(gd.iterdir()):
             if item.is_dir() and not item.name.startswith("."):
-                add_mcp(item.name, "Gemini", False, "Antigravity MCP")
+                add_mcp(item.name, "Gemini", True, "Antigravity MCP")
 
     # 3. Codex (~/.codex/config.toml)
     codex_cfg = HOME / ".codex" / "config.toml"
@@ -801,6 +801,28 @@ def do_mcp_delete(name: str, agent_name: str):
         new_txt = txt[:blk_m.start(2)] + new_blk + txt[blk_m.end(2):]
         hp.write_text(new_txt, encoding="utf-8")
         print(json.dumps({"ok": True, "message": f"已从 Hermes 移除 MCP「{name}」（已自动备份）"}, ensure_ascii=False))
+        return
+    elif low == "gemini":
+        if not name or "/" in name or "\\" in name or name in (".", ".."):
+            raise ValueError(f"非法的 MCP 名称：{name}")
+        removed_cli = False
+        agy_bin = shutil.which("agy") or str(HOME / ".local" / "bin" / "agy")
+        if agy_bin and os.path.exists(agy_bin):
+            r = subprocess.run([agy_bin, "mcp", "remove", name], capture_output=True, text=True, timeout=15)
+            if r.returncode == 0:
+                removed_cli = True
+        removed_dir = False
+        gd = (HOME / ".gemini" / "antigravity-cli" / "mcp").resolve()
+        target = (gd / name).resolve()
+        if target.parent == gd and target.exists():
+            rt = subprocess.run(["/usr/bin/trash", str(target)], capture_output=True, text=True, timeout=15)
+            if rt.returncode != 0:
+                raise RuntimeError(rt.stderr.strip() or "移入废纸篓失败")
+            removed_dir = True
+        if not removed_cli and not removed_dir:
+            raise ValueError(f"Gemini 中未找到 MCP：{name}")
+        detail = "（已通过官方命令移除并清理缓存）" if (removed_cli and removed_dir) else ("（已通过官方命令移除）" if removed_cli else "（已将本地缓存目录移入废纸篓）")
+        print(json.dumps({"ok": True, "message": f"已从 Gemini 移除 MCP「{name}」{detail}"}, ensure_ascii=False))
         return
     elif low == "workbuddy":
         cp = HOME / ".workbuddy" / "mcp.json"

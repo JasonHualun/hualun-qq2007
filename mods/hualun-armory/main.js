@@ -43,7 +43,7 @@ export default class HualunArmory extends View {
     return `${home()}/.local/bin/herdr-armory`;
   }
 
-  async refresh(cx) {
+  async _doRefresh(cx) {
     this.loading = true;
     this.error = "";
     cx.notify();
@@ -64,12 +64,18 @@ export default class HualunArmory extends View {
     }
   }
 
+  refresh(cx) {
+    cx.spawn(async (cx) => {
+      await this._doRefresh(cx);
+    });
+  }
+
   insertToChat(text) {
     setShared("hualun.chatInsert", { text, ts: Date.now() });
     closeOverlay(this.overlayId ?? props()?.overlay);
   }
 
-  async runAction(cx, act) {
+  runAction(cx, act) {
     if (!act) return;
     this.busyKey = act.busyKey || act.name;
     this.confirmAct = null;
@@ -89,25 +95,27 @@ export default class HualunArmory extends View {
       args = ["candidate-delete", "--path", act.path];
     }
 
-    try {
-      const out = await exec(this.armoryBin(), ["--include-workbuddy", ...args], { timeout: 20000 });
-      const text = typeof out === "string" ? out : (out?.stdout ?? "");
-      let msg = "操作完成";
+    cx.spawn(async (cx) => {
       try {
-        const res = JSON.parse(text || "{}");
-        if (res.message) msg = res.message;
-        if (res.ok === false && res.error) throw new Error(res.error);
-      } catch (pe) {
-        if (pe instanceof Error && pe.message && !pe.message.includes("JSON")) throw pe;
+        const out = await exec(this.armoryBin(), ["--include-workbuddy", ...args], { timeout: 20000 });
+        const text = typeof out === "string" ? out : (out?.stdout ?? "");
+        let msg = "操作完成";
+        try {
+          const res = JSON.parse(text || "{}");
+          if (res.message) msg = res.message;
+          if (res.ok === false && res.error) throw new Error(res.error);
+        } catch (pe) {
+          if (pe instanceof Error && pe.message && !pe.message.includes("JSON")) throw pe;
+        }
+        notify({ title: "武器库", body: msg });
+        await this._doRefresh(cx);
+      } catch (e) {
+        notify({ title: "武器库操作失败", body: String(e?.message ?? e).slice(0, 150), level: "warning" });
+      } finally {
+        this.busyKey = null;
+        cx.notify();
       }
-      notify({ title: "武器库", body: msg });
-      await this.refresh(cx);
-    } catch (e) {
-      notify({ title: "武器库操作失败", body: String(e?.message ?? e).slice(0, 150), level: "warning" });
-    } finally {
-      this.busyKey = null;
-      cx.notify();
-    }
+    });
   }
 
   renderChip(pal, id, label, active, onClick) {

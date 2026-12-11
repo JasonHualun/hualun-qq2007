@@ -1,10 +1,3 @@
 # 负责人清单：改到哪个文件，就要哪位负责人点头才能合进 main。
-# 默认全部由维护者负责；以后只给 Windows 用的文件，在下面单独写上 Windows 负责人。
+# 默认全部由维护者负责。
 * @JasonHualun
-
-# Windows implementations and their native installation test. Shared entry points stay above.
-/platform/windows/ @RinKokawa
-/mods/hualun-chat/windows.js @RinKokawa
-/mods/hualun-agents/windows.js @RinKokawa
-/bin/herdr_qqmusic_windows.py @RinKokawa
-/tests/windows/ @RinKokawa

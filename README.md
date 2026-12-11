@@ -4,8 +4,6 @@
 
 > 作者：花伦 · 免费公开源码 · **可以二改，禁止商用**（[PolyForm Noncommercial 1.0.0](LICENSE)）
 >
-> Windows 适配由 RinKokawa 协助维护。
->
 > 非官方怀旧项目，与腾讯、QQ、Herdr 无隶属、授权或背书关系。详见 [NOTICE.md](NOTICE.md)。
 
 把 [Herdr](https://herdr.dev) 变成一个 2007 年风格的 QQ：你的每个 AI Agent 都是一个好友，有头像、人设和个性签名，能单聊、拉群、开子对话、互相派活，还能抖动窗口催进度。
@@ -129,6 +127,10 @@ node tests/mecard.test.mjs         # 资料卡火星文、随机、读写
 ```
 
 改版本号时同时改三处：`VERSION`、`CHANGELOG.md`、`mods/hualun-qqbar/help.html` 底部。
+
+## 致谢
+
+感谢 [RinKokawa](https://github.com/RinKokawa) 贡献了早期 Windows 适配与路径解析修复（[#2](https://github.com/JasonHualun/hualun-qq2007/pull/2)、[#4](https://github.com/JasonHualun/hualun-qq2007/pull/4)）。
 
 ## 许可
 

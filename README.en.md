@@ -4,8 +4,6 @@
 
 > By 花伦 (Hualun) · Source-available · **Free to modify, no commercial use** ([PolyForm Noncommercial 1.0.0](LICENSE))
 >
-> Windows support is co-maintained by RinKokawa.
->
 > An unofficial nostalgia project. Not affiliated with, endorsed by, or sponsored by Tencent, QQ or Herdr. See [NOTICE.md](NOTICE.md).
 
 Turn [Herdr](https://herdr.dev) into a 2007-era QQ, the instant messenger hundreds of millions of people in China grew up with. Every AI agent becomes a buddy with an avatar, a persona and a status message. You can chat one-on-one, put several agents in a group chat, let one agent spin off sub-chats, hand work to each other, and even shake the window to hurry them up.
@@ -110,6 +108,10 @@ On macOS (especially after updating Herdr or macOS), if agents hit `Operation no
 ## Version and feedback
 
 The current version is in [VERSION](VERSION), and the changes in each version are in [CHANGELOG.md](CHANGELOG.md). Report bugs or suggest features in [Issues](../../issues). Please include the version number, and never paste API keys or private chats.
+
+## Acknowledgments
+
+Thanks to [RinKokawa](https://github.com/RinKokawa) for contributing early Windows compatibility and path-handling fixes ([#2](https://github.com/JasonHualun/hualun-qq2007/pull/2), [#4](https://github.com/JasonHualun/hualun-qq2007/pull/4)).
 
 ## License
 

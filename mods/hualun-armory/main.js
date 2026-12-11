@@ -14,6 +14,17 @@ const DEFAULT_PAL = {
 
 const gloss = (el, top, bottom, h) => el.relative().bg(bottom).child(div().absolute().top(0).left(0).right(0).h(h / 2).bg(top));
 
+const matchQuery = (q, ...fields) => {
+  const raw = (q || "").trim().toLowerCase();
+  if (!raw) return true;
+  const hay = fields.filter(Boolean).join(" ").toLowerCase();
+  const hayCompact = hay.replace(/\s+/g, "");
+  const qCompact = raw.replace(/\s+/g, "");
+  if (hay.includes(raw) || hayCompact.includes(qCompact)) return true;
+  const tokens = raw.split(/\s+/).flatMap((w) => w.match(/[a-z0-9_-]+|[^a-z0-9_\s-]+/g) || [w]).filter(Boolean);
+  return tokens.length > 1 && tokens.every((t) => hayCompact.includes(t));
+};
+
 const SCOPE_META = {
   all_shared: { label: "全员共享", bg: "#e6f9ec", fg: "#1f7a34", bd: "#8fd19e" },
   partial_shared: { label: "部分共享", bg: "#eef5ff", fg: "#1d5ca8", bd: "#a6c8f0" },
@@ -36,6 +47,8 @@ export default class HualunArmory extends View {
     this.dropHover = false;
     this.data = { updatedAt: "", agents: [], skills: [], candidates: [], mcps: [], tools: [], summary: {} };
     this.searchIn = InputState.new({ placeholder: "搜 Skill / MCP / 工具名…" });
+    this.searchIn.on("change", (_e, cx) => cx.notify());
+    this.searchIn.on("submit", (_e, cx) => cx.notify());
     this.refresh(cx);
   }
 
@@ -143,6 +156,9 @@ export default class HualunArmory extends View {
   }
 
   renderAgentToggle(pal, id, agentName, hasIt, clickable, disabled, onClick) {
+    const tip = clickable
+      ? (hasIt ? `已接入 ${agentName}，点击解除接入（仅断开链接，不删原件）` : `未接入 ${agentName}，点击立即接入`)
+      : (hasIt ? `${agentName} 独有（设为全员共享后可按 Agent 开关）` : `未接入 ${agentName}`);
     return div().id(id).px(6).h(20).flex().items_center().rounded(3)
       .when(clickable, (el) => el.cursor_pointer().hover((s) => s.opacity(0.82)))
       .border_1().border_color(hasIt ? "#8fd19e" : pal.borderSoft)
@@ -150,6 +166,7 @@ export default class HualunArmory extends View {
       .text_size(10.5).font_semibold()
       .text_color(hasIt ? "#1f7a34" : pal.headSub)
       .when(disabled, (el) => el.opacity(0.45))
+      .tooltip(tip)
       .on_click((_e, cx) => { if (clickable && !disabled) onClick(cx); })
       .child(hasIt ? `✓ ${agentName}` : `+ ${agentName}`);
   }
@@ -163,23 +180,23 @@ export default class HualunArmory extends View {
     const skills = (this.data.skills || []).filter((s) => {
       if (this.scopeFilter !== "all" && s.scope !== this.scopeFilter) return false;
       if (this.agentFilter !== "all" && !(s.presentAgents || []).includes(this.agentFilter)) return false;
-      if (q && !s.name.toLowerCase().includes(q) && !(s.title || "").toLowerCase().includes(q) && !(s.desc || "").toLowerCase().includes(q)) return false;
+      if (q && !matchQuery(q, s.name, s.title, s.desc)) return false;
       return true;
     });
 
     const mcps = (this.data.mcps || []).filter((m) => {
-      if (q && !m.name.toLowerCase().includes(q) && !(m.title || "").toLowerCase().includes(q) && !(m.detail || "").toLowerCase().includes(q)) return false;
+      if (q && !matchQuery(q, m.name, m.title, m.detail)) return false;
       return true;
     });
 
     const tools = (this.data.tools || []).filter((t) => {
       if (this.onlyLinkedTools && !t.relatedSkill) return false;
-      if (q && !t.name.toLowerCase().includes(q) && !(t.usage || "").toLowerCase().includes(q) && !(t.relatedSkill || "").toLowerCase().includes(q)) return false;
+      if (q && !matchQuery(q, t.name, t.usage, t.relatedSkill)) return false;
       return true;
     });
 
     const candidates = (this.data.candidates || []).filter((c) => {
-      if (q && !c.title.toLowerCase().includes(q) && !c.name.toLowerCase().includes(q) && !(c.category || "").toLowerCase().includes(q) && !(c.desc || "").toLowerCase().includes(q)) return false;
+      if (q && !matchQuery(q, c.title, c.name, c.category, c.desc)) return false;
       return true;
     });
 
@@ -328,7 +345,20 @@ export default class HualunArmory extends View {
                     const hasIt = (s.presentAgents || []).includes(ag);
                     const clickable = s.inShared;
                     return this.renderAgentToggle(pal, `arm-at-${i}-${ag}`, ag, hasIt, clickable, busy, (cx) => {
-                      this.runAction(cx, { kind: "skill-toggle", name: s.name, agent: ag, enable: !hasIt, busyKey: s.name });
+                      if (hasIt) {
+                        const title = s.title || s.name;
+                        this.confirmAct = {
+                          kind: "skill-toggle",
+                          name: s.name,
+                          agent: ag,
+                          enable: false,
+                          busyKey: s.name,
+                          label: `确认解除 ${ag} 对「${title}」的接入？（仅断开链接，不删原件，随时可点 + ${ag} 恢复）`,
+                        };
+                        cx.notify();
+                      } else {
+                        this.runAction(cx, { kind: "skill-toggle", name: s.name, agent: ag, enable: true, busyKey: s.name });
+                      }
                     });
                   }))))
               .child(this.renderActionBtn(pal, `arm-ins-${i}`, "📎 用这个", "normal", busy, () => {

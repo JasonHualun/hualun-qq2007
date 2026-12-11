@@ -14,6 +14,17 @@ const DEFAULT_PAL = {
 
 const gloss = (el, top, bottom, h) => el.relative().bg(bottom).child(div().absolute().top(0).left(0).right(0).h(h / 2).bg(top));
 
+const matchQuery = (q, ...fields) => {
+  const raw = (q || "").trim().toLowerCase();
+  if (!raw) return true;
+  const hay = fields.filter(Boolean).join(" ").toLowerCase();
+  const hayCompact = hay.replace(/\s+/g, "");
+  const qCompact = raw.replace(/\s+/g, "");
+  if (hay.includes(raw) || hayCompact.includes(qCompact)) return true;
+  const tokens = raw.split(/\s+/).flatMap((w) => w.match(/[a-z0-9_-]+|[^a-z0-9_\s-]+/g) || [w]).filter(Boolean);
+  return tokens.length > 1 && tokens.every((t) => hayCompact.includes(t));
+};
+
 const LAYER_META = {
   global_shared: { label: "共享规则", bg: "#f3edff", fg: "#5b2c83", bd: "#d9c6f7" },
   agent_rules: { label: "Agent规则", bg: "#eef5ff", fg: "#1d5ca8", bd: "#a6c8f0" },
@@ -39,6 +50,8 @@ export default class HualunMemory extends View {
     this.curNewLines = [];
     this.curHasNew = false;
     this.searchIn = InputState.new({ placeholder: "搜好友 / 项目 / 文件名…" });
+    this.searchIn.on("change", (_e, cx) => cx.notify());
+    this.searchIn.on("submit", (_e, cx) => cx.notify());
     this.editorIn = TextareaState.new({ placeholder: "点击左侧任意规则或记忆本即可查看和直接编辑…" });
     this.refresh(cx, true);
   }
@@ -52,7 +65,7 @@ export default class HualunMemory extends View {
     const list = (items || []).filter((it) => {
       if (onlyUnread && !it.hasNew) return false;
       if (layerFilter !== "all" && it.layer !== layerFilter) return false;
-      if (q && !it.title.toLowerCase().includes(q) && !it.group.toLowerCase().includes(q) && !it.path.toLowerCase().includes(q)) return false;
+      if (q && !matchQuery(q, it.title, it.group, it.path)) return false;
       return true;
     });
     if (pinBotId && (layerFilter === "bot_memory" || layerFilter === "all")) {

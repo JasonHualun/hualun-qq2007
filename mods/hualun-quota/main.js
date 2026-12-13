@@ -5,7 +5,7 @@
 // 今日花费：hualun-agents 的 scan.py 汇总进 hualun-desk.json 的 today（按 API 价折算，订阅用户只是参考）。
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { exec, home, readTextFile, watchFolder, theme, notify, run, layout, focused, panes, agents, shared, setShared, openOverlay, closeOverlay } from "herdr";
+import { exec, home, readTextFile, watchFolder, theme, notify, run, layout, focused, panes, agents, shared, setShared } from "herdr";
 // 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
 // DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
 let DATA = `${home()}/.claude/herdr-quota`;
@@ -66,10 +66,12 @@ export default class Quota extends View {
     const f = focused();
     if (f?.terminal) this.lastAddr = f.terminal;
     else if (!this.lastAddr) this.lastAddr = panes().find((p) => p.terminal && p.focused)?.terminal ?? panes().find((p) => p.terminal)?.terminal ?? null;
-    const addr = this.lastAddr;
+    const addr = shared("hualun.group")?.parent || shared("hualun.chatTarget")?.addr || this.lastAddr;
+    if (addr && shared("hualun.codexUsage")?.addr === addr) return "codex";
     if (!addr) return "both";
     const a = agents().find((x) => x.address === addr) ?? panes().find((p) => p.terminal === addr);
     const sig = `${a?.program?.key ?? ""} ${a?.program?.name ?? ""} ${a?.title ?? ""}`.toLowerCase();
+    if (/codex/i.test(a?.program?.key || a?.program?.name || "")) return "codex";
     if (/antigravity|agy|gemini/.test(sig)) return "gemini";
     if (/claude/.test(sig)) return "claude";
     return "both";
@@ -118,6 +120,7 @@ export default class Quota extends View {
     }
     soon.sort((a, b) => a.days - b.days);
     this.expiring = soon;
+    setShared("hualun.walletExpiring", soon);
     if (soon.length > 0) {
       const key = `${todayIso}:${soon.map((x) => `${x.name}=${x.expiresAt}`).join(",")}`;
       let prev = "";
@@ -221,9 +224,9 @@ export default class Quota extends View {
     const t = theme();
     const now = Date.now();
     const provider = this.activeProvider();
-    // 只显示本机装了的；聚焦的是 Codex / 本地模型这类没有额度数据的，就两边都显示（装了的才显示）
-    const showClaude = this.has("claude") && (provider === "claude" || provider === "both" || !this.has("gemini"));
-    const showGemini = this.has("gemini") && (provider === "gemini" || provider === "both" || !this.has("claude"));
+    // Codex 只显示当前会话提供的窗口，不能回退到其他订阅。
+    const showClaude = provider !== "codex" && this.has("claude") && (provider === "claude" || provider === "both" || !this.has("gemini"));
+    const showGemini = provider !== "codex" && this.has("gemini") && (provider === "gemini" || provider === "both" || !this.has("claude"));
     const rl = this.data?.rate_limits;
     const shown = WINDOWS.filter(([k]) => rl?.[k]);
     const age = this.data?.updated ? now - this.data.updated * 1000 : 0;
@@ -233,6 +236,18 @@ export default class Quota extends View {
     let bar = h_flex().size_full().px(14).gap(14).items_center().bg(t.chrome).border_t(1).border_color(t.border)
       .text_size(11.8).text_color(t.muted);
 
+    if (provider === "codex") {
+      const usage = shared("hualun.codexUsage");
+      const addr = shared("hualun.group")?.parent || shared("hualun.chatTarget")?.addr || this.lastAddr;
+      const windows = (usage?.addr === addr ? usage?.windows ?? [] : []).filter(([, w]) => {
+        const reset = resetMs(w.resets_at);
+        return reset == null || reset > now;
+      });
+      bar = bar.child(div().text_color(t.foreground).child("Codex"));
+      bar = windows.length
+        ? bar.children(windows.map(([label, w], i) => this.item(t, label, w, now, `codex-${i}`)))
+        : bar.child(div().text_color(t.dim).child("暂未获取"));
+    }
     if (showClaude) {
       bar = bar.child(div().text_color(t.foreground).child("Claude"));
       if (!shown.length) {
@@ -272,26 +287,6 @@ export default class Quota extends View {
     return bar
       // 聊天窗正在看的那个对话的上下文占比（Claude、Gemini 都有）
       .when(shared("hualun.ctxPct") != null, (el) => el.child(div().w(1).h(12).bg(t.border)).child(this.ctxItem(t)))
-      .child(div().w(1).h(12).bg(t.border))
-      .child((() => {
-        const exp = this.expiring || [];
-        const hasExp = exp.length > 0;
-        const hasUrgent = exp.some((x) => x.days <= 0);
-        const tip = hasExp
-          ? `会员到期提醒：${exp.map((x) => x.desc).join("；")}（点击打开「💰 额度账本」）`
-          : "打开「💰 额度账本」：看 Claude/Gemini 多账号切号倒计时、会员到期提醒、DeepSeek 余额、CodeBuddy/豆包积分";
-        return div().id("q-wallet").px(6).h(18).flex().items_center().rounded(4).cursor_pointer()
-          .text_size(11).text_color(hasUrgent ? (t.blocked ?? "#e5534b") : (hasExp ? "#d69d2c" : t.muted))
-          .hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip(tip)
-          .on_click(() => {
-            const prev = shared("hualun.hubOverlayId");
-            if (prev) closeOverlay(prev);
-            const id = openOverlay({ mod: "hualun-wallet", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84 });
-            setShared("hualun.hubOverlayId", id);
-          })
-          .child(hasExp ? `💰 账本 ⏰${exp.length}` : "💰 账本");
-      })())
       .child(div().flex_1());
   }
 }

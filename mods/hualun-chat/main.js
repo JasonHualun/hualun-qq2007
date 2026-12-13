@@ -5,7 +5,7 @@ import * as win from "./windows.js";
 const { isWin, readWindowsTranscript, winClaudeSession } = win;
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, ScrollHandle, TextView } from "gpui-base";
-import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile, openOverlay } from "herdr";
+import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile, openOverlay, closeOverlay } from "herdr";
 // 正在拖桌宠企鹅：聊天记录暂时不让选字（见 hualun-pet；超过 1 分钟当作松手漏记，恢复）
 const petDragging = () => { const t = Number(shared("hualun.petDrag") || 0); return t > 0 && Date.now() - t < 60000; };
 // 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
@@ -167,7 +167,7 @@ const isCodebuddyOf = (app, g) => /codebuddy|\bcbc\b/.test(app) || [g.foreground
 const isDoubaoOf = (app, g) => /\bdoubao\b/.test(app) || [g.foreground?.argv, g.argv].some((argv) => (argv ?? []).some((x) =>
   /(?:^|[\\/])doubao(?:\.exe|\.cmd)?$/i.test(x) || /@bytedance[\\/]doubao-cli/i.test(x)));
 // 本地模型（ollama run）：终端里没有 /compact，只有 /clear
-const isOllamaOf = (app, g) => /ollama/.test(app)
+const isOllamaOf = (app, g) => /ollama|hualun-dsh/.test(app)
   || (g.argv ?? []).some((x) => /(^|\/)ollama(\s|$)/.test(String(x)))
   || (g.foreground?.argv ?? []).some((x) => /(^|\/)ollama(\s|$)/.test(String(x)));
 // CodeBuddy / 豆包不发 OSC 7501，由 hualun-agents 每 3 秒轻扫屏幕写入 hualun.noOscStatus
@@ -284,7 +284,8 @@ const parseBtwAgy = (screen, q) => {
   }
   return { done: true, text: out.trim() };
 };
-const normMsg =(s) => String(s || "").replace(/\r\n/g, "\n").trim().slice(0, 1800);
+const normMsg = (s) => String(s || "").replace(/\r\n/g, "\n").trim();
+const codexItem = (item) => Boolean(item.codexPid || item.isCodexTarget);
 const meSig = (m) => `${m?.t || ""}\u0000${normMsg(m?.text)}`;
 const findNewStart = (realMe, baseMeCount, baseTail) => {
   if (!baseTail || !baseTail.length) return 0;
@@ -341,11 +342,27 @@ export default class Chat extends View {
     this.playingAudio = null;
     this.audioSeq = 0;
     this.audioPidFile = "/tmp/herdr-hualun-chat-audio.pid";
-    this.groupPlans = [];
+    this.panel = null;
     this.planOpen = false;
     this.cache = new Map(); // addr -> { stamp, title, agentLabel, msgs, activity } 切对话 0 延迟秒显
     this.pendingByAddr = new Map(); // addr -> [{ id, addr, t, text, displayText, pics, baseMeCount, status, error, isAgyTarget }]
     this.pendingSeq = 0;
+    // 仅在本次 Herdr 运行期间保留。插件重载时，发送结果不明的消息不能自动再发。
+    let outbox = [];
+    try { outbox = JSON.parse(sessionStorage.getItem("chat.codexOutbox") || "[]"); } catch {}
+    for (const row of outbox) {
+      const item = { ...row };
+      if (item.status !== "waiting" && item.status !== "failed") {
+        item.status = "failed";
+        item.error = "重新加载后未确认送达，请先核对聊天记录";
+      }
+      const list = this.pendingByAddr.get(item.addr) ?? [];
+      list.push(item);
+      this.pendingByAddr.set(item.addr, list);
+      this.pendingSeq = Math.max(this.pendingSeq, item.id);
+    }
+    this.codexSide = new Set();
+    this.sideRunning = new Set();
     this.btwByAddr = new Map(); // addr -> { q, a, t, status }：/btw 顺便问一句，只临时显示，不进记录
     this.compactingByAddr = new Map(); // addr -> { at }：一键压缩上下文进行中（防连点）
     this.recalledKeys = new Set();
@@ -502,6 +519,13 @@ export default class Chat extends View {
     run("layout.show", { id: "panel" });
   }
 
+  setTaskPanel(key, plan, blocked = false) {
+    const valid = plan?.total >= 2 && plan.done >= 0 && plan.done < plan.total &&
+      !["cancelled", "canceled", "done", "completed", "aborted"].includes(plan.state);
+    if (!valid || this.panel?.key !== key) this.planOpen = false;
+    this.panel = valid ? { key, plan, blocked } : null;
+  }
+
   load(cx, force) {
     const grp = shared("hualun.group");
     if (grp?.parent) return this.loadGroup(cx, grp, force);
@@ -514,6 +538,11 @@ export default class Chat extends View {
     if (switched) {
       const hit = this.cache.get(addr);
       this.shown = addr;
+      this.setTaskPanel(addr, null);
+      this.isCodex = Boolean(hit?.isCodex);
+      this.codexTarget = null;
+      this.codexUsage = null;
+      this.openProgress = new Set();
       if (hit) {
         this.stamp = hit.stamp;
         this.title = hit.title;
@@ -553,9 +582,12 @@ export default class Chat extends View {
         // 接了 API 网关（侧栏插件按 Claude Code 设置认出来的），标网关的名字
         // 发言人和标题先算在局部变量里，等 talk.py 拿回对话标题再一次性换上：
         // 以前先把标题写成兜底的「Gemini (Antigravity)」、0.2 秒后才改回中文，每 3 秒刷新一次就来回跳
-        let nextLabel = isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isPi ? "Pi" : isCodebuddy ? "CodeBuddy" : isDoubao ? "豆包" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
+        const isHarness = app === "hualun-dsh" || (!app && g.labels?.["qq.agent"]==="ollama");
+        let nextLabel = isHarness ? "本地模型 · DeepSeek Harness" : isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isPi ? "Pi" : isCodebuddy ? "CodeBuddy" : isDoubao ? "豆包" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
         this.isAgy = isAgy;
         this.isCodex = isCodex;
+        this.codexTarget = isCodex ? { addr, pid: g.foreground?.pid } : null;
+        this.isHarness = isHarness;
         this.isPi = isPi;
         this.isCodebuddy = isCodebuddy;
         this.isDoubao = isDoubao;
@@ -570,7 +602,10 @@ export default class Chat extends View {
         // 复活出来的对话：会话号写在启动命令里，或侧栏（hualun-agents）贴在终端标签 qq.session 上；交给 talk.py 认准是哪份记录
         const sessArgs = (kind) => [JSON.stringify([g.foreground?.argv ?? [], g.argv ?? []]), g.labels?.["qq.agent"] === kind ? String(g.labels?.["qq.session"] ?? "") : ""];
         let r;
-        if (isAgy) {
+        if (isHarness) {
+          const sid = g.labels?.["qq.agent"] === "ollama" ? g.labels["qq.session"] : "";
+          r = await readTranscript(script,"ollama",sid || "");
+        } else if (isAgy) {
           const pid = String(g.foreground?.pid ?? g.pid ?? "");
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
@@ -598,7 +633,18 @@ export default class Chat extends View {
         } else {
           const sid = g.labels?.["revive.session"] || await winClaudeSession(g);
           if (myReq !== this.reqId) return;
-          if (!sid) { this.agentLabel = nextLabel; this.title = nextTitle; this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "还没有可读取的会话记录。点「聊天记录 / 终端」看看 Claude 是否在等你登录或确认信任目录。"; this.publishFiles(addr, []); return; }
+          if (!sid && !isWin() && (isOllamaOf(app, g) || (g.status?.app && !asleepOf(g)))) {
+            const fallback = await readTranscript(script, "terminal-panel", addr);
+            if (myReq !== this.reqId) return;
+            const plan = JSON.parse(fallback.stdout || "{}").plan;
+            const key = addr + "/" + String(g.foreground?.pid ?? g.pid);
+            if (plan || this.terminalPanelKey !== key) this.setTaskPanel(addr, plan, st === "blocked");
+            this.terminalPanelKey = key;
+            this.shown = addr; this.msgs = []; this.agentLabel = g.status?.app || app; this.title = nextTitle;
+            this.note = "聊天记录请在终端查看。";
+            return;
+          }
+          if (!sid) { this.setTaskPanel(addr, null); this.agentLabel = nextLabel; this.title = nextTitle; this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "还没有可读取的会话记录。点「聊天记录 / 终端」看看 Claude 是否在等你登录或确认信任目录。"; this.publishFiles(addr, []); return; }
           const readClaude = (id) => readTranscript(script, "claude", id);
           r = await readClaude(sid);
           // 复制老记录开的对话（--resume 老会话 --fork-session）：发第一句之前新记录文件还没写出来，先显示老的那份
@@ -612,6 +658,16 @@ export default class Chat extends View {
         if (myReq !== this.reqId) return;
         const data = JSON.parse(r.stdout);
         const { stamp, msgs } = data;
+        if ("plan" in data || data.stamp) this.setTaskPanel(addr, data.plan, st === "blocked");
+        this.codexUsage = isCodex ? { addr, windows: data.windows ?? [] } : null;
+        if (isCodex && !this.sideRunning.has(addr) && !data.noread) {
+          if (data.sideOpen) this.codexSide.add(addr);
+          else this.codexSide.delete(addr);
+        }
+        if (isCodex && g.foreground?.pid && !data.noread) {
+          this.syncCodexQuestion(addr, g.foreground.pid, nextTitle, data);
+        }
+        if (isCodex && typeof data.ctx !== "number") this.codexCtx?.delete(addr);
         this.activity = data.activity || "思考回复";
         // Codex 没有状态栏钩子，上下文占比由 talk.py 从它的会话记录里算出来
         if (typeof data.ctx === "number") (this.codexCtx ??= new Map()).set(addr, data.ctx);
@@ -641,7 +697,7 @@ export default class Chat extends View {
             : (msgs.length ? "" : "还没有聊天记录。");
           this.publishFiles(addr, msgs);
           this.autoOpenDoc(addr, msgs, switched);
-          this.cache.set(addr, { stamp, title: this.title, agentLabel: this.agentLabel, isAgy: this.isAgy, msgs, activity: this.activity });
+          this.cache.set(addr, { stamp, title: this.title, agentLabel: this.agentLabel, isAgy: this.isAgy, isCodex, msgs, activity: this.activity });
           if (stick && (grew || force) && (msgs.length || (this.pendingByAddr.get(addr) || []).length)) {
             this.pinBottom(cx);
           }
@@ -667,6 +723,8 @@ export default class Chat extends View {
     if (switched) {
       const hit = this.cache.get(key);
       this.shown = key;
+      this.codexUsage = null;
+      this.setTaskPanel(key, null);
       this.title = grp.name || "QQ 群聊";
       this.agentLabel = `${grp.members?.length ?? 0} 人群聊`;
       if (hit) {
@@ -704,6 +762,8 @@ export default class Chat extends View {
             const isCodex = /codex/.test(app) || (g.argv ?? []).some((x) => x === "codex");
             const isPi = isPiOf(app, g);
             const isCodebuddy = isCodebuddyOf(app, g);
+            const isDoubao = isDoubaoOf(app, g);
+            const isHarness = app === "hualun-dsh" || g.labels?.["qq.agent"] === "ollama";
             const displayName = (!m.isParent && g.labels?.["qq.nick"]) ? g.labels["qq.nick"] : m.name;
             if (!detectedMode && g.labels?.["qq.mode"]) detectedMode = g.labels["qq.mode"];
             if (busyOf(g)) typing.push(displayName);
@@ -711,10 +771,15 @@ export default class Chat extends View {
               addr: m.addr,
               name: displayName,
               isParent: m.isParent,
+              blocked: st === "blocked",
               isAgy,
               isCodex,
+              codexHint: isCodex && g.labels?.["qq.agent"] === "codex" ? g.labels["qq.session"] : "",
               isPi,
               isCodebuddy,
+              isDoubao, isHarness,
+              doubaoHint: isDoubao && g.labels?.["qq.agent"] === "doubao" ? g.labels["qq.session"] : "",
+              harnessHint: isHarness && g.labels?.["qq.agent"] === "ollama" ? g.labels["qq.session"] : "",
               sid: g.labels?.["revive.session"] || "",
               // 不传整条人设命令（可能很长）；只把 Pi / CodeBuddy 的会话定位参数交给读取器。
               piArgs: isPi ? [g.foreground?.argv, g.argv].map((argv) => {
@@ -737,13 +802,7 @@ export default class Chat extends View {
         }
         if (myReq !== this.reqId) return;
         this.groupMode = detectedMode;
-        // 顺手读取群主的任务清单（来自 hualun-agents/bin/scan.py 写的 hualun-desk.json）显示在群顶部「📌 群任务清单」
-        try {
-          const dtxt = await dread(`hualun-desk.json`).catch(() => "");
-          const desk = dtxt ? JSON.parse(dtxt) : null;
-          const sess = (desk?.sessions ?? []).find((x) => x.terminal === grp.parent);
-          this.groupPlans = sess?.plans ?? [];
-        } catch { this.groupPlans = []; }
+        // 群聊只采用群主的计划，成员自己的进度留在各自的聊天窗。
         this.groupMembers = enriched;
         this.groupMembersFor = grp.parent;   // 记下这份成员表是哪个群的，切群后旧表不能拿来发消息
         this.working = typing.length > 0;
@@ -756,6 +815,15 @@ export default class Chat extends View {
         if (myReq !== this.reqId) return;
         const data = JSON.parse(r.stdout);
         const { stamp, msgs } = data;
+        this.setTaskPanel(key, data.hostPlan, enriched.some((m) => m.isParent && m.blocked));
+        const host = enriched.find((m) => m.isParent && m.isCodex);
+        if (host) {
+          const usage = data.hostCodex;
+          this.codexUsage = { addr: grp.parent, windows: usage?.windows ?? [] };
+          if (typeof usage?.ctx === "number") (this.codexCtx ??= new Map()).set(grp.parent, usage.ctx);
+          else this.codexCtx?.delete(grp.parent);
+          if (usage && Number(host.pid)) this.syncCodexQuestion(grp.parent, Number(host.pid), host.name, usage);
+        }
         const reconciled = this.reconcilePending(key, msgs);
         if (!force && !switched && !reconciled && stamp === this.stamp && key === this.shown) return;
         const grew = msgs.length !== this.msgs.length || switched || reconciled;
@@ -866,13 +934,25 @@ export default class Chat extends View {
 
   // 拖进聊天窗的文件：图片、视频跟粘贴的图一样排进待发栏（视频取第一帧当缩略图），发出去附原路径
   dropFiles(cx, paths) {
+    const all = (paths ?? []).map((x) => String(x || "").trim()).filter(Boolean);
+    if (!all.length) return;
     const IMG = /\.(png|jpe?g|gif|webp|heic|heif|bmp|tiff?)$/i, VID = /\.(mp4|mov|m4v|avi|mkv|webm)$/i;
-    const files = (paths ?? []).filter((x) => IMG.test(x) || VID.test(x));
-    if (!files.length) return notify({ title: "只能拖图片或视频进来", level: "warning" });
+    const media = all.filter((x) => IMG.test(x) || VID.test(x));
+    const others = all.filter((x) => !IMG.test(x) && !VID.test(x));
+    if (others.length) {
+      const cur = this.input.value() || "";
+      const sep = !cur || /[\s\n]$/.test(cur) ? "" : " ";
+      const joined = others.length === 1 ? `${others[0]} ` : `${others.join("\n")}\n`;
+      this.input.set_value(cur + sep + joined);
+      this.saveDraft();
+      this.input.focus();
+      cx.notify();
+    }
+    if (!media.length) return;
     const dir = `${home()}/.config/herdr-app/mods/hualun-chat/paste`;
     cx.spawn(async (cx) => {
       await mkDir(dir);
-      for (const src of files) {
+      for (const src of media) {
         const name = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`;
         const isVid = VID.test(src);
         if (isVid) await videoThumb(src, `${dir}/${name}`);
@@ -1106,6 +1186,35 @@ export default class Chat extends View {
   }
 
   // 严格按会话隔离去重：结合尾部指纹对齐（兼容 30 轮满窗滑动），仅在真实历史新增用户消息中一对一消退乐观条目。
+  // 空快照、临时状态变化和其他对话都不能撤掉仍未回答的问题。
+  syncCodexQuestion(addr, pid, title, data) {
+    const cards = shared("hualun.codexQuestions") ?? {};
+    const previous = cards[addr];
+    const question = data.question;
+    if (!question && (!previous || previous.id !== data.resolvedQuestion)) return;
+    const card = question ? { ...question, addr, pid, name: title || "Codex" } : null;
+    if (JSON.stringify(previous) === JSON.stringify(card)) return;
+    const next = { ...cards };
+    if (card) next[addr] = card;
+    else delete next[addr];
+    setShared("hualun.codexQuestions", next);
+  }
+
+  saveCodexOutbox() {
+    const rows = [];
+    for (const list of this.pendingByAddr.values()) {
+      for (const item of list) {
+        if (!codexItem(item)) continue;
+        const { errRaw, ...row } = item;
+        rows.push(row);
+      }
+    }
+    try {
+      if (rows.length) sessionStorage.setItem("chat.codexOutbox", JSON.stringify(rows));
+      else sessionStorage.removeItem("chat.codexOutbox");
+    } catch { notify({ title: "排队消息仅保留在当前聊天视图，重载前请先撤回", level: "warning" }); }
+  }
+
   reconcilePending(addr, realMsgs) {
     const queue = this.pendingByAddr.get(addr);
     if (!queue || !queue.length) return false;
@@ -1123,10 +1232,11 @@ export default class Chat extends View {
       let matched = -1;
       for (let k = start; k < realMe.length; k++) {
         if (used.has(k)) continue;
+        if (codexItem(item) && realMe[k].relay) continue;
         const got = normMsg(realMe[k].text);
         const minLen = Math.min(want.length, got.length);
-        const textMatch = want.length > 0 && got.length > 0 && (got === want || (minLen >= 12 && (got.includes(want) || want.includes(got))));
-        const picMatch = item.pics.length > 0 && item.pics.every((pic) => got.includes(pic.file));
+        const textMatch = want.length > 0 && got.length > 0 && (got === want || (!codexItem(item) && minLen >= 12 && (got.includes(want) || want.includes(got))));
+        const picMatch = !codexItem(item) && item.pics.length > 0 && item.pics.every((pic) => got.includes(pic.file));
         if (textMatch || picMatch) {
           matched = k;
           break;
@@ -1141,6 +1251,7 @@ export default class Chat extends View {
     }
     if (kept.length) this.pendingByAddr.set(addr, kept);
     else this.pendingByAddr.delete(addr);
+    if (changed) this.saveCodexOutbox();
     return changed;
   }
 
@@ -1150,6 +1261,7 @@ export default class Chat extends View {
     const next = queue.filter((p) => p.id !== id);
     if (next.length) this.pendingByAddr.set(addr, next);
     else this.pendingByAddr.delete(addr);
+    this.saveCodexOutbox();
     cx.notify();
   }
 
@@ -1191,6 +1303,15 @@ export default class Chat extends View {
     return grp?.parent && this.groupMembersFor === grp.parent ? (this.groupMembers ?? []) : null;
   }
 
+  pauseCodexQueue(cx, addr, paused) {
+    const list = (this.pendingByAddr.get(addr) || []).filter((p) => codexItem(p) && p.status === "waiting");
+    if (!list.length) return;
+    for (const p of list) p.paused = paused;
+    this.saveCodexOutbox();
+    cx.notify();
+    if (!paused) this.load(cx, true);
+  }
+
   // 立刻打断当前正在干活的 AI（向终端发 Esc）。
   stopWorking(cx) {
     const grp = shared("hualun.group");
@@ -1199,6 +1320,8 @@ export default class Chat extends View {
       ? (members ?? [{ addr: grp.parent }]).map((m) => m.addr)
       : [this.shown || this.addr].filter(Boolean);
     if (!addrs.length) return;
+    if (!grp?.parent && this.codexSide.has(addrs[0])) return notify({ title: "旁问尚未关闭，请在终端确认要停止的对话" });
+    if (!grp?.parent) this.pauseCodexQueue(cx, addrs[0], true);
     cx.spawn(async (cx) => {
       // 只给正在干活的发 Esc：对等拍板的按 Esc 等于点了「拒绝」，对空闲的按也没意义
       let n = 0;
@@ -1241,20 +1364,23 @@ export default class Chat extends View {
     for (const p of q) {
       if (p.status === "queued" && p.queuedAt && now - p.queuedAt > 15000) {
         p.status = "failed";
-        p.error = "对方已空闲但没收到这条消息（可能任务收尾时被终端吞了），点「重试」补发";
+        p.error = "未确认送达，请核对聊天记录后再重试";
         changed = true;
       }
     }
+    if (changed) this.saveCodexOutbox();
     return changed;
   }
 
   // 把指定对话本地排队区（waiting）的第一条消息发出去（仅在当前无在途消息时触发）。
   flushWaiting(cx, addr, freshMsgs = null) {
+    if (this.codexSide.has(addr) || this.sideRunning.has(addr)) return;
     const q = this.pendingByAddr.get(addr);
     if (!q || !q.length) return;
     if (q.some((p) => p.status === "sending" || p.status === "queued")) return;
     const next = q.find((p) => p.status === "waiting");
-    if (!next) return;
+    if (!next || next.paused) return;
+    if (codexItem(next) && q.slice(0, q.indexOf(next)).some((p) => p.status === "failed")) return;
     const snap = this.snapshotBase(addr, freshMsgs);
     next.baseMeCount = snap.baseMeCount;
     next.baseTail = snap.baseTail;
@@ -1266,13 +1392,25 @@ export default class Chat extends View {
   flushWaitingBg(cx) {
     const now = Date.now();
     for (const [key, q] of this.pendingByAddr.entries()) {
-      if (key === this.shown || key.startsWith("grp:")) continue;
-      if (!q.some((p) => p.status === "waiting")) continue;
+      if (key === this.shown || key.startsWith("grp:") || this.sideRunning.has(key)) continue;
+      if (!q.some((p) => p.status === "waiting" && !p.paused)) continue;
       if (q.some((p) => p.status === "sending" || (p.status === "queued" && (!p.queuedAt || now - p.queuedAt <= 15000)))) continue;
       cx.spawn(async (cx) => {
         try {
           const gr = await exec("hc", ["get", key, "--json"]);
           const g = JSON.parse(gr.stdout);
+          if (q.some(codexItem)) {
+            if (this.sideRunning.has(key) || g.status?.app !== "codex" || !g.foreground?.pid || !["idle", "done"].includes(stateOf(g))) return;
+            if (!await this.checkCodexTarget(key, g.foreground.pid)) return;
+            if (q.some((p) => p.status === "queued" || p.status === "failed")) {
+              const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
+              const result = await readTranscript(script, "codex", String(g.foreground.pid), g.cwd || "", String(g.created_ms || 0));
+              if (result.code !== 0) return;
+              const data = JSON.parse(result.stdout);
+              if (data.sideOpen !== false) return;
+              this.reconcilePending(key, data.msgs);
+            }
+          }
           if (this.expireStaleQueued(key, g)) cx.notify();
           // 睡着了 / 正等拍板时不自动发，继续排着
           const bgSt = stateOf(g) || noOscState(key);
@@ -1301,7 +1439,17 @@ export default class Chat extends View {
   }
 
   dispatchPending(cx, item, isRetry = false) {
+    if (this.codexSide.has(item.addr) || this.sideRunning.has(item.addr)) {
+      item.status = "waiting";
+      this.saveCodexOutbox();
+      cx.notify();
+      return;
+    }
     if (isRetry && item.status === "sending") return;
+    if (codexItem(item) && (this.pendingByAddr.get(item.queueKey) || []).some((p) =>
+      p !== item && (p.status === "sending" || p.status === "queued" || (p.id < item.id && p.status === "failed")))) {
+      return notify({ title: "请先核对前一条消息的发送结果" });
+    }
     if (isRetry) {
       const snap = this.snapshotBase(item.queueKey || item.addr);
       item.baseMeCount = snap.baseMeCount;
@@ -1309,9 +1457,11 @@ export default class Chat extends View {
       item.t = nowHM();
     }
     const attempt = (item.attempt = (item.attempt || 0) + 1);
-    item.status = this.working && item.addr === this.addr ? "queued" : "sending";
+    item.status = !codexItem(item) && this.working && item.addr === this.addr ? "queued" : "sending";
     item.error = "";
+    item.paused = false;
     item.cardWait = false;
+    if (codexItem(item)) this.saveCodexOutbox();
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -1351,15 +1501,42 @@ export default class Chat extends View {
         if (lastG && asleepOf(lastG)) throw new Error("__asleep__");
         // 它正弹着拍板卡等你选：这时打字会被拦下。不算失败、不让点「重试」，转成排队，拍完板自动发（flushWaiting 会在不再 blocked 时发出）
         const falseBlocked = Boolean(lastG && await isFalseAgyBlocked(item.addr, lastG));
-        const effSt = (lastG ? stateOf(lastG) : "") || noOscState(item.addr);
+        let effSt = (lastG ? stateOf(lastG) : "") || noOscState(item.addr);
         if (lastG && effSt === "blocked" && !retryable(lastG) && !falseBlocked) throw new Error("__card__");
+        if (item.attempt !== attempt) return;
+        const codex = codexItem(item) || (item.queueKey === item.addr && lastG?.status?.app === "codex");
+        if (codex) {
+          if (lastG?.status?.app !== "codex" || !lastG.foreground?.pid ||
+              (item.codexPid && item.codexPid !== lastG.foreground.pid)) throw new Error("Codex 会话已变化，请核对目标");
+          item.codexPid = lastG.foreground.pid;
+          const ready = await this.checkCodexTarget(item.addr, item.codexPid, lastG.turn === 0);
+          if (item.attempt !== attempt) return;
+          if (!ready && !this.codexSide.has(item.addr) && !this.sideRunning.has(item.addr)) {
+            throw new Error("未确认主对话，未发送");
+          }
+          if (ready) {
+            lastG = JSON.parse((await exec("hc", ["get", item.addr, "--json"])).stdout);
+            if (item.attempt !== attempt) return;
+            if (lastG.foreground?.pid !== item.codexPid || lastG.status?.app !== "codex") throw new Error("Codex 会话已变化，请核对目标");
+            effSt = stateOf(lastG);
+          }
+          if (!ready || this.codexSide.has(item.addr) || this.sideRunning.has(item.addr) || (effSt === "working" && !isRetry)) {
+            item.status = "waiting";
+            this.saveCodexOutbox();
+            cx.notify();
+            return;
+          }
+          if (!["idle", "done", "working"].includes(effSt)) throw new Error("Codex 尚未就绪");
+          this.saveCodexOutbox();
+        }
         const wasError = Boolean(lastG && erroredOf(lastG));
         const r = await exec("hc", ["send", ...(lastG && (retryable(lastG) || falseBlocked) ? ["--force"] : []), item.addr, item.text]);
         if (r.code !== 0) throw new Error(r.stderr || "发送失败");
         if (item.attempt !== attempt) return;
-        if (item.status === "sending") {
+        if (item.status === "sending" || item.codexPid) {
           item.status = "queued";
           item.queuedAt = Date.now();
+          if (codexItem(item)) this.saveCodexOutbox();
         }
         if (String(item.queueKey || "").startsWith("grp:") && item.queueKey !== `grp:${item.addr}`) {
           this.dropPending(cx, item.queueKey, item.id);
@@ -1443,7 +1620,8 @@ export default class Chat extends View {
             const still2 = q2.find((p) => p.id === item.id);
             if (!still2 || still2.attempt !== attempt || still2.status === "failed") return;
             still2.status = "failed";
-            still2.error = "对方似乎没收到（可能刚唤醒时被吞了），点「重试」补发";
+            still2.error = "未确认送达，请核对聊天记录后再重试";
+            if (codexItem(still2)) this.saveCodexOutbox();
             cx.notify();
           });
         });
@@ -1452,13 +1630,15 @@ export default class Chat extends View {
         if (item.attempt === attempt && (raw === "__card__" || /blocked|answer its dialog|refused/i.test(raw))) {
           item.status = "waiting";
           item.cardWait = true;
+          if (codexItem(item)) this.saveCodexOutbox();
           cx.notify();
           return;
         }
         item.status = "failed";
         // 报错一律给人话，原文只放进悬停提示，不糊屏幕上
-        item.error = raw === "__asleep__" ? ASLEEP : hcErr(raw);
+        item.error = raw === "__asleep__" ? ASLEEP : raw === "未确认主对话，未发送" ? raw : hcErr(raw);
         item.errRaw = raw === "__asleep__" ? "" : raw.slice(0, 300);
+        if (codexItem(item)) this.saveCodexOutbox();
         notify({ title: "没发出去", body: item.error, level: "warning" });
         cx.notify();
       }
@@ -1467,9 +1647,28 @@ export default class Chat extends View {
 
   // /btw：不排队、不打断，直接贴进终端；每秒读一次屏幕，等小框答完把回答抓回来，再按 Esc 关掉小框。
   // kind：claude（含 DeepSeek）和 agy（Gemini）用 CLI 自带的 /btw 小框；pi 没有 /btw，交给 talk.py 分叉会话后台问。
+  async checkCodexTarget(addr, pid, firstTurn = false) {
+    if (this.sideRunning.has(addr) || !pid) return false;
+    if (isWin()) return !this.codexSide.has(addr);
+    try {
+      const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
+      const r = await exec("python3", [script, "codex-target", String(pid)], { timeout: 6000 });
+      const result = JSON.parse(r.stdout);
+      if (this.sideRunning.has(addr)) return false;
+      if (result.sideOpen) this.codexSide.add(addr);
+      else if (result.ready) this.codexSide.delete(addr);
+      return r.code === 0 && (result.ready === true || (firstTurn && result.empty && !this.codexSide.has(addr)));
+    } catch { return false; }
+  }
+
   askBtw(cx, addr, q, kind = "claude") {
+    let submitted = false, sidePid = null;
     const item = { q, a: "", t: nowHM(), status: "asking" };
     this.btwByAddr.set(addr, item);
+    if (kind === "codex") {
+      this.codexSide.add(addr);
+      this.sideRunning.add(addr);
+    }
     this.pinBottom(cx);
     cx.notify();
     cx.spawn(async (cx) => {
@@ -1482,6 +1681,22 @@ export default class Chat extends View {
           if (kind !== "pi" && String(g.status?.state ?? "") === "blocked" && !retryable(g) && !(await isFalseAgyBlocked(addr, g))) throw new Error(waitingCard);
           if (kind !== "pi" && asleepOf(g)) throw new Error(ASLEEP);
         } catch (e) { if ([waitingCard, ASLEEP].includes(String(e?.message))) throw e; }
+        if (kind === "codex") {
+          if (!g?.foreground?.pid || g.status?.app !== "codex") throw new Error("请先打开 Codex 主对话");
+          const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
+          sidePid = g.foreground.pid;
+          submitted = true;
+          const r = await exec("python3", [script, "btw-codex", addr, String(g.foreground.pid), q], { timeout: 125000 });
+          const result = JSON.parse(r.stdout || "{}");
+          if (result.submitted === false) submitted = false;
+          if (!result.ok) throw new Error(result.error || "未确认旁问结果，请查看终端");
+          item.a = result.text;
+          item.status = "done";
+          if (result.warning) notify({ title: result.warning, level: "warning" });
+          else this.codexSide.delete(addr);
+          if (this.shown === addr) this.pinBottom(cx);
+          return;
+        }
         if (kind === "pi") {
           // 不往终端里打字：分叉一份会话到临时目录问完就删，主线照常干活
           const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
@@ -1527,6 +1742,14 @@ export default class Chat extends View {
         item.status = "failed";
         item.a = String(e?.message ?? e).slice(0, 120);
         cx.notify();
+      } finally {
+        if (kind === "codex") {
+          this.sideRunning.delete(addr);
+          if (!submitted) this.codexSide.delete(addr);
+          else if (this.codexSide.has(addr)) await this.checkCodexTarget(addr, sidePid);
+          if (this.shown === addr) this.load(cx, true);
+          cx.notify();
+        }
       }
     });
   }
@@ -1555,6 +1778,7 @@ export default class Chat extends View {
       targetLabel = this.title || "";
     }
     if (!targetAddr) return notify({ title: "先选中一个对话再压缩上下文", level: "warning" });
+    if (this.codexSide.has(targetAddr)) return notify({ title: "请等旁问结束再压缩" });
     if (this.compactingByAddr.has(targetAddr)) return notify({ title: "正在压缩上下文，请稍候" });
     this.compactingByAddr.set(targetAddr, { at: Date.now() });
     cx.notify();
@@ -1575,10 +1799,18 @@ export default class Chat extends View {
         if (busyOf(g)) throw new Error("它还在干活，等这轮停下来再压缩");
         const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
         if (isOllamaOf(app, g)) {
-          notify({ title: "本地模型不支持压缩上下文", body: "Ollama 终端只有 /clear（清空记录），不支持 /compact", level: "warning" });
+          notify({ title: "本地模型不支持压缩上下文", body: "本地对话可用 /clear 新开一轮，不支持 /compact", level: "warning" });
           return;
         }
         const isAgy = /antigravity|agy|gemini/.test(app) || (g.argv ?? []).some((x) => x === "agy");
+        const codex = app === "codex";
+        const markers = (text) => String(text || "").split("\n").slice(-20).map((line) => line.trim())
+          .filter((line) => /context (?:was |has been )?compacted|compacted (?:the )?(?:conversation|context)|上下文已压缩|已压缩上下文|nothing to compact|too short to compact|no messages to compact|compact(?:ion|ing)?[^\n]{0,45}(?:failed|error|cancelled|canceled)|(?:error|failed)[^\n]{0,45}compact|压缩失败/i.test(line));
+        let previous = null;
+        if (codex) {
+          const rd = await exec("hc", ["read", targetAddr]);
+          if (rd.code === 0) previous = markers(rd.stdout);
+        }
         const beforeTurn = typeof g.turn === "number" ? g.turn : null;
         const beforeStatusMs = typeof g.status_ms === "number" ? g.status_ms : null;
         const beforeCtx = this.ctxOf(targetAddr, cx);
@@ -1593,7 +1825,7 @@ export default class Chat extends View {
           const gr400 = await exec("hc", ["get", targetAddr, "--json"]);
           const g400 = JSON.parse(gr400.stdout);
           const sameState = (beforeTurn == null || g400.turn === beforeTurn) && (beforeStatusMs == null || g400.status_ms === beforeStatusMs);
-          if (stateOf(g400) === "idle" && sameState) {
+          if (!codex && stateOf(g400) === "idle" && sameState) {
             if (isAgy) {
               await exec("hc", ["keys", targetAddr, "enter"]);
             } else {
@@ -1628,7 +1860,28 @@ export default class Chat extends View {
             sawWorking = true;
             continue;
           }
-          const doneText = /(Context compacted|\bCompacted\b|compacted conversation|summarized \d+|已压缩|Nothing to compact|too short to compact|No messages to compact)/i.test(tail);
+          if (codex) {
+            // 状态变化也可能是取消、报错或其他任务。仅认本次新增的压缩结果。
+            const prior = [...(previous ?? [])];
+            const fresh = markers(tail).filter((line) => {
+              const idx = prior.indexOf(line);
+              if (idx < 0) return true;
+              prior.splice(idx, 1);
+              return false;
+            });
+            tail = previous ? fresh.at(-1) || "" : "";
+            if (stateOf(g2) === "error" || /failed|error|cancelled|canceled|压缩失败/i.test(tail)) {
+              notify({ title: "压缩失败或已取消", body: "可在终端查看原因", level: "warning" });
+              return;
+            }
+            if (!tail) {
+              if (i < 9) continue;
+              this.load(cx, true);
+              notify({ title: "未确认压缩结果", body: "请在终端核对，未重复发送" });
+              return;
+            }
+          }
+          const doneText = codex || /(Context compacted|\bCompacted\b|compacted conversation|summarized \d+|已压缩|Nothing to compact|too short to compact|No messages to compact)/i.test(tail);
           const changed = (beforeTurn != null && typeof g2.turn === "number" && g2.turn > beforeTurn)
             || (beforeStatusMs != null && typeof g2.status_ms === "number" && g2.status_ms > beforeStatusMs);
           if (sawWorking || doneText || (i >= 2 && changed)) {
@@ -1692,12 +1945,15 @@ export default class Chat extends View {
     const usePics = raw == null && this.pics.length > 0;
     if ((!text && !usePics) || (!grp?.parent && !this.addr)) return;
     if (!grp?.parent && /^(\/btw(\s|$)|顺便问[：:\s])/.test(text)) {
+      if (this.isHarness) return notify({title:"本地 Harness 暂不支持顺便问",level:"warning"});
       const q = text.replace(/^(\/btw|顺便问)[：:\s]*/, "").trim();
       if (!q) return notify({ title: "在「顺便问：」后面写上要问的话", level: "warning" });
-      // Codex 自带的是 /side（开一整个临时分支对话，不是小框），暂未接；本机 Codex 账号当前跑不起模型，没法实测
-      if (this.isCodex || this.isCodebuddy || this.isDoubao) return notify({ title: `${this.isDoubao ? "豆包" : this.isCodebuddy ? "CodeBuddy" : "Codex"} 暂不支持顺便问，Claude、Gemini、Pi 的对话能用`, level: "warning" });
+      if (this.isCodebuddy || this.isDoubao) return notify({ title: "当前模型暂不支持顺便问", level: "warning" });
+      if (this.isCodex && (isWin() || usePics || this.codexSide.has(this.addr) || this.compactingByAddr.has(this.addr))) {
+        return notify({ title: isWin() ? "当前系统暂不支持 Codex 旁问" : usePics ? "顺便问只支持文字" : "请等压缩或上一个旁问结束", level: "warning" });
+      }
       if (raw == null) { this.input.set_value(""); this.saveDraft(); }
-      this.askBtw(cx, this.addr, q, this.isAgy ? "agy" : this.isPi ? "pi" : "claude");
+      this.askBtw(cx, this.addr, q, this.isCodex ? "codex" : this.isAgy ? "agy" : this.isPi ? "pi" : "claude");
       return;
     }
     if (/^\/compact(\s|$)/i.test(text)) {
@@ -1793,8 +2049,10 @@ export default class Chat extends View {
     }
     const queueKey = grp?.parent ? `grp:${grp.parent}` : to;
     const queue = this.pendingByAddr.get(queueKey) || [];
-    const hasBusyPending = queue.some((p) => p.status !== "failed");
-    const shouldWait = !grp?.parent && to === this.addr && (this.working || hasBusyPending);
+    const hasBusyPending = queue.some((p) => p.status !== "failed" || codexItem(p));
+    const codexPid = !grp?.parent && to === this.codexTarget?.addr ? this.codexTarget.pid : null;
+    const isCodexTarget = Boolean(codexPid || (!grp?.parent && to === this.addr && (this.isCodex || queue.some(codexItem))));
+    const shouldWait = !grp?.parent && to === this.addr && (this.working || this.codexSide.has(to) || hasBusyPending);
     const { baseMeCount, baseTail } = this.snapshotBase(queueKey);
     const item = {
       id: ++this.pendingSeq,
@@ -1807,12 +2065,16 @@ export default class Chat extends View {
       pics: sentPics,
       baseMeCount,
       baseTail,
+      codexPid,
+      isCodexTarget,
+      paused: Boolean(isCodexTarget && queue.some((p) => p.status === "waiting" && p.paused)),
       status: shouldWait ? "waiting" : "sending",
       error: "",
       isAgyTarget,
     };
     queue.push(item);
     this.pendingByAddr.set(queueKey, queue);
+    if (isCodexTarget) this.saveCodexOutbox();
     if (raw == null) { this.input.set_value(""); this.saveDraft(); }
     if (queueKey === (this.shown || this.addr)) this.pinBottom(cx);
     else if (targetLabel) notify({ title: `已发给 ${targetLabel}` });
@@ -1826,7 +2088,7 @@ export default class Chat extends View {
     if (!q) return [];
     const out = [];
     this.msgs.forEach((m, i) => {
-      if (this.stripMediaPaths(m.text, m.media, m.who === "me").toLowerCase().includes(q)) out.push(i);
+      if (this.stripMediaPaths(m.text, m.media, m.who === "me").toLowerCase().includes(q) || m.progress?.toLowerCase().includes(q)) out.push(i);
     });
     return out;
   }
@@ -1846,6 +2108,36 @@ export default class Chat extends View {
     if (open) { this.findCur = -1; this.findIn.focus(); this.findGo(cx, 0); }
     else { this.findCur = -1; this.input.focus(); }
     cx.notify();
+  }
+
+  renderTaskPanel({ plan, blocked }, addr, pal) {
+    const waiting = blocked || shared("hualun.choice")?.addr === addr || Boolean(shared("hualun.codexQuestions")?.[addr]);
+    const label = waiting ? "等拍板" : this.working ? "" : "未完成";
+    const ink = label ? (pal.dark ? "#ffd276" : "#925300") : pal.btnText;
+    const accent = label ? "#d99b23" : pal.primary;
+    const title = plan.title || "当前任务";
+    return v_flex().mx(8).mt(4).px(9).py(4).gap(4).flex_none()
+      .bg(label && !pal.dark ? "#fff7df" : pal.toolTop).rounded(4)
+      .child(h_flex().id("task-panel-toggle").h(20).gap(8).items_center().cursor_pointer()
+        .tooltip(title)
+        .on_click((_e, cx) => { this.planOpen = !this.planOpen; cx.notify(); })
+        .child(div().flex_none().text_size(11.5).font_semibold().text_color(ink).child("任务面板"))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(pal.text).child(title))
+        .when(Boolean(label), (el) => el.child(div().flex_none().text_size(11).text_color(ink).child(label)))
+        .child(div().w(76).h(5).flex_none().rounded(3).bg(pal.borderSoft).overflow_hidden()
+          .child(div().h_full().w(76 * plan.done / plan.total).rounded(3).bg(accent)))
+        .child(div().flex_none().text_size(11.5).font_semibold().text_color(ink).child(`${plan.done}/${plan.total}`))
+        .child(div().text_size(11).text_color(ink).child(this.planOpen ? "▲" : "▼")))
+      .when(this.planOpen, (el) => el.child(v_flex().id("task-panel-steps").max_h(168).overflow_y_scrollbar()
+        .pt(4).gap(4).border_t(1).border_color(pal.borderSoft)
+        .children((plan.items ?? []).map((step, idx) => {
+          const done = step.status === "completed";
+          const current = !done && (step.status === "in_progress" ||
+            (!plan.items.some((x) => x.status === "in_progress") && idx === plan.items.findIndex((x) => x.status !== "completed")));
+          return h_flex().gap(6).items_center().flex_none()
+            .child(div().w(14).text_size(12).text_color(done ? "#26985b" : current ? accent : pal.headSub).child(done ? "✓" : current ? "→" : "○"))
+            .child(div().flex_1().min_w(0).text_size(11.5).text_color(done ? pal.headSub : pal.text).child(step.title));
+        }))));
   }
 
   render(cx) {
@@ -1869,6 +2161,7 @@ export default class Chat extends View {
     const fq = this.findQ();
     const fHits = fq ? this.findHits() : [];
     const pending = this.pendingByAddr.get(curAddr) || [];
+    const firstPaused = pending.find((p) => codexItem(p) && p.status === "waiting" && p.paused);
     const btw = !grp?.parent ? this.btwByAddr.get(curAddr) : null;
     const hasAny = this.msgs.length > 0 || pending.length > 0 || Boolean(btw);
     this.msgChildIdx = [];
@@ -1925,6 +2218,27 @@ export default class Chat extends View {
             .child(div().text_color(skc("#6f8aa4")).child(`（正在${this.activity || "思考回复"}${m.tools > 0 ? ` · 已用 ${m.tools} 次工具` : ""}）`))))
           .when(!isLiveAi && m.who === "ai" && m.tools > 0, (el) => el.child(div().text_size(11).text_color("#7d93a8").child(`用了 ${m.tools} 次工具`)));
 
+        if (m.codexAgents?.length) {
+          headEl = headEl.child(div().pl(14).text_size(11).text_color(pal.headSub)
+            .child(m.codexAgents.map((a) => a.name + " · " + a.state).join("　")));
+        }
+        if (m.progress) {
+          const key = JSON.stringify([curAddr, m.sender, m.ts]);
+          const open = this.openProgress?.has(key);
+          headEl = headEl.child(h_flex().gap(12).pl(14).text_size(11.5).text_color(skc("#527291"))
+            .child(div().id(`progress-${i}`).cursor_pointer().on_click((_e, cx) => {
+              const expanded = this.openProgress ??= new Set();
+              if (expanded.has(key)) expanded.delete(key); else expanded.add(key);
+              cx.notify();
+            }).child(open ? "▾ 收起过程" : "▸ 查看过程"))
+            .child(div().id(`answer-${i}`).cursor_pointer().on_click(() => this.copyText(m.text, "已复制回复")).child("复制回复")));
+          if (open || (fq && m.progress.toLowerCase().includes(fq.toLowerCase()))) {
+            histItems.push(headEl);
+            this.splitParts(m.progress).forEach((part, j) => histItems.push(
+              div().pl(14).text_size(this.size - 1).text_color(skc("#527291")).child(renderAiPart(part, i, `progress-${j}`, fc))));
+            headEl = v_flex().gap(3);
+          }
+        }
         if (m.who === "me" && meChunks.length > 0) {
           headEl = headEl.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
             .child(withFind(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}-0`, meChunks[0]).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)), meChunks[0], fq, fc)));
@@ -2025,6 +2339,9 @@ export default class Chat extends View {
         const cardWait = isWaiting && pm.cardWait;
         const statusLabel = isFailed
           ? "发送失败"
+          : isWaiting && pm.paused ? "已暂停"
+          : isWaiting && codexItem(pm) && pending.some((p) => p.id < pm.id && p.status === "failed") ? "请先核对前一条"
+          : isWaiting && this.codexSide.has(pm.addr) ? "排队中（等旁问关闭）"
           : cardWait
             ? "⚡ 先完成上面的拍板卡，拍完自动发"
             : isWaiting
@@ -2036,7 +2353,8 @@ export default class Chat extends View {
           .child(h_flex().gap(8).items_center()
             .child(div().text_size(12.5).font_semibold().text_color(isFailed ? "#c9382e" : pal.meColor).child(`${CALL} ${pm.t}`))
             .child(div().text_size(11).text_color(isFailed ? "#c9382e" : cardWait ? "#b45309" : "#7d93a8").when(cardWait, (e) => e.font_semibold()).child(statusLabel))
-            .when(isWaiting && !cardWait, (el) => el.child(div().id(`pm-rush-${pm.id}`).px(6).h(17).flex().items_center().rounded(3).cursor_pointer()
+            .when(pm === firstPaused, (el) => el.child(tbtn("codex-resume-queue", "继续排队", (cx) => this.pauseCodexQueue(cx, curAddr, false))))
+            .when(isWaiting && !cardWait && !this.codexSide.has(pm.addr), (el) => el.child(div().id(`pm-rush-${pm.id}`).px(6).h(17).flex().items_center().rounded(3).cursor_pointer()
               .border_1().border_color(skc("#4b8bc5")).bg(skc("#f3f9ff")).text_size(10.5).text_color(skc("#175599"))
               .hover((s) => s.bg(skc("#2475c9")).text_color("#ffffff"))
               .tooltip("不等当前任务完成，立刻发给 AI 插话")
@@ -2088,7 +2406,10 @@ export default class Chat extends View {
     const p = panes().find((x) => x.terminal === (grp?.parent || sub?.parent || this.addr));
     const sp = p && spaces().find((x) => x.tabs.some((tb) => tb.id === p.tab));
     // 上下文占比交给底栏（hualun-quota）显示
-    const ctx = this.ctxOf(grp?.parent || sub?.addr || this.addr, cx);
+    const viewAddr = grp?.parent || sub?.addr || this.addr;
+    const usage = this.codexUsage?.addr === viewAddr ? this.codexUsage : null;
+    if (JSON.stringify(shared("hualun.codexUsage") ?? null) !== JSON.stringify(usage)) setShared("hualun.codexUsage", usage);
+    const ctx = this.ctxOf(viewAddr, cx);
     if (shared("hualun.ctxPct") !== ctx) setShared("hualun.ctxPct", ctx);
     const head = gloss(h_flex().h(30).flex_none().px(10).gap(8).items_center().border_b(1).border_color(pal.border), pal.headTop, pal.headBot, 30)
       .text_size(12)
@@ -2141,33 +2462,17 @@ export default class Chat extends View {
             })
             .child(m.isParent ? `👑 ${m.name}` : `@${m.name}`)))
       : null;
-    const plans = grp?.parent ? (this.groupPlans ?? []) : [];
-    const curPlan = plans.find((x) => x.state !== "done") ?? plans[plans.length - 1] ?? null;
-    const planBar = curPlan
-      ? v_flex().mx(8).mt(4).px(9).py(5).gap(4).bg("#fffdf0").border_1().border_color("#e3c168").rounded(3)
-          .child(h_flex().id("grp-plan-hd").gap(8).items_center().cursor_pointer()
-            .on_click((_e, cx) => { this.planOpen = !this.planOpen; cx.notify(); })
-            .child(div().text_size(11).font_bold().text_color("#7a4a00").child("📌 群任务清单"))
-            .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color("#3a2808").child(curPlan.title || "当前任务"))
-            .child(div().w(64).h(5).rounded(3).bg("#f0e1b0").overflow_hidden()
-              .child(div().h_full().w(`${curPlan.total ? Math.round((curPlan.done / curPlan.total) * 100) : 0}%`).bg(curPlan.state === "done" ? "#22c55e" : skc("#2475c9"))))
-            .child(div().text_size(11).font_semibold().text_color("#7a4a00").child(`${curPlan.done}/${curPlan.total}`))
-            .child(div().text_size(10.5).text_color("#9a7a3a").child(this.planOpen ? "▲" : "▼")))
-          .when(this.planOpen, (el) => el.child(v_flex().pt(3).gap(3).border_t(1).border_color("#f0e1b0")
-            .children(plans.map((pl, idx) => h_flex().id(`gp-${idx}`).gap(6).items_center().text_size(11)
-              .child(div().text_color(pl.state === "done" ? "#16a34a" : skc("#2475c9")).child(pl.state === "done" ? "✅" : "🔄"))
-              .child(div().flex_1().min_w(0).truncate().text_color("#3a2808").child(pl.title || "任务"))
-              .child(div().text_color("#7a4a00").child(`${pl.done}/${pl.total}`))
-              .when(Boolean(pl.note || pl.active), (b) => b.child(div().max_w(200).truncate().text_color("#9a7a3a").child(pl.note || pl.active)))))))
-      : null;
+    const taskAddr = grp?.parent || this.addr;
+    const task = this.panel?.key === wantKey ? this.panel : null;
+    const planBar = task ? this.renderTaskPanel(task, taskAddr, pal) : null;
     const compactAddr = grp?.parent || this.addr;
     const compacting = Boolean(compactAddr && this.compactingByAddr?.has(compactAddr));
     return v_flex().size_full().bg(pal.chatBg).rounded(10).border_1().border_color(pal.border).overflow_hidden()
       .on_drop((e, cx) => this.dropFiles(cx, e.paths))
       .on_key_down((e, cx) => { if (e.keystroke === "cmd-f") { cx.stop_propagation(); this.toggleFind(cx, true); } })
       .child(head)
-      .when(Boolean(groupBar), (el) => el.child(groupBar))
       .when(Boolean(planBar), (el) => el.child(planBar))
+      .when(Boolean(groupBar), (el) => el.child(groupBar))
       .when(this.findOpen, (el) => el.child(h_flex().id("chat-find").mx(8).mt(4).px(6).h(28).gap(4).items_center().rounded(3)
         .bg(pal.msgBg).border_1().border_color(pal.border)
         .on_key_down((e, cx) => {
@@ -2191,13 +2496,23 @@ export default class Chat extends View {
         .child(div().relative().child(tbtn("ct-compact", compacting ? "⏳ 压缩中" : "🗜 压缩", (cx) => this.compact(cx))
           .tooltip("把前面的长对话整理成精简摘要，给 AI 腾脑容量、省额度，不丢重点（页面聊天记录还在；Claude / Gemini / DeepSeek / Codex / Pi 通用）")))
         .child(div().relative().child(tbtn("ct-quick", "▶ 快捷", (cx) => this.toggleQuick(cx))))
-        .child(div().relative().child(tbtn("ct-bg", "⏰ 后台", () => openOverlay({
-          mod: "hualun-bg", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84,
-          props: this.curFriend ? { ownerId: this.curFriend.id, ownerName: this.curFriend.name } : {},
-        })).tooltip("查看该好友名下的本地定时任务与常驻脚本")))
-        .child(div().relative().child(tbtn("ct-armory", "⚔️ 武器库", () => openOverlay({
-          mod: "hualun-armory", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84,
-        })).tooltip("打开武器库，点「📎 用这个」可直接插进当前聊天框")))
+        .child(div().relative().child((() => {
+          const exp = shared("hualun.walletExpiring") || [];
+          const hasExp = exp.length > 0;
+          const hasUrgent = exp.some((x) => x.days <= 0);
+          const tip = hasExp
+            ? `会员到期提醒：${exp.map((x) => x.desc).join("；")}（点击打开「💰 额度账本」）`
+            : "打开「💰 额度账本」：看 Claude/Gemini 多账号切号倒计时、会员到期提醒、DeepSeek 余额、CodeBuddy/豆包积分";
+          let el = tbtn("ct-wallet", hasExp ? `💰 账本 ⏰${exp.length}` : "💰 账本", () => {
+            const prev = shared("hualun.hubOverlayId");
+            if (prev) closeOverlay(prev);
+            const id = openOverlay({ mod: "hualun-wallet", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84 });
+            setShared("hualun.hubOverlayId", id);
+          }).tooltip(tip);
+          if (hasUrgent) el = el.text_color("#c9382e").font_semibold();
+          else if (hasExp) el = el.text_color("#b87a00").font_semibold();
+          return el;
+        })()))
         .when(this.working, (el) => el.child(div().relative().child(div().id("ct-stop").px(7).h(21).flex().items_center().rounded(3).cursor_pointer()
           .border_1().border_color("#e58c86").bg("#fff5f5").text_size(11.5).font_semibold().text_color("#c9382e")
           .hover((s) => s.bg("#c9382e").text_color("#ffffff"))

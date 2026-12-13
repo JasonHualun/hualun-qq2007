@@ -1,0 +1,125 @@
+import json,sys,unittest
+from unittest.mock import patch
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'mods/hualun-chat/bin'))
+import talk
+
+def read(*events):
+    raw = '\n'.join(json.dumps({'type': 'event_msg' if p['type'] in ('token_count','turn_aborted','task_complete','task_started','user_message') else 'response_item','payload':p}) for p in events)
+    with patch.object(talk, 'relay_nick',return_value='member'), patch.object(talk,'_codex_read',return_value=raw), patch.object(talk.os.path,'getmtime',return_value=1):
+        return talk.run_codex(0,'',exact_file='example')
+
+def msg(phase, text):
+    return dict(type='message',role='assistant',phase=phase,content=[dict(type='output_text',text=text)])
+
+user = dict(type='message',role='user',content=[dict(type='input_text',text='test')])
+question = dict(type='function_call',name='request_user_input_async',call_id='q1',
+    arguments=json.dumps(dict(questions=[dict(title='Pick', options=['A','B'])])))
+
+class CodexChat(unittest.TestCase):
+    def test_memory_footer_only_in_assistant_display(self):
+        footer = ('<oai-mem-citation>\n<citation_entries>\nnotes/test.md:1-1|note=[test]\n'
+                  '</citation_entries>\n<rollout_ids>\n</rollout_ids>\n</oai-mem-citation>')
+        for phase, tail in [(None, footer), ('final_answer', footer.replace('\n', ' ')),
+                            ('final_answer', footer.replace('<rollout_ids>', '<rollout_ids>abc'))]:
+            self.assertEqual(read(user, msg(phase, '正文\n\n'+tail))['msgs'][-1]['text'], '正文')
+        for text in ('普通正文', '示例\n```\n'+footer+'\n```', footer+'\n下文', '正文\n'+footer[:-1]):
+            self.assertEqual(read(user, msg('final_answer', text))['msgs'][-1]['text'], text)
+        quoted = dict(user, content=[dict(type='input_text',text='用户引用\n'+footer)])
+        self.assertEqual(read(quoted)['msgs'][0]['text'], '用户引用\n'+footer)
+
+    def test_windows(self):
+        weekly = dict(window_minutes=10080, used_percent=0, resets_at=1900000000)
+        five = dict(window_minutes=300, used_percent=13)
+        self.assertEqual(talk.codex_windows(None),[])
+        self.assertEqual(talk.codex_windows(dict(primary=weekly))[0][1]['used_percentage'],0)
+        data=read(dict(type='token_count', rate_limits=dict(primary=five,secondary=weekly)),
+                  dict(type='token_count', rate_limits=None))
+        self.assertEqual([w[0] for w in data['windows']],['5小时','本周'])
+        self.assertEqual(talk.codex_windows(dict(limit_id='other',primary=weekly)),[])
+    def test_progress(self):
+        steps=[user,msg('commentary','one'),msg('commentary','two')]
+        self.assertEqual(read(*steps)['msgs'][-1]['text'],'one\n\ntwo')
+        answer=read(*steps,msg('final_answer','end'))['msgs'][-1]
+        self.assertEqual((answer['text'],answer['progress']),('end','one\n\ntwo'))
+        self.assertEqual(read(user,msg(None,'old'))['msgs'][-1]['text'],'old')
+    def test_question(self):
+        self.assertEqual(read(user,question)['question']['options'],['A','B'])
+        done = [user,question,msg('final_answer','done'),dict(type='task_complete')]
+        self.assertEqual(read(*done)['question']['id'],'q1')
+        for extra in (dict(type="task_started"), dict(type="user_message"),
+                      dict(type="user_message", message="<hc>任务结束</hc>"),
+                      dict(type="message", role="user", content=[dict(type="input_text",text='<hc from="t1">回报</hc>')])):
+            self.assertEqual(read(*done, extra)["question"]["id"], "q1")
+        for end in (user,dict(type='turn_aborted'),dict(type='user_message',message='我选第1项：A')):
+            self.assertIsNone(read(*done,end)['question'])
+            self.assertIsNone(read(user,question,end)['question'])
+        self.assertIsNone(talk.codex_question(dict(arguments='bad')))
+
+    def test_question_file_ownership(self):
+        meta = {"main":{"id":"m"}, "kid":{"source":{"subagent":{}}},
+                "side":{"thread_source":"tui_side_chat"}, "other":{"id":"o"}}
+        with patch.object(talk,"_codex_meta",side_effect=lambda f: meta[f[8:]]), patch.object(talk,"run_codex",return_value={"question":"valid"}):
+            for files,ok in [(["main","main","kid"],True),(["main","side"],False),(["other","main"],False),([],False)]:
+                with patch.object(talk,"_open_files",return_value=["rollout-"+x for x in files]):
+                    self.assertEqual(talk.codex_target(1,True)=="valid",ok)
+
+    def test_plan_survives_followup(self):
+        a = read(user,msg("final_answer","群任务清单\n- [x] 一\n- [ ] 二"),dict(type="task_started"),user)
+        self.assertEqual(a["plan"]["done"],1)
+        b = read(user,msg("final_answer","群任务清单\n- [x] 一"),dict(type="task_started"))
+        self.assertIsNone(b["plan"])
+
+    def test_side_archive_checks_selection_before_enter(self):
+        calls = []
+        meta = {"main":{"id":"parent"}, "child":{"source":{"subagent":{}}},
+                "side":{"thread_source":"tui_side_chat","forked_from_id":"parent"}}
+        def opened(*args):
+            paths = ["main", "child"]
+            if calls and calls[-1] != "enter":
+                paths.append("side")
+            return ["rollout-" + p for p in paths]
+        def hc(argv, **kwargs):
+            if argv[1] == "get":
+                return json.dumps({"state":"live","foreground":{"pid":42},
+                                   "status":{"app":"codex","state":"done"}})
+            if argv[1] == "read":
+                if calls[-1] == "right" and switched:
+                    return "main"
+                if calls[-1] in ("ctrl+c","right"):
+                    return "This will remove it from Side chats. Cancel Archive Enter confirm"
+                return "Side from main thread · ⌃c to archive · Ask a follow-up question"
+            calls.append(argv[-1])
+            return ""
+        for switched in (False,True):
+            calls.clear()
+            with patch.dict("os.environ",{"HC_TERMINAL_ID":""}), patch("time.sleep"), \
+                 patch.object(talk,"_codex_meta",side_effect=lambda f:meta[f[8:]]), \
+                 patch.object(talk,"_open_files",side_effect=opened), \
+                 patch.object(talk,"codex_side_answer",return_value="answer"), \
+                 patch.object(talk.subprocess,"check_output",side_effect=hc):
+                result = talk.btw_codex("t1","42","question")
+            self.assertEqual(result["text"],"answer")
+            self.assertEqual(calls.count("enter"),0 if switched else 1)
+            self.assertEqual("warning" in result,switched)
+
+    def test_side_separation(self):
+        primary = ("main", {"id": "parent"})
+        side = ("side", {"id": "child", "forked_from_id": "parent",
+                         "thread_source": "tui_side_chat", "attached_thread": True})
+        self.assertEqual(talk.codex_primary_files(1, [side, primary]), ["main"])
+        self.assertEqual(talk.codex_primary_files(1, [side]), [])
+
+    def test_side_answer_requires_matching_completed_turn(self):
+        events = [dict(type="response_item", payload=x) for x in
+                  [user, msg("commentary", "working"), msg("final_answer", "answer")]]
+        def result(question):
+            with patch.object(talk, "_codex_read", return_value="\n".join(map(json.dumps, events))):
+                return talk.codex_side_answer("side", question)
+        self.assertEqual(result("test"), "")
+        events.append(dict(type="event_msg", payload=dict(type="task_complete")))
+        self.assertEqual(result("other"), "")
+        self.assertEqual(result("test"), "answer")
+
+if __name__=='__main__':
+    unittest.main()

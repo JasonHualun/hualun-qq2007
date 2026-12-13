@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""AI训练师花伦 · interactive local-only DSH bridge for Herdr."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import termios
+import tty
+import urllib.request
+
+ROOT = Path.home()/".local/share/hualun-herdr-dsh"
+LOCAL = "http://127.0.0.1:11434"
+SESSION = re.compile(r"session-[a-f0-9-]{36}")
+
+
+def report(state):
+    print("\033]7501;state="+state+":app=hualun-dsh\007", end="", flush=True)
+
+
+def clean(text):
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", str(text))
+
+
+def patch(model):
+    provider = {"api":"openai-completions","baseURL":LOCAL+"/v1","displayName":"Ollama",
+                "apiKeyEnv":"HERDR_OLLAMA_LOCAL","models":[{"id":model,"name":model,
+                "contextWindow":131072,"input":["text"],"reasoningEfforts":{"off":"none","low":"low"}}]}
+    off = ("session-title-llm session-telemetry-otel web-search-deepseek web-deepseek-api "
+           "web-fetch-http tool-web tool-subagent tool-subagent-control tool-subagent-fork "
+           "llm-deepseek llm-deepseek-account")
+    return [{"id":k,"disabled":True} for k in off.split()] + [
+        {"id":"llm-pi-ai","name":"@deepseek-ai/dsh-llm-pi-ai","config":{"providers":{"herdr-local":provider}}},
+        {"id":"agent-default-model","config":{"provider":"herdr-local","model":model,"reasoningEffort":"off"}}]
+
+
+def read_prompt():
+    # Herdr sends multiline prompts using bracketed paste. Submit only on Enter.
+    if not sys.stdin.isatty():
+        return input()
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    data = bytearray()
+    paste = False
+    print("\033[?2004h› ",end="",flush=True)
+    try:
+        tty.setcbreak(fd)
+        while True:
+            c = os.read(fd,1)
+            if not c or c == b"\x04": raise EOFError
+            if c == b"\x1b":
+                import select
+                code = b""
+                while len(code)<12 and select.select([fd],[],[],.08)[0]:
+                    code += os.read(fd,1)
+                    if len(code)>1 and 64<=code[-1]<=126: break
+                if code == b"[200~": paste=True
+                if code == b"[201~": paste=False
+            elif c in (b"\r",b"\n") and not paste: break
+            elif c in (b"\x7f",b"\x08") and data:
+                char=data.decode("utf-8","replace")[-1]
+                del data[-len(char.encode()):]
+                print("\b \b"*(2 if ord(char)>255 else 1),end="",flush=True)
+            elif c>=b" " or c in (b"\r",b"\n",b"\t"):
+                data.extend(c)
+                if not paste: os.write(fd,c)
+        return data.decode("utf-8","replace").replace("\r","\n")
+    finally:
+        termios.tcsetattr(fd,termios.TCSADRAIN,saved)
+        print("\033[?2004l",flush=True)
+
+
+def label_session(sid,model):
+    addr=os.getenv("HC_TERMINAL_ID")
+    if addr:
+        subprocess.run(["hc","label",addr,"qq.agent=ollama","qq.session="+sid[8:],
+            "qq.flags="+json.dumps(["--model",model]),"qq.cwd="+os.getcwd(),
+            "qq.pid="+str(os.getpid())],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+
+
+def run_turn(env,config,sid,prompt,model):
+    cmd=["dsh","headless","--patch",config,"--json","--permission-mode","read-only","--approval-policy","never"]
+    if sid: cmd.extend(["--session-id",sid])
+    report("working")
+    final=False
+    with subprocess.Popen(cmd+["-"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                          text=True,env=env) as child:
+        try:
+            child.stdin.write(prompt)
+            child.stdin.close()
+            for line in child.stdout:
+                try: e=json.loads(line)
+                except ValueError: continue
+                if e.get("type")=="session" and SESSION.fullmatch(e.get("sessionId","")):
+                    sid=e["sessionId"]
+                    label_session(sid,model)
+                if e.get("type")=="tool_call": print("·",clean(e.get("tool","工具")),flush=True)
+                if e.get("type")=="final" and e.get("text"):
+                    print(clean(e["text"]),flush=True)
+                    final=True
+        except BrokenPipeError:
+            child.terminate()
+        except KeyboardInterrupt:
+            child.terminate()
+            print("已停止")
+    if not final: print("未取得本地模型回复，请检查 Ollama 和 Harness。")
+    report("done" if final else "error")
+    return sid
+
+
+def main():
+    ap=argparse.ArgumentParser()
+    ap.add_argument("--model",required=True)
+    ap.add_argument("--resume")
+    args=ap.parse_args()
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}",args.model): ap.error("模型名无效")
+    sid="session-"+args.resume if args.resume else None
+    if sid and not SESSION.fullmatch(sid): ap.error("会话号无效")
+    os.umask(0o077)
+    src=Path(os.environ.get("DSH_HOME",Path.home()/".dsh"))/"profiles"
+    if not (src/"headless/cordis.yml").exists(): sys.exit("未找到已配置的 DeepSeek Harness headless")
+    ROOT.mkdir(parents=True,exist_ok=True)
+    profiles=ROOT/"profiles"
+    if not profiles.exists():
+        try: profiles.symlink_to(src,target_is_directory=True)
+        except FileExistsError: pass
+    if not (profiles/"headless/cordis.yml").is_file(): sys.exit("本地 Harness 配置链接失效，请检查 profiles。")
+    env=dict(os.environ,DSH_HOME=str(ROOT),HERDR_OLLAMA_LOCAL="ollama",DSH_PERMISSION_MODE="read-only")
+    for key in list(env):
+        if key.upper().endswith(("_API_KEY","_AUTH_TOKEN")) or key.startswith("DEEPSEEK_"): env.pop(key)
+    try:
+        client=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with client.open(LOCAL+"/api/tags",timeout=4) as r: names={m["name"] for m in json.load(r)["models"]}
+    except (OSError, ValueError, KeyError, TypeError): sys.exit("本机 Ollama 服务不可用，请先启动服务。")
+    if args.model not in names and args.model+":latest" not in names: sys.exit("本地没有这个模型，未下载或调用其他模型。")
+    with tempfile.NamedTemporaryFile(mode="w",suffix=".yml",dir=ROOT) as f:
+        json.dump(patch(args.model),f);f.flush()
+        print("本地模型 · DeepSeek Harness · "+args.model+"（只读）",flush=True)
+        if sid: label_session(sid,args.model)
+        report("idle")
+        while True:
+            try: line=read_prompt().strip()
+            except (EOFError,KeyboardInterrupt): break
+            if line in ("/exit","/quit","/bye"): break
+            if not line: continue
+            if line=="/clear":
+                sid=None
+                if os.getenv("HC_TERMINAL_ID"):
+                    subprocess.run(["hc","label",os.environ["HC_TERMINAL_ID"],"qq.session="],stdout=subprocess.DEVNULL)
+                report("idle")
+                continue
+            sid=run_turn(env,f.name,sid,line,args.model)
+
+
+if __name__=="__main__": main()

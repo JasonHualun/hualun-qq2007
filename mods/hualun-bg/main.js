@@ -40,6 +40,11 @@ export default class HualunBg extends View {
   init(_p, cx) {
     const initProps = props() || {};
     this.overlayId = initProps.overlay;
+    this.modelsOnly = !!initProps.modelsOnly;
+    if (this.modelsOnly) {
+      this.switchModel(["status"], cx);
+      return;
+    }
     if (this.overlayId) setShared("hualun.hubOverlayId", this.overlayId);
     this.filterOwner = initProps.ownerId || "all";
     this.initOwnerName = initProps.ownerName || "";
@@ -135,6 +140,90 @@ export default class HualunBg extends View {
     return Array.isArray(item.ownerIds) && item.ownerIds.includes(this.filterOwner);
   }
 
+  switchModel(args, cx) {
+    if (this.switchBusy) return;
+    this.switchBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec(home() + "/.local/bin/herdr-model-switch", args);
+        const state = JSON.parse(r.stdout || "{}");
+        if (state.error || !state.routes) throw Error(state.error || "模型列表读取失败");
+        this.switchState = state;
+        this.replaceSource = "";
+        setShared("hualun.routes", state.routes);
+        if (args[0] !== "status") notify({title:"模型切换", body: args[0] === "resume"
+          ? "新任务恢复原首选，正在做的任务不打断"
+          : "已接入的新任务已切换。普通单聊空闲后休眠，点开交接。群聊和受限任务请单独处理。"});
+      } catch (e) {
+        if (!this.switchState) this.modelError="模型列表读取失败，请关闭后重试";
+        notify({title:"模型设置未确认", body:String(e.message || e), level:"warning"});
+      } finally { this.switchBusy = false; cx.notify(); }
+    });
+  }
+
+  modelBar(pal) {
+    const data = this.switchState;
+    const src = this.replaceSource;
+    const label = id => data.providers[id] || id;
+    let panel = v_flex().w_full().px(14).py(6).bg(pal.secTop).text_color(pal.text).text_size(14);
+    if (!data) return panel.child("正在读取模型…");
+    if (src) {
+      const choices = data.available.filter(id => id !== src && !data.routes[id]);
+      panel = panel.child(h_flex().w_full().h(46).items_center().justify_between()
+        .child(div().font_bold().child(choices.length ? "谁接替 " + label(src) + "？" : "没有可接替的模型"))
+        .child(this.renderChip(pal,"switch-back","取消",false,(_e,cx)=>{
+          if (!this.switchBusy) { this.replaceSource=""; cx.notify(); }
+        })));
+      for (const id of choices) {
+        panel = panel.child(div().h(54).w_full().py(5).child(
+          h_flex().id("take-"+id).size_full().items_center().justify_between().px(14).rounded(5)
+            .border_1().border_color(pal.borderSoft).bg(pal.msgBg).text_color(pal.navText)
+            .cursor_pointer().hover(s=>s.bg(pal.navBg))
+            .on_click((_e,cx)=>this.switchModel(["pause",src,id],cx))
+            .child(label(id)).child(div().flex_1()).child(id === "pi" ? "按量计费" : "").child(div().text_size(17).child("›"))));
+      }
+      return panel;
+    }
+    const ids = [...new Set([...Object.keys(data.providers), ...Object.keys(data.routes)])];
+    for (const id of ids) {
+      const dst = data.routes[id];
+      const on = !dst;
+      const pos = this.knob?.id === id ? this.knob.x : on ? 24 : 0;
+      const toggle = div().id("switch-"+id).relative().flex_none().w(50).h(26).rounded(13)
+        .bg(pos >= 12 ? pal.primary : (pal.dark ? "#586679" : "#8798ac"))
+        .cursor_pointer().hover(s=>s.opacity(0.9))
+        .on_mouse_down("left",(e,cx)=>{
+          if (this.switchBusy) return;
+          this.knob={id,start:e.position.x,x:on?24:0};
+          cx.stop_propagation();
+        })
+        .on_window_mouse_move((e,cx)=>{
+          if (this.knob?.id !== id) return;
+          this.knob.x=Math.max(0,Math.min(24,(on?24:0)+e.position.x-this.knob.start));
+          cx.notify();
+        })
+        .on_window_mouse_up("left",(e,cx)=>{
+          if (this.knob?.id !== id) return;
+          const delta=e.position.x-this.knob.start;
+          this.knob=null;
+          if (Math.abs(delta)<4 || (on ? delta<=-10 : delta>=10)) {
+            if (on) this.replaceSource=id;
+            else this.switchModel(["resume",id],cx);
+          }
+          cx.notify();
+        })
+        .child(div().absolute().top(3).left(3+pos).w(20).h(20).rounded(10).bg("#ffffff"));
+      let row=h_flex().w_full().h(55).px(6).items_center().gap(12);
+      if (id!==ids[ids.length-1]) row=row.border_b(1).border_color(pal.borderSoft);
+      row=row.child(div().font_bold().text_size(15).child(label(id))).child(div().flex_1());
+      if (dst) row=row.child(div().id("replace-"+id).cursor_pointer().text_size(12.5).text_color(pal.navText)
+        .on_click((_e,cx)=>{ if (!this.switchBusy) { this.replaceSource=id; cx.notify(); } })
+        .child(label(dst)+" 接替"));
+      panel=panel.child(row.child(toggle));
+    }
+    return panel;
+  }
+
   renderChip(pal, id, label, active, onClick) {
     return div().id(id).px(8).h(22).flex().items_center().rounded(3).cursor_pointer().text_size(11.5)
       .border_1().border_color(active ? pal.primaryDark : pal.borderSoft)
@@ -167,6 +256,17 @@ export default class HualunBg extends View {
 
   render() {
     const pal = shared("hualun.qqPalette") ?? DEFAULT_PAL;
+    if (this.modelsOnly) {
+      return v_flex().size_full().rounded(6).overflow_hidden().bg(pal.secTop).border_1().border_color(pal.barBorder)
+        .child(gloss(h_flex().w_full().h(36).px(10).items_center().justify_between(), pal.barTop, pal.barBot, 36)
+          .border_b(1).border_color(pal.barBorder)
+          .child(div().relative().text_size(12.5).font_bold().text_color("#ffffff").child("🔄 模型切换"))
+          .child(div().id("model-close").relative().px(8).h(22).flex().items_center().rounded(3).cursor_pointer()
+            .bg(pal.btnTop).border_1().border_color(pal.btnBorder).text_size(11.5).text_color(pal.btnText)
+            .hover(s=>s.opacity(0.85)).on_click(()=>closeOverlay(this.overlayId ?? props()?.overlay)).child("✕")))
+        .child(this.modelError ? div().px(14).py(10).text_size(12.5).text_color(pal.navText).child(this.modelError)
+          : this.modelBar(pal));
+    }
     const schedulesAll = this.data.schedules || [];
     const daemonsAll = this.data.daemons || [];
     const sum = this.data.summary || {};
@@ -230,6 +330,11 @@ export default class HualunBg extends View {
             setShared("hualun.hubOverlayId", id);
           })
           .child("💰 额度"))
+        .child(div().id("hub-models").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+          .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
+          .on_click(() => openOverlay({ mod: "hualun-bg", kind: "dialog", key: "hualun-model-panel",
+            width: 388, height: 436, props: { modelsOnly: true } }))
+          .child("🔄 模型切换"))
         .child(div().flex_1())
         .child(div().relative().text_size(11).text_color("#e6f2ff").mr(4).child(
           `${sum.daemonRunning ?? 0} 运行 · ${fmtMem(sum.daemonMemoryMb ?? 0)}`

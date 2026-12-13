@@ -27,7 +27,7 @@ const DEFAULT_MODELS_CFG = {
   defaultProvider: "claude",
   providers: [
     { id: "claude", label: "Claude", defaultModel: "opus", defaultLevel: "medium", models: [{ id: "opus", label: "Opus 5.5" }, { id: "sonnet", label: "Sonnet" }, { id: "haiku", label: "Haiku" }], levels: ["low", "medium", "high"] },
-    { id: "gemini", label: "Gemini", defaultModel: "gemini-4-neon", defaultLevel: "medium", models: [{ id: "gemini-4-neon", label: "4 Neon" }, { id: "gemini-4-carbon", label: "4 Carbon" }, { id: "gemini-4-argon", label: "4 Argon" }, { id: "gemini-3.8-flash", label: "3.8 Flash" }], levels: ["low", "medium", "high"] },
+    { id: "gemini", label: "Gemini", defaultModel: "gemini-4-neon", defaultLevel: "medium", models: [{ id: "gemini-4-neon", label: "4 Neon" }, { id: "gemini-4-carbon", label: "4 Carbon" }, { id: "gemini-3.8-flash", label: "3.8 Flash" }], levels: ["low", "medium", "high"] },
     { id: "codex", label: "Codex", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
     { id: "pi", label: "Pi", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
     { id: "codebuddy", label: "CodeBuddy", defaultModel: "hy4flash-free", defaultLevel: "medium", models: [{ id: "hy4flash-free", label: "Hy4 Flash (免费)" }, { id: "glm-5.4", label: "GLM-5.4" }, { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash" }, { id: "kimi-k3.1-pro", label: "Kimi K3.1 Pro" }, { id: "minimax-m4", label: "MiniMax M4" }], levels: ["low", "medium", "high"] },
@@ -540,8 +540,11 @@ export default class FriendDialog extends View {
             .child(image(`mods/hualun-agents/avatars/${a}.png`).size(24))))))
         .child((() => {
           const ps = this.modelsCfg?.providers ?? DEFAULT_MODELS_CFG.providers;
-          const pv = ps.find((x) => x.id === this.model) ?? this.defaultPv() ?? ps[0];
-          const curSub = this.submodel || pv.defaultModel || "";
+          const base = ps.find((x) => x.id === this.model) ?? this.defaultPv() ?? ps[0];
+          const curSub = this.submodel || base.defaultModel || "";
+          const picker = base.id === "codex" ? shared("hualun.codexPicker") : null;
+          const selected = picker?.models?.find((m) => m.id === curSub);
+          const pv = picker?.models?.length ? { ...base, models: picker.models, levels: selected?.levels ?? base.levels } : base;
           const curLv = this.level || pv.defaultLevel || "";
           return v_flex().gap(5)
             .child(label("大模型 / 版本 / 等级（不选即用默认）"))
@@ -551,12 +554,15 @@ export default class FriendDialog extends View {
               this.level = x.defaultLevel ?? "";
             }))))
             .when((pv.models?.length ?? 0) > 1 || (pv.levels?.length ?? 0) > 0, (b) => b.child(h_flex().flex_wrap().gap(6).items_center()
-              .when((pv.models?.length ?? 0) > 1, (mEl) => mEl.child(h_flex().gap(4).items_center()
+              .when((pv.models?.length ?? 0) > 1, (mEl) => mEl.child(h_flex().gap(4).flex_wrap().items_center()
                 .child(div().text_size(11).text_color(skc("#5b7898")).child("版本"))
-                .children(pv.models.map((m) => chip(`fms-${m.id}`, m.label, curSub === m.id, () => { this.submodel = m.id; })))))
-              .when((pv.levels?.length ?? 0) > 0, (lEl) => lEl.child(h_flex().gap(4).items_center()
+                .children(pv.models.map((m) => chip(`fms-${m.id}`, m.label, curSub === m.id, () => { this.submodel = m.id;
+                  if (picker && m.levels?.length && !m.levels.includes(this.level)) {
+                    this.level = m.levels.includes(pv.defaultLevel) ? pv.defaultLevel : m.levels[0];
+                  } })))))
+              .when((pv.levels?.length ?? 0) > 0, (lEl) => lEl.child(h_flex().gap(4).flex_wrap().items_center()
                 .child(div().text_size(11).text_color(skc("#5b7898")).child("等级"))
-                .children(pv.levels.map((lv) => chip(`fml-${lv}`, LEVEL_LABELS[lv] || lv, curLv === lv, () => { this.level = lv; })))))));
+                .children(pv.levels.map((lv) => chip(`fml-${lv}`, picker?.labels?.[lv] || LEVEL_LABELS[lv] || lv, curLv === lv, () => { this.level = lv; })))))));
         })())
         .child(v_flex().gap(5)
           .child(label("好友分类"))

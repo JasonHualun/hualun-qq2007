@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Hualun QQ2007 | AI训练师花伦. Local temporary overrides only."""
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+# models.json chooses which providers appear. Only native launchers are eligible.
+BINS = {"claude": "claude", "codex": "codex", "gemini": "agy", "pi": "pi",
+        "ollama": "ollama", "codebuddy": "codebuddy", "doubao": "doubao"}
+
+
+def data_dir():
+    pointer = Path.home() / ".config/herdr-app/hualun-qq2007.json"
+    if pointer.exists():
+        configured = Path(json.loads(pointer.read_text()).get("dataDir") or ".").expanduser()
+        if configured.is_absolute():
+            return configured
+    return Path.home() / ".claude/herdr-quota"
+
+
+def read_routes(root):
+    file = Path(root) / "model-switch.json"
+    routes = json.loads(file.read_text()) if file.exists() else {}
+    if not isinstance(routes, dict) or any(k not in BINS or v not in BINS or v in routes for k, v in routes.items()):
+        raise ValueError("接替设置有误，请先检查 model-switch.json")
+    return routes
+
+
+def routed(root, provider, bot=None):
+    target = read_routes(root).get(provider, provider)
+    if target != provider and bot:
+        if bot.get("id") in ("f_health_01", "f_inbox_01") or bot.get("private"):
+            raise ValueError("隐私岗位暂停，不能转交")
+        if bot.get("requiresMedia"):
+            raise ValueError("原音视频岗位暂停，不能自动转交")
+    return target
+
+
+def update(root, args):
+    providers = json.loads((root / "models.json").read_text())["providers"]
+    enabled = {p["id"]: p.get("label") or p["id"] for p in providers if p["id"] in BINS}
+    available = [p["id"] for p in providers if p.get("id") in enabled
+                 and (p["id"] != "ollama" or p.get("defaultModel"))
+                 and (shutil.which(BINS[p["id"]]) or
+                      os.access(Path.home()/".local/bin"/BINS[p["id"]], os.X_OK))]
+    routes = read_routes(root)
+    if args != ["status"]:
+        op, src, *rest = args
+        if src not in BINS:
+            raise ValueError("未知模型")
+        if op == "resume" and not rest:
+            routes.pop(src, None)
+        elif op == "pause" and len(rest) == 1:
+            dst = rest[0]
+            if src not in enabled or dst not in available or dst in routes or dst == src:
+                raise ValueError("接替模型不可用，请刷新")
+            if src in routes.values():
+                raise ValueError("它还在替其他模型工作，请先更换那一项的接替者")
+            routes[src] = dst
+        else:
+            raise ValueError("用法：status / pause 来源 接替 / resume 来源 / resolve 来源")
+        with tempfile.NamedTemporaryFile(dir=root, delete=False, mode="w") as f:
+            json.dump(routes, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name, root/"model-switch.json")
+    return dict(routes=routes, providers=enabled, available=available)
+
+
+def main(args):
+    root = data_dir()
+    if args[:1] == ["resolve"] and len(args) == 2:
+        print(routed(root, args[1]))
+        return
+    if args == ["status"]:
+        result = update(root, args)
+    else:
+        import fcntl
+        with (root/".model-switch.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = update(root, args)
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        print(json.dumps({"error": str(e)}, ensure_ascii=False))
+        sys.exit(1)

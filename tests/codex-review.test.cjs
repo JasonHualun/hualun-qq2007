@@ -1,0 +1,157 @@
+// 在内存中执行实际插件方法。终端、文件、计时器、消息投递全部替身化。
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const {test} = require("node:test");
+const read = name => fs.readFileSync(__dirname + "/../mods/hualun-" + name + "/main.js", "utf8");
+const agents = read("agents"), chat = read("chat"), spawn = read("spawn");
+function section(src, start, end) {
+  const i = src.indexOf(start), j = src.indexOf(end, i + 1);
+  assert(i >= 0 && j > i, start);
+  return src.slice(i,j);
+}
+const cut = (a,b) => section(chat,a,b);
+const method = (src,start) => section(src,start,"\n  }") + "\n  }";
+const card = {addr:"t1",pid:42,id:"q",title:"题目",options:["甲","乙"]};
+
+test("卡片保持：切换、空快照、短暂忙碌、其他对话和已回答事件", () => {
+  const store = {};
+  const shared = k => store[k];
+  const sync = Function("shared","setShared","return ({"+method(chat,"  syncCodexQuestion(")+"})")(shared,(k,v)=>store[k]=v);
+  const render = Function("shared","all","viewingAddrs",`
+    const blockedCands=[], focusedBlocked=null, collapsed=false, skip=()=>false;
+    ${section(agents,'    const cards = Object.values(shared("hualun.codexQuestions")','    // 挂了 10 分钟')}
+    return this.choice?.codex?.id;
+  `);
+  const ctx = {}, show = () => render.call(ctx,shared,["t1","t2"].map(address=>({address,state:"live"})),()=>new Set(["t2"]));
+  sync.syncCodexQuestion("t1",42,"one",{question:card});
+  assert.equal(show(),"q");
+  ctx.choiceBusy=true;
+  sync.syncCodexQuestion("t1",42,"one",{});
+  sync.syncCodexQuestion("t2",45,"two",{question:{...card,id:"another"}});
+  assert.equal(show(),"q");
+  ctx.choiceBusy=false;
+  sync.syncCodexQuestion("t1",42,"one",{resolvedQuestion:"q"});
+  assert.equal(show(),"another");
+});
+
+test("校验失败可再点，发送失败可重试，连点和成功后不重复发", async () => {
+  let count=0, valid=false;
+  const exec=async(cmd,args)=>{
+    if(cmd==="python3")return {code:0,stdout:JSON.stringify(valid?card:null)};
+    if(args[0]==="get")return {stdout:JSON.stringify({status:{app:"codex",state:"done"},foreground:{pid:42}})};
+    assert.deepEqual(args,["send","t1","我选第2项：乙"]);
+    return {code: ++count===1?1:0};
+  };
+  const a=Function("exec","TALK","notify","return ({"+method(agents,"  async answerCodex(")+"})")(exec,()=>"",()=>{});
+  const pick=()=>a.answerCodex({codex:card},2);
+  await pick(); assert.equal(count,0);
+  valid=true;await pick(); assert(!a.answeredCodex?.has("q"));
+  await Promise.all([pick(),pick()]);await pick();assert.equal(count,2);
+});
+
+test("只读恢复不依赖残缺的前台参数，不继承可写选项", () => {
+  const f=Function(section(agents,"const CLI_KINDS =","// 启动前先把人设")+";return {flagsOfTerm,recOfLabels,resumeArgv}")();
+  const sid="11111111-1111-1111-1111-111111111111";
+  const g={argv:["codex","--model","example","--sandbox","read-only"],foreground:{argv:["codex","--no-daemon"]},
+    labels:{"qq.perm":"read","qq.agent":"codex","qq.session":sid,"qq.flags":JSON.stringify(["--yolo","-s","workspace-write"])}};
+  const flags=f.flagsOfTerm("codex",g);
+  assert(flags.includes("read-only") && flags.includes("example"));
+  const r=f.recOfLabels(g);
+  assert(r.readOnly);
+  assert.deepEqual(f.resumeArgv(r),["codex","--no-daemon","--sandbox","read-only","--ask-for-approval","never","resume",sid]);
+  assert(agents.includes('if (!rec.readOnly && L["qq.perm"] !== "read" && !hasReadSandbox(argv)) await trustDir'));
+});
+
+test("默认档位不可用时按型号回退",()=>{
+  const cmd=Function("opt","let cmd;const base=[],tail='',task='test';"+section(spawn,'      base.push("--keep"', '    }\n    else if (pid === "pi")')+"return cmd;");
+  const args=cmd({pv:{defaultLevel:"max"},levels:["low","medium"],preferred:"medium",sub:"sample"});
+  assert(args.includes('model_reasoning_effort="medium"') && args.includes("--no-daemon"));
+});
+
+function fixture() {
+  const sends=[],tasks=[],memory=new Map();
+  const env={state:"done",side:false};
+  const storage={getItem:k=>memory.get(k),setItem:(k,v)=>memory.set(k,v),removeItem:k=>memory.delete(k)};
+  const exec=async(cmd,args)=>{
+    if(cmd==="python3") return {code:0,stdout:JSON.stringify({ready:!env.side,sideOpen:env.side})};
+    if(args[0]==="get")return {code:0,stdout:JSON.stringify({status:{app:"codex",state:env.state},foreground:{pid:42}})};
+    assert.equal(args[0],"send");sends.push(args.at(-1));return {code:0};
+  };
+  const Chat=Function("exec","sessionStorage",cut("const normMsg =", "// 48 个")+ `
+    const isWin=()=>false,home=()=>"",shared=()=>null,nowHM=()=>"test",asleepOf=()=>false,isFalseAgyBlocked=()=>false,
+      stateOf=g=>g.status.state,busyOf=()=>false,retryable=()=>false,erroredOf=()=>false,hcErr=x=>x,notify=()=>{};
+    return class Chat {
+      constructor(){
+        this.cache=new Map();this.addr=this.shown="one";this.working=true;this.isCodex=true;this.msgs=[];this.pics=[];
+        ${cut("    this.pendingByAddr = new Map", "    this.compactingByAddr =")}
+      }
+      pinBottom(){} load(){}
+      ${cut("  saveCodexOutbox()","  restoreToInput(")}
+      ${method(chat,"  pauseCodexQueue(")}
+      ${cut("  expireStaleQueued(", "  recallSent(")}
+      ${cut("  snapshotBase(addr", "  compact(cx, focus")}
+      ${method(chat,"  send(cx, raw)")}
+    }`)(exec,storage);
+  const cx={notify(){},spawn:f=>tasks.push(f(cx)),timer:{after(){}}};
+  return {Chat,env,sends,cx,settle:async()=>{while(tasks.length) await Promise.all(tasks.splice(0));}};
+}
+
+test("无 PID 时仍能暂停、重载；长消息不误消，未确认时禁止后发先至",async()=>{
+  const {Chat,cx,settle,sends}=fixture();
+  const prefix="文".repeat(1800);
+  let c=new Chat();
+  c.send(cx,prefix+"甲");c.send(cx,"下一条");
+  c.pauseCodexQueue(cx,"one",true);
+  c=new Chat(); c.working=false;c.flushWaiting(cx,"one");await settle();
+  assert.equal(sends.length,0);
+  c.pauseCodexQueue(cx,"one",false);c.flushWaiting(cx,"one");await settle();
+  assert.equal(sends.length,1);
+  c=new Chat(); c.working=false;
+  assert.equal(c.reconcilePending("one",[{who:"me",text:prefix+"乙"}]),false);
+  c.flushWaiting(cx,"one");await settle();assert.equal(sends.length,1);
+  c.reconcilePending("one",[{who:"me",text:prefix+"甲"}]);c.flushWaiting(cx,"one");await settle();
+  assert.deepEqual(sends,[prefix+"甲","下一条"]);
+});
+
+test("旁问未提交且切走不会锁死；后台真实旁问关闭后才放行",async()=>{
+  const {Chat,cx,settle,sends,env}=fixture(),c=new Chat();
+  env.state="blocked";c.askBtw(cx,"one","Q","codex");c.shown="two";await settle();
+  assert(!c.codexSide.has("one")&&!c.sideRunning.has("one"));
+  c.shown="one";c.send(cx,"待发");c.shown="two";c.working=false;
+  env.state="done";env.side=true;c.flushWaitingBg(cx);await settle();assert.equal(sends.length,0);
+  env.side=false;c.flushWaitingBg(cx);await settle();assert.deepEqual(sends,["待发"]);
+});
+
+test("后台提问不要求先打开，读失败时保留，确认答复后才撤卡", async () => {
+  const state={"hualun.chatViewAddr":"other"};
+  const rows=[{agent:"codex",state:"live",status:"working",turn:1,address:"t1"}];
+  let data={question:card};
+  const exec=async (cmd,args)=>{
+    if(cmd==="hc")return {stdout:JSON.stringify({status:{app:"codex"},foreground:{pid:42},title:"Action Required"})};
+    assert.deepEqual(args.slice(1),["codex-card","42"]);
+    return {code:0,stdout:JSON.stringify(data)};
+  };
+  const ctx=Function("exec","checking","shared","setShared","TALK",
+    "return ({"+method(agents,"  async backgroundCodexCards(")+"})")(exec,()=>false,k=>state[k],(k,v)=>state[k]=v,()=>"reader");
+  const refresh=()=>ctx.backgroundCodexCards(rows);
+  await refresh();
+  const pending=()=>state["hualun.codexQuestions"].t1;
+  assert.equal(pending().id,"q");
+  data={}; await refresh(); assert.equal(pending().id,"q");
+  data={question:null,resolvedQuestion:"different"}; await refresh(); assert.equal(pending().id,"q");
+  data={question:null,resolvedQuestion:"q"};await refresh();assert.equal(pending(),undefined);
+});
+
+test("人设匹配本地和豆包终端，普通 shell 不接收；豆包数字会话号独立校验",()=>{
+  const api=Function(section(agents,"const CLI_KINDS =","// 启动前先把人设")+
+    ";return {validSession,cliKindOf}")();
+  const matches=Function("cliKindOf","t","for(let i=0;i<1;i++){"+
+    section(agents,"const appHint =","const tn = tabNameOf")+
+    "return true;}return false;");
+  for(const cmd of ["doubao","herdr-local-dsh","codex","agy"])
+    assert(matches(api.cliKindOf,{argv:[cmd]}));
+  assert(matches(api.cliKindOf,{report:{app:"hualun-dsh"}}));
+  assert(!matches(api.cliKindOf,{argv:["zsh"]}));
+  assert(api.validSession("doubao","123456"));
+  assert(!api.validSession("codex","123456"));
+});

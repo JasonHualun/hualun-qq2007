@@ -245,6 +245,11 @@ export default class HualunWallet extends View {
           .child(unread > 0 ? `📒 记忆本 ★${unread}` : "📒 记忆本"))
         .child(div().id("hub-t-wal").relative().px(9).h(24).flex().items_center().rounded(4)
           .bg("#ffffff").text_size(11.5).font_bold().text_color(pal.primaryDark).child("💰 额度"))
+        .child(div().id("hub-models").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+          .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
+          .on_click(() => openOverlay({ mod: "hualun-bg", kind: "dialog", key: "hualun-model-panel",
+            width: 388, height: 436, props: { modelsOnly: true } }))
+          .child("🔄 模型切换"))
         .child(div().flex_1())
         .child(div().id("wal-refresh").relative().px(8).h(22).flex().items_center().rounded(3).cursor_pointer()
           .bg(pal.btnTop).border_1().border_color(pal.btnBorder).text_size(11.5).text_color(pal.btnText)

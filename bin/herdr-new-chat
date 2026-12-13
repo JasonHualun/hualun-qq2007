@@ -39,10 +39,10 @@ MODELS_FILE = os.path.join(HQ_DATA, "models.json")
 HERDR_APP = os.path.join(HOME, ".local/bin/herdr-app")
 HC_BIN = "hc"
 
-SUPPORTED_PROVIDERS = ("claude", "gemini", "codex", "pi", "ollama", "deepseek", "codebuddy")
+SUPPORTED_PROVIDERS = ("claude", "gemini", "codex", "pi", "ollama", "deepseek", "codebuddy", "doubao")
 # 每家 provider 实际要启动的命令（检查有没有装用）
 # deepseek：用 Claude Code 外壳跑 DeepSeek 的 deepseek-code 启动器（单独配置目录，见 docs/INSTALL.md）
-PROVIDER_CMD = {"claude": "claude", "gemini": "agy", "codex": "codex", "pi": "pi", "ollama": "ollama", "deepseek": "deepseek-code", "codebuddy": "codebuddy"}
+PROVIDER_CMD = {"claude": "claude", "gemini": "agy", "codex": "codex", "pi": "pi", "ollama": "ollama", "deepseek": "deepseek-code", "codebuddy": "codebuddy", "doubao": "doubao"}
 SHELL_NAMES = {"zsh", "bash", "fish", "sh", "dash", "-zsh", "-bash", "-sh", "login"}
 # ollama 模型名只许这些字符（如 qwen3:8b、library/llama3.2:latest），不许以 - 开头
 OLLAMA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -151,7 +151,7 @@ def build_launch_argv(pv, submodel=None, level=None, persona=""):
             full = "gemini-4-neon-medium"
         return ["agy", "--model", full]
     if pid == "codex":
-        argv = ["codex"]
+        argv = ["codex", "--no-daemon"]
         if m:
             argv += ["--model", m]
         if lv:
@@ -192,6 +192,8 @@ def build_launch_argv(pv, submodel=None, level=None, persona=""):
         if full_prompt:
             argv += ["--append-system-prompt", full_prompt]
         return argv
+    if pid == "doubao":
+        return ["doubao", *(["--model", m] if m else []), *(["--effort", lv] if lv else [])]
     if pid == "ollama":
         model_name = m or pv.get("defaultModel") or ""
         if not model_name:
@@ -199,6 +201,9 @@ def build_launch_argv(pv, submodel=None, level=None, persona=""):
         if not OLLAMA_NAME_RE.match(model_name):
             raise CliError(f"本地模型名不合法：{model_name!r}（只能有字母、数字和 . _ : / -）")
         # 模型名作为独立参数传给 ollama，不经过 shell 拼接；ollama 服务要先开着（Ollama.app 或 ollama serve）
+        bridge = os.path.join(HOME, ".local/bin/herdr-local-dsh")
+        if os.access(bridge, os.X_OK) and os.path.isfile(os.path.join(HOME, ".dsh/profiles/headless/cordis.yml")):
+            return [bridge, "--model", model_name]
         return ["ollama", "run", model_name]
     argv = ["deepseek-code" if pid == "deepseek" else "claude"]
     if m:
@@ -439,6 +444,18 @@ def main():
 
     models_cfg = load_models()
     provider = args.model or (bot.get("model") if bot else None) or models_cfg.get("defaultProvider")
+    if os.path.exists(os.path.join(HQ_DATA, "model-switch.json")):
+        import runpy
+        resolve = runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "herdr-model-switch"))["routed"]
+        try:
+            target = resolve(HQ_DATA, provider, bot)
+        except ValueError as exc:
+            raise CliError(str(exc))
+        if target != provider:
+            provider = target
+            args.submodel = args.level = None
+            if bot:
+                bot = dict(bot, model=target, submodel=None, level=None)
     pv = resolve_provider(models_cfg, provider)
     provider = pv["id"]
     submodel = args.submodel if args.submodel is not None else (bot.get("submodel") if bot else None)

@@ -14,19 +14,44 @@ const DEFAULT_PAL = {
 
 const gloss = (el, top, bottom, h) => el.relative().bg(bottom).child(div().absolute().top(0).left(0).right(0).h(h / 2).bg(top));
 
+const TOKEN_COLORS = {
+  claude: "#e07a1f",
+  gemini: "#2475c9",
+  codex: "#1f9d55",
+  pi: "#7c3aed",
+  codebuddy: "#0891b2",
+};
+
+const fmtTokens = (n) => {
+  const v = Number(n || 0);
+  if (v <= 0) return "0";
+  if (v >= 1e8) return `${(v / 1e8).toFixed(v >= 1e9 ? 1 : 2)} 亿`;
+  if (v >= 1e4) return `${(v / 1e4).toFixed(v >= 1e6 ? 0 : 1)} 万`;
+  return String(Math.round(v));
+};
+
+const fmtTokensShort = (n) => {
+  const v = Number(n || 0);
+  if (v <= 0) return "—";
+  if (v >= 1e8) return `${(v / 1e8).toFixed(1)}亿`;
+  if (v >= 1e4) return `${Math.round(v / 1e4)}万`;
+  return String(Math.round(v));
+};
+
 export default class HualunWallet extends View {
   init(_p, cx) {
     this.overlayId = props()?.overlay;
     if (this.overlayId) setShared("hualun.hubOverlayId", this.overlayId);
     this.loading = true;
     this.error = "";
-    this.data = { updatedAt: "", accounts: [], apiBalances: [], credits: [], todayUsd: 0, summary: {} };
+    this.data = { updatedAt: "", accounts: [], apiBalances: [], credits: [], todayUsd: 0, tokenLedger: null, summary: {} };
     this.editAccId = null;
     this.editExpAccId = null;
     this.confirmDelAcc = null;
     this.confirmSwitch = null; // "claude" | "gemini"
     this.confirmRestart = false;
     this.restarting = false;
+    this.tokenRange = "7d"; // "today" | "7d" | "30d" | "90d" | "all"
     this.renameIn = InputState.new({ placeholder: "输入账号昵称，如 Gemini 主号" });
     this.expIn = InputState.new({ placeholder: "到期日 YYYY-MM-DD（如 2027-03-09）" });
     this.refresh(cx, false);
@@ -186,6 +211,22 @@ export default class HualunWallet extends View {
     const accounts = this.data.accounts || [];
     const apiBalances = this.data.apiBalances || [];
     const unread = shared("hualun.memoryUnread") || 0;
+    const tl = this.data.tokenLedger || null;
+    const tlToday = tl?.today || { date: "", total: 0, in: 0, out: 0, cache: 0, turns: 0, providers: [], yesterdayTotal: 0 };
+    const tlRanges = tl?.ranges || {};
+    const curRangeKey = this.tokenRange || "7d";
+    const curRange = tlRanges[curRangeKey] || tlRanges["7d"] || { label: "近 7 天", total: 0, turns: 0, avgPerDay: 0, activeDays: 0, providers: [], chartTitle: "近 7 天每日走势", bars: [] };
+    const curBars = curRange.bars || [];
+    const curMaxBar = Math.max(1, ...curBars.map((b) => Number(b.total || 0)));
+    const tlYest = Number(tlToday.yesterdayTotal || 0);
+    const tlDiffPct = tlYest > 0 ? Math.round(((tlToday.total - tlYest) / tlYest) * 100) : null;
+    const RANGE_TABS = [
+      { id: "today", label: "今日" },
+      { id: "7d", label: "7天" },
+      { id: "30d", label: "1个月" },
+      { id: "90d", label: "3个月" },
+      { id: "all", label: "全部" },
+    ];
 
     return v_flex().size_full().bg(pal.chatBg).border_1().border_color(pal.barBorder).rounded(6).overflow_hidden()
       // Title bar (unified 4-tab Steward Hub)
@@ -221,7 +262,7 @@ export default class HualunWallet extends View {
         .child(div().flex_1().text_size(12).font_semibold().text_color(pal.dark ? "#fde68a" : "#7a4d00")
           .child(this.confirmSwitch === "claude"
             ? "确认拉起官方 Claude 切号登录？会自动退出旧登录并弹浏览器授权新号"
-            : "确认打开官方 Gemini (agy) 切号窗口？进入后输入 /logout，再点弹出的网页链接授权新号"))
+            : "确认拉起官方 Gemini (agy) 切号登录？会自动退出旧登录态并弹浏览器授权新号"))
         .child(this.renderBtn(pal, "wal-sw-yes", "立即打开官方登录", "green", (_e, cx) => this.runSwitch(cx, this.confirmSwitch)))
         .child(this.renderBtn(pal, "wal-sw-no", "取消", "normal", (_e, cx) => { this.confirmSwitch = null; cx.notify(); }))))
       // Confirmation banner for reconnecting old Gemini sessions to newly logged-in account
@@ -243,6 +284,88 @@ export default class HualunWallet extends View {
         .text_size(12).text_color("#cf1322").child(this.error)))
       // Scrollable body
       .child(v_flex().id("wal-body").flex_1().min_h(0).overflow_y_scroll().p(12).gap(12)
+        // Section 0: Daily Token Ledger (all Agents)
+        .child(v_flex().gap(8)
+          .child(h_flex().items_center().justify_between().px(2).gap(6)
+            .child(div().text_size(12.5).font_bold().text_color(pal.navText).child("📊 Token 总账"))
+            .child(h_flex().gap(4).items_center()
+              .children(RANGE_TABS.map((rt) => {
+                const active = curRangeKey === rt.id;
+                return div().id(`wal-rng-${rt.id}`).px(8).h(22).flex().items_center().rounded(4).cursor_pointer()
+                  .text_size(11).font_semibold()
+                  .bg(active ? pal.primary : pal.msgBg)
+                  .border_1().border_color(active ? pal.primary : pal.borderSoft)
+                  .text_color(active ? "#ffffff" : pal.text)
+                  .hover((s) => s.opacity(0.88))
+                  .on_click((_e, cx) => { this.tokenRange = rt.id; cx.notify(); })
+                  .child(rt.label);
+              }))))
+          .when(!tl, (el) => el.child(div().p(12).rounded(6).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
+            .text_size(11.5).text_color(pal.headSub).child(this.loading ? "正在汇总各 Agent 用量…" : "暂无 Token 记录")))
+          .when(Boolean(tl), (el) => el
+            // Row 1: 3 KPI summary cards
+            .child(h_flex().w_full().gap(8)
+              .child(v_flex().flex_1().p(10).gap(3).rounded(6)
+                .bg(curRangeKey === "today" ? (pal.dark ? "#18283a" : "#edf6ff") : pal.msgBg)
+                .border_1().border_color(curRangeKey === "today" ? pal.primary : pal.borderSoft)
+                .child(div().text_size(11).font_semibold().text_color(pal.headSub).child("今日已用"))
+                .child(div().text_size(20).font_bold().text_color(pal.primary).child(fmtTokens(tlToday.total)))
+                .child(div().text_size(10.5).text_color(pal.headSub).child(
+                  tlDiffPct === null
+                    ? `${tlToday.turns || 0} 次对话`
+                    : `${tlToday.turns || 0} 次 · 较昨日 ${tlDiffPct >= 0 ? "+" : ""}${tlDiffPct}%`)))
+              .child(v_flex().flex_1().p(10).gap(3).rounded(6)
+                .bg(curRangeKey !== "today" && curRangeKey !== "all" ? (pal.dark ? "#18283a" : "#edf6ff") : pal.msgBg)
+                .border_1().border_color(curRangeKey !== "today" && curRangeKey !== "all" ? pal.primary : pal.borderSoft)
+                .child(div().text_size(11).font_semibold().text_color(pal.headSub).child(curRangeKey === "today" ? "近 7 天合计" : `${curRange.label}合计`))
+                .child(div().text_size(20).font_bold().text_color(pal.text).child(fmtTokens(curRangeKey === "today" ? tl.weekTotal : curRange.total)))
+                .child(div().text_size(10.5).text_color(pal.headSub).child(
+                  curRangeKey === "today"
+                    ? `日均 ${fmtTokens(tlRanges["7d"]?.avgPerDay || 0)}`
+                    : `日均 ${fmtTokens(curRange.avgPerDay || 0)} · ${curRange.turns || 0} 次`)))
+              .child(v_flex().flex_1().p(10).gap(3).rounded(6)
+                .bg(curRangeKey === "all" ? (pal.dark ? "#18283a" : "#edf6ff") : pal.msgBg)
+                .border_1().border_color(curRangeKey === "all" ? pal.primary : pal.borderSoft)
+                .child(div().text_size(11).font_semibold().text_color(pal.headSub).child("历史总账"))
+                .child(div().text_size(20).font_bold().text_color(pal.text).child(fmtTokens(tl.allTimeTotal)))
+                .child(div().text_size(10.5).text_color(pal.headSub).child(`已记录 ${tl.trackedDays || 0} 天`))))
+            // Row 2: Per-model breakdown + trend chart
+            .child(v_flex().w_full().p(12).gap(10).rounded(6).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
+              // Per-Agent breakdown for selected range
+              .child(v_flex().gap(6)
+                .child(h_flex().items_center().justify_between()
+                  .child(div().text_size(11.5).font_bold().text_color(pal.text).child(`${curRange.label} · 各大模型分开统计`))
+                  .child(div().text_size(10.5).text_color(pal.headSub).child(`共 ${(curRange.providers || []).length} 家有消耗`)))
+                .when((curRange.providers || []).length === 0, (b) => b.child(div().text_size(11).text_color(pal.headSub).child("该时间段暂无消耗")))
+                .children((curRange.providers || []).map((p, pi) => {
+                  const col = TOKEN_COLORS[p.id] || pal.primary;
+                  const barW = Math.max(6, Math.round((Math.min(100, Number(p.pct || 0)) / 100) * 180));
+                  return h_flex().id(`wal-tp-${curRangeKey}-${pi}`).w_full().gap(8).items_center().py(2)
+                    .child(h_flex().w(96).flex_none().gap(6).items_center()
+                      .child(div().w(8).h(8).rounded(4).bg(col).flex_none())
+                      .child(div().text_size(11.5).font_bold().text_color(pal.text).child(p.label)))
+                    .child(div().w(180).h(8).flex_none().rounded(4).bg(pal.secTop).overflow_hidden()
+                      .child(div().h_full().w(barW).rounded(4).bg(col)))
+                    .child(div().w(68).flex_none().text_size(12).font_bold().text_color(col).child(fmtTokens(p.total)))
+                    .child(div().w(44).flex_none().text_size(11).font_semibold().text_color(pal.text).child(`${Math.round(p.pct || 0)}%`))
+                    .child(div().flex_1().text_size(10.5).text_color(pal.headSub).child(`${p.turns || 0} 次对话`));
+                })))
+              .child(div().w_full().h(1).bg(pal.borderSoft))
+              // Trend vertical bar chart
+              .child(v_flex().gap(6)
+                .child(div().text_size(11.5).font_bold().text_color(pal.text).child(curRange.chartTitle || "走势"))
+                .child(h_flex().w_full().gap(6).items_end().pt(4)
+                  .children(curBars.map((b, bi) => {
+                    const isHi = Boolean(b.highlight);
+                    const barH = b.total > 0 ? Math.max(6, Math.round((Number(b.total) / curMaxBar) * 64)) : 2;
+                    const barCol = isHi ? pal.primary : (b.total > 0 ? (pal.dark ? "#4b8bc5" : "#8ec5f5") : pal.borderSoft);
+                    return v_flex().id(`wal-td-${curRangeKey}-${bi}`).flex_1().items_center().gap(4)
+                      .child(div().text_size(10.5).font_semibold().text_color(isHi ? pal.primary : pal.headSub).child(fmtTokensShort(b.total)))
+                      .child(v_flex().w_full().h(68).items_center().justify_end()
+                        .child(div().w(30).h(barH).rounded_t(4).bg(barCol)))
+                      .child(div().text_size(10.5).font_semibold().text_color(isHi ? pal.primary : pal.text).child(b.label))
+                      .child(div().text_size(10).text_color(pal.headSub).child(b.topProvider || " "));
+                  })))))))
         // Section 1: Subscription multi-account tracker (Claude & Gemini)
         .child(v_flex().gap(6)
           .child(h_flex().items_center().justify_between().px(2).gap(6)

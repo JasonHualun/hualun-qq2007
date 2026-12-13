@@ -10,10 +10,12 @@ Subcommands:
   set-credit     --id ID --remaining VAL [--unit U] [--note N]  Update manual credit balance (CodeBuddy/Doubao/custom)
 """
 import argparse
+import glob
 import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -406,12 +408,19 @@ def do_scan(force: bool = False):
         except Exception:
             pass
 
+    token_ledger = {}
+    try:
+        token_ledger = collect_token_ledger(data_dir, days_limit=7)
+    except Exception:
+        token_ledger = {}
+
     print(json.dumps({
         "updatedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "accounts": accounts,
         "apiBalances": [deepseek],
         "credits": credits,
         "todayUsd": today_usd,
+        "tokenLedger": token_ledger,
         "summary": {
             "accountCount": len(accounts),
             "readySwitchCount": sum(1 for x in accounts if x["canSwitchBack"]),
@@ -561,10 +570,10 @@ def do_switch_account(provider: str):
         print(json.dumps({"ok": True, "message": "已拉起官方 Claude 登录流程，浏览器授权完成后点「🔄 强刷」即可入账"}, ensure_ascii=False))
         return
     elif p == "gemini":
-        # Launch agy in a clean Terminal window and prompt /logout (agy has no /login; OAuth link opens automatically after /logout)
-        cmd = 'echo "正在打开 Gemini (agy)，进入后输入 /logout，按弹出的链接完成新号网页授权即可（没有 /login 命令）："; echo "切号完成后回 Herdr 额度面板点「🔄 强刷」和「♻️ 重连旧会话」即可无缝续聊！"; agy'
+        # Official Antigravity CLI: always logout first (clears stale/dropped credentials), then login (opens browser OAuth automatically)
+        cmd = 'echo "正在清理旧 Gemini 登录态并拉起浏览器登录…"; agy logout >/dev/null 2>&1 || true; agy login; echo "切号完成后回 Herdr 额度面板点「🔄 强刷」和「♻️ 重连旧会话」即可无缝续聊！"'
         _open_in_terminal(cmd, "switch-gemini")
-        print(json.dumps({"ok": True, "message": "已打开 Gemini (agy) 登录窗口，切号完成后回本面板点「♻️ 重连旧会话」即可用新号续聊"}, ensure_ascii=False))
+        print(json.dumps({"ok": True, "message": "已自动清理旧登录态并拉起官方 Gemini 浏览器登录，授权完成后点「🔄 强刷」和「♻️ 重连旧会话」即可无缝续聊"}, ensure_ascii=False))
         return
     raise ValueError(f"暂不支持一键切换：{provider}")
 
@@ -725,6 +734,503 @@ def do_restart_sessions(provider: str):
     }, ensure_ascii=False))
 
 
+TOKEN_PROVIDER_LABELS = {
+    "claude": "Claude",
+    "gemini": "Gemini",
+    "codex": "Codex",
+    "pi": "DeepSeek(Pi)",
+    "codebuddy": "CodeBuddy",
+}
+
+
+def _ts_to_bj_day(val) -> str:
+    ts = parse_iso_ts(val)
+    if not ts:
+        return ""
+    return datetime.fromtimestamp(ts, BJ_TZ).strftime("%Y-%m-%d")
+
+
+def _add_bucket(by_day: dict, day: str, inp: int, out: int, cache: int, total: int, turns: int = 1):
+    if not day or total <= 0:
+        return
+    b = by_day.get(day)
+    if b is None:
+        by_day[day] = {"in": inp, "out": out, "cache": cache, "total": total, "turns": turns}
+    else:
+        b["in"] += inp
+        b["out"] += out
+        b["cache"] += cache
+        b["total"] += total
+        b["turns"] += turns
+
+
+def _parse_claude_jsonl(path: str) -> dict:
+    by_day = {}
+    seen = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if '"usage"' not in line or '"assistant"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if obj.get("type") != "assistant":
+                    continue
+                msg = obj.get("message") or {}
+                usage = msg.get("usage")
+                if not isinstance(usage, dict):
+                    continue
+                day = _ts_to_bj_day(obj.get("timestamp"))
+                if not day:
+                    continue
+                inp = int(usage.get("input_tokens") or 0)
+                out = int(usage.get("output_tokens") or 0)
+                cache = int(usage.get("cache_read_input_tokens") or 0) + int(usage.get("cache_creation_input_tokens") or 0)
+                tot = inp + out + cache
+                if tot <= 0:
+                    continue
+                mid = str(msg.get("id") or "")
+                if mid:
+                    prev = seen.get(mid)
+                    if prev is None or tot >= prev[4]:
+                        seen[mid] = (day, inp, out, cache, tot)
+                else:
+                    _add_bucket(by_day, day, inp, out, cache, tot, 1)
+    except Exception:
+        return {}
+    for day, inp, out, cache, tot in seen.values():
+        _add_bucket(by_day, day, inp, out, cache, tot, 1)
+    return by_day
+
+
+def _parse_gemini_jsonl(path: str) -> dict:
+    by_day = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if '"PLANNER_RESPONSE"' not in line or '"input_tokens"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if obj.get("type") != "PLANNER_RESPONSE":
+                    continue
+                day = _ts_to_bj_day(obj.get("created_at"))
+                if not day:
+                    continue
+                inp = int(obj.get("input_tokens") or 0)
+                out = int(obj.get("output_tokens") or 0)
+                cache = int(obj.get("cache_read_tokens") or 0)
+                tot = inp + out + cache
+                _add_bucket(by_day, day, inp, out, cache, tot, 1)
+    except Exception:
+        return {}
+    return by_day
+
+
+def _parse_pi_jsonl(path: str) -> dict:
+    by_day = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if '"usage"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if obj.get("type") != "message":
+                    continue
+                msg = obj.get("message") or {}
+                if msg.get("role") != "assistant":
+                    continue
+                usage = msg.get("usage")
+                if not isinstance(usage, dict):
+                    continue
+                day = _ts_to_bj_day(obj.get("timestamp"))
+                if not day:
+                    continue
+                inp = int(usage.get("input") or 0)
+                out = int(usage.get("output") or 0) + int(usage.get("reasoning") or 0)
+                cache = int(usage.get("cacheRead") or 0) + int(usage.get("cacheWrite") or 0)
+                tot = int(usage.get("totalTokens") or 0) or (inp + out + cache)
+                _add_bucket(by_day, day, inp, out, cache, tot, 1)
+    except Exception:
+        return {}
+    return by_day
+
+
+def _parse_codebuddy_jsonl(path: str) -> dict:
+    by_day = {}
+    seen = set()
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if '"usage"' not in line or '"inputTokens"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                pd = obj.get("providerData") or {}
+                if not isinstance(pd, dict):
+                    continue
+                usage = pd.get("usage")
+                if not isinstance(usage, dict):
+                    continue
+                req_id = pd.get("conversationRequestId")
+                step = pd.get("stepSeq")
+                if req_id is not None and step is not None:
+                    key = (str(req_id), str(step))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                day = _ts_to_bj_day(obj.get("timestamp"))
+                if not day:
+                    continue
+                inp = int(usage.get("inputTokens") or 0)
+                out = int(usage.get("outputTokens") or 0)
+                cache = 0
+                for det in (usage.get("inputTokensDetails") or []):
+                    if isinstance(det, dict):
+                        cache += int(det.get("cached_tokens") or 0)
+                tot = int(usage.get("totalTokens") or 0) or (inp + out)
+                _add_bucket(by_day, day, inp, out, cache, tot, 1)
+    except Exception:
+        return {}
+    return by_day
+
+
+def _parse_codex_sqlite(path: str) -> dict:
+    by_day = {}
+    if not os.path.isfile(path):
+        return by_day
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            rows = con.execute("SELECT updated_at, tokens_used FROM threads WHERE tokens_used > 0").fetchall()
+        finally:
+            con.close()
+        for upd, tok in rows:
+            day = _ts_to_bj_day(upd)
+            if day and tok:
+                _add_bucket(by_day, day, 0, 0, 0, int(tok), 1)
+    except Exception:
+        return {}
+    return by_day
+
+
+def _parse_codex_jsonl(path: str) -> dict:
+    by_day = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if '"token_count"' not in line and '"total_token_usage"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                payload = obj.get("payload") or {}
+                if not isinstance(payload, dict) or payload.get("type") != "token_count":
+                    continue
+                info = payload.get("info") or {}
+                last = info.get("last_token_usage")
+                if not isinstance(last, dict):
+                    continue
+                day = _ts_to_bj_day(obj.get("timestamp"))
+                if not day:
+                    continue
+                inp = int(last.get("input_tokens") or 0)
+                out = int(last.get("output_tokens") or 0) + int(last.get("reasoning_output_tokens") or 0)
+                cache = int(last.get("cached_input_tokens") or 0)
+                tot = int(last.get("total_tokens") or 0) or (inp + out)
+                _add_bucket(by_day, day, inp, out, cache, tot, 1)
+    except Exception:
+        return {}
+    return by_day
+
+
+def collect_token_ledger(data_dir: Path, days_limit: int = 7) -> dict:
+    """Scan local CLI logs incrementally across all Agents and persist daily token totals (Beijing time)."""
+    ledger_p = data_dir / "token-daily-ledger.json"
+    saved = {"version": 1, "fileCache": {}, "days": {}}
+    if ledger_p.exists():
+        try:
+            loaded = json.loads(ledger_p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and loaded.get("version") == 1:
+                saved = loaded
+                saved.setdefault("fileCache", {})
+                saved.setdefault("days", {})
+        except Exception:
+            pass
+
+    fcache = saved["fileCache"]
+    sources = []
+    for p in glob.glob(str(HOME / ".claude" / "projects" / "*" / "*.jsonl")):
+        sources.append(("claude", p, _parse_claude_jsonl))
+    for p in glob.glob(str(HOME / ".claude" / "projects" / "*" / "*" / "subagents" / "*.jsonl")):
+        sources.append(("claude", p, _parse_claude_jsonl))
+    for p in glob.glob(str(HOME / ".gemini" / "antigravity-cli" / "brain" / "*" / ".system_generated" / "logs" / "transcript.jsonl")):
+        sources.append(("gemini", p, _parse_gemini_jsonl))
+    for p in glob.glob(str(HOME / ".pi" / "**" / "*.jsonl"), recursive=True):
+        sources.append(("pi", p, _parse_pi_jsonl))
+    for p in glob.glob(str(HOME / ".codebuddy" / "projects" / "**" / "*.jsonl"), recursive=True):
+        sources.append(("codebuddy", p, _parse_codebuddy_jsonl))
+    codex_jsonls = glob.glob(str(HOME / ".codex" / "sessions" / "**" / "*.jsonl"), recursive=True)
+    if codex_jsonls:
+        for p in codex_jsonls:
+            sources.append(("codex", p, _parse_codex_jsonl))
+    else:
+        codex_db = str(HOME / ".codex" / "state_5.sqlite")
+        if os.path.isfile(codex_db):
+            sources.append(("codex", codex_db, _parse_codex_sqlite))
+
+    active_paths = set()
+    dirty = False
+    scanned_days = {}  # day -> provider -> {in, out, cache, total, turns}
+
+    for prov, path, parser_fn in sources:
+        active_paths.add(path)
+        try:
+            st = os.stat(path)
+            mtime, size = round(st.st_mtime, 2), st.st_size
+        except OSError:
+            continue
+        ent = fcache.get(path)
+        if ent and ent.get("mtime") == mtime and ent.get("size") == size and ent.get("provider") == prov:
+            by_day = ent.get("byDay") or {}
+        else:
+            by_day = parser_fn(path)
+            fcache[path] = {"provider": prov, "mtime": mtime, "size": size, "byDay": by_day}
+            dirty = True
+        for day, vals in by_day.items():
+            dmap = scanned_days.setdefault(day, {})
+            pb = dmap.get(prov)
+            if pb is None:
+                dmap[prov] = dict(vals)
+            else:
+                pb["in"] += vals["in"]
+                pb["out"] += vals["out"]
+                pb["cache"] += vals["cache"]
+                pb["total"] += vals["total"]
+                pb["turns"] += vals["turns"]
+
+    # Prune deleted files from cache (historical totals remain safely in saved["days"])
+    for dead in [k for k in list(fcache.keys()) if k not in active_paths]:
+        fcache.pop(dead, None)
+        dirty = True
+
+    # Merge scanned days into persistent daily ledger
+    days_store = saved["days"]
+    for day, prov_map in scanned_days.items():
+        day_rec = {"in": 0, "out": 0, "cache": 0, "total": 0, "turns": 0, "byProvider": {}}
+        for prov, v in prov_map.items():
+            if v["total"] <= 0:
+                continue
+            day_rec["in"] += v["in"]
+            day_rec["out"] += v["out"]
+            day_rec["cache"] += v["cache"]
+            day_rec["total"] += v["total"]
+            day_rec["turns"] += v["turns"]
+            day_rec["byProvider"][prov] = {
+                "label": TOKEN_PROVIDER_LABELS.get(prov, prov),
+                "in": v["in"],
+                "out": v["out"],
+                "cache": v["cache"],
+                "total": v["total"],
+                "turns": v["turns"],
+            }
+        if days_store.get(day) != day_rec:
+            days_store[day] = day_rec
+            dirty = True
+
+    if dirty or not ledger_p.exists():
+        saved["updatedAt"] = datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        data_dir.mkdir(parents=True, exist_ok=True)
+        tmp = ledger_p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, ledger_p)
+
+    today_dt = datetime.now(BJ_TZ).date()
+    today_str = today_dt.isoformat()
+    today_raw = days_store.get(today_str) or {"in": 0, "out": 0, "cache": 0, "total": 0, "turns": 0, "byProvider": {}}
+    yest_str = (today_dt - timedelta(days=1)).isoformat()
+    yest_total = int((days_store.get(yest_str) or {}).get("total") or 0)
+
+    def _agg_providers(day_keys: list) -> dict:
+        tot = inp = out = cache = turns = active = 0
+        pmap = {}
+        for dk in day_keys:
+            rec = days_store.get(dk)
+            if not rec or not rec.get("total"):
+                continue
+            active += 1
+            tot += int(rec.get("total") or 0)
+            inp += int(rec.get("in") or 0)
+            out += int(rec.get("out") or 0)
+            cache += int(rec.get("cache") or 0)
+            turns += int(rec.get("turns") or 0)
+            for pid, pv in (rec.get("byProvider") or {}).items():
+                pt = int(pv.get("total") or 0)
+                if pt <= 0:
+                    continue
+                ent = pmap.get(pid)
+                if ent is None:
+                    pmap[pid] = {
+                        "id": pid,
+                        "label": pv.get("label") or TOKEN_PROVIDER_LABELS.get(pid, pid),
+                        "in": int(pv.get("in") or 0),
+                        "out": int(pv.get("out") or 0),
+                        "cache": int(pv.get("cache") or 0),
+                        "total": pt,
+                        "turns": int(pv.get("turns") or 0),
+                    }
+                else:
+                    ent["in"] += int(pv.get("in") or 0)
+                    ent["out"] += int(pv.get("out") or 0)
+                    ent["cache"] += int(pv.get("cache") or 0)
+                    ent["total"] += pt
+                    ent["turns"] += int(pv.get("turns") or 0)
+        plist = sorted(pmap.values(), key=lambda x: x["total"], reverse=True)
+        for p in plist:
+            p["pct"] = round((p["total"] / tot) * 100, 1) if tot > 0 else 0.0
+        return {
+            "in": inp,
+            "out": out,
+            "cache": cache,
+            "total": tot,
+            "turns": turns,
+            "activeDays": active,
+            "providers": plist,
+        }
+
+    def _bars_by_day(num_days: int) -> list:
+        bars = []
+        for off in range(num_days - 1, -1, -1):
+            d_str = (today_dt - timedelta(days=off)).isoformat()
+            rec = days_store.get(d_str) or {}
+            t = int(rec.get("total") or 0)
+            top_p = ""
+            if rec.get("byProvider"):
+                best = max(rec["byProvider"].items(), key=lambda kv: kv[1].get("total", 0))
+                top_p = best[1].get("label") or best[0]
+            bars.append({
+                "key": d_str,
+                "label": "今天" if off == 0 else ("昨天" if off == 1 else d_str[5:]),
+                "total": t,
+                "turns": int(rec.get("turns") or 0),
+                "topProvider": top_p,
+                "highlight": off == 0,
+            })
+        return bars
+
+    def _bars_by_chunks(num_days: int, chunk_size: int) -> list:
+        # Chronological chunks ending today (e.g. 30 days / 5 days = 6 bars)
+        bars = []
+        all_d = [(today_dt - timedelta(days=off)).isoformat() for off in range(num_days - 1, -1, -1)]
+        for i in range(0, len(all_d), chunk_size):
+            chunk = all_d[i:i + chunk_size]
+            agg = _agg_providers(chunk)
+            lbl = f"{chunk[0][5:]}~{chunk[-1][8:]}" if chunk[0][:7] == chunk[-1][:7] else f"{chunk[0][5:]}~{chunk[-1][5:]}"
+            top_p = agg["providers"][0]["label"] if agg["providers"] else ""
+            bars.append({
+                "key": chunk[-1],
+                "label": lbl,
+                "total": agg["total"],
+                "turns": agg["turns"],
+                "topProvider": top_p,
+                "highlight": i + chunk_size >= len(all_d),
+            })
+        return bars
+
+    def _bars_by_month(day_keys: list, max_bars: int = 8) -> list:
+        months = {}
+        for dk in day_keys:
+            ym = dk[:7]
+            months.setdefault(ym, []).append(dk)
+        sorted_yms = sorted(months.keys())[-max_bars:]
+        cur_ym = today_str[:7]
+        bars = []
+        for ym in sorted_yms:
+            agg = _agg_providers(months[ym])
+            top_p = agg["providers"][0]["label"] if agg["providers"] else ""
+            bars.append({
+                "key": ym,
+                "label": "本月" if ym == cur_ym else f"{int(ym[5:7])}月",
+                "total": agg["total"],
+                "turns": agg["turns"],
+                "topProvider": top_p,
+                "highlight": ym == cur_ym,
+            })
+        return bars
+
+    keys_7 = [(today_dt - timedelta(days=o)).isoformat() for o in range(7)]
+    keys_30 = [(today_dt - timedelta(days=o)).isoformat() for o in range(30)]
+    keys_90 = [(today_dt - timedelta(days=o)).isoformat() for o in range(90)]
+    keys_all = sorted(days_store.keys())
+
+    agg_today = _agg_providers([today_str])
+    agg_7 = _agg_providers(keys_7)
+    agg_30 = _agg_providers(keys_30)
+    agg_90 = _agg_providers(keys_90)
+    agg_all = _agg_providers(keys_all)
+
+    bars_7 = _bars_by_day(7)
+    ranges = {
+        "today": {**agg_today, "label": "今日", "spanDays": 1, "avgPerDay": agg_today["total"], "chartTitle": "近 7 天每日走势", "bars": bars_7},
+        "7d": {**agg_7, "label": "近 7 天", "spanDays": 7, "avgPerDay": round(agg_7["total"] / 7), "chartTitle": "近 7 天每日走势", "bars": bars_7},
+        "30d": {**agg_30, "label": "近 1 个月", "spanDays": 30, "avgPerDay": round(agg_30["total"] / 30), "chartTitle": "近 30 天走势（每 5 天）", "bars": _bars_by_chunks(30, 5)},
+        "90d": {**agg_90, "label": "近 3 个月", "spanDays": 90, "avgPerDay": round(agg_90["total"] / 90), "chartTitle": "近 3 个月按月走势", "bars": _bars_by_month(keys_90, 6)},
+        "all": {**agg_all, "label": "全部总账", "spanDays": max(1, len(keys_all)), "avgPerDay": round(agg_all["total"] / max(1, len(keys_all))), "chartTitle": "历史按月走势", "bars": _bars_by_month(keys_all, 8)},
+    }
+
+    recent_days = []
+    for off in range(max(1, days_limit)):
+        d_str = (today_dt - timedelta(days=off)).isoformat()
+        rec = days_store.get(d_str) or {"in": 0, "out": 0, "cache": 0, "total": 0, "turns": 0, "byProvider": {}}
+        top_p = ""
+        if rec.get("byProvider"):
+            best = max(rec["byProvider"].items(), key=lambda kv: kv[1].get("total", 0))
+            top_p = best[1].get("label") or best[0]
+        recent_days.append({
+            "date": d_str,
+            "label": "今天" if off == 0 else ("昨天" if off == 1 else d_str[5:]),
+            "in": rec["in"],
+            "out": rec["out"],
+            "cache": rec["cache"],
+            "total": rec["total"],
+            "turns": rec["turns"],
+            "topProvider": top_p,
+            "byProvider": rec.get("byProvider") or {},
+        })
+
+    return {
+        "today": {
+            "date": today_str,
+            "yesterdayTotal": yest_total,
+            **agg_today,
+        },
+        "ranges": ranges,
+        "recentDays": recent_days,
+        "weekTotal": agg_7["total"],
+        "monthTotal": agg_30["total"],
+        "quarterTotal": agg_90["total"],
+        "allTimeTotal": agg_all["total"],
+        "trackedDays": len(days_store),
+        "ledgerFile": str(ledger_p),
+    }
+
+
+def do_tokens(days: int = 7):
+    data_dir = get_data_dir()
+    res = collect_token_ledger(data_dir, days_limit=days)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Hualun QQ2007 AI Quota & Wallet Ledger")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -755,6 +1261,9 @@ def main():
     p_rs = sub.add_parser("restart-sessions")
     p_rs.add_argument("--provider", default="gemini", choices=["claude", "gemini"])
 
+    p_tok = sub.add_parser("tokens")
+    p_tok.add_argument("--days", type=int, default=7)
+
     args = parser.parse_args()
     try:
         if args.cmd == "scan":
@@ -771,6 +1280,8 @@ def main():
             do_switch_account(args.provider)
         elif args.cmd == "restart-sessions":
             do_restart_sessions(args.provider)
+        elif args.cmd == "tokens":
+            do_tokens(days=args.days)
     except Exception as e:
         print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
         sys.exit(1)

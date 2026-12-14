@@ -7,6 +7,7 @@ const {execFileSync} = require("node:child_process");
 const root = process.env.SWITCH_TEST_SOURCE || path.join(__dirname,"..");
 const agents = fs.readFileSync(path.join(root,"mods/hualun-agents/main.js"),"utf8");
 const part=(from,to)=>{let i=agents.indexOf(from),j=agents.indexOf(to,i+1);assert(i>=0&&j>i);return agents.slice(i,j)};
+const switchHelpers=part("const restrictedSwitch =","// 从终端标签读出");
 const cfg={defaultProvider:"claude",providers:["claude","codex","gemini"].map(id=>({id,defaultModel:"",defaultLevel:""}))};
 const routes={claude:"codex"};
 const ctx={shared:()=>routes,DEFAULT_MODELS_CFG:cfg,pickerModel:()=>({models:[]})};
@@ -53,6 +54,7 @@ function restart(){
  const state={terms:[shell],route:{gemini:"codex"},answer:"第4页",disk:[]};
  const cx={notify(){},timer:{after:(ms,f)=>{if(ms===500)f()}},spawn:f=>{state.pending=f(cx)}};
  const env={...ctx,DATA:"/mock",trustDir:async()=>{},home:()=>"/mock",terminals:()=>state.terms,spaces:()=>[{id:"space",tabs:[{id:"old",named:!state.unnamed,name:"演示"}]}],
+   agents:()=>state.hidden?[]:[shell],viewingAddrs:()=>new Set(state.view?[shell.address]:[]),localHarness:false,
    switchRoutes:()=>state.route,switchSource:k=>k==="agy"?"gemini":k,notify:w=>warnings.push(w),
    dread:async()=>state.badRoster?"bad":JSON.stringify(a.friendsData),
    run:(action,args)=>{runs.push([action,args]);if(state.failTab)throw Error("tab failed")},
@@ -72,12 +74,16 @@ function restart(){
        if(state.error)return {code:1,stderr:JSON.stringify({error:{kind:state.error}})};
        return {code:0,stdout:JSON.stringify(shell)};
      }
-     if(args[0]==="send"){shell.foreground={name:"codex",argv:["codex"]};shell.status="idle"}
+     if(args[0]==="send" && args.at(-1)==="/exit"){
+       if(state.refuse)return {code:1};
+       shell.foreground={name:"zsh",cwd:"/project"};shell.status=null;
+       state.afterExit?.();
+     }else if(args[0]==="send"){shell.foreground={name:"codex",argv:["codex"]};shell.status="idle"}
      return {code:0};
    }};
  const a=vm.runInNewContext(part("const archiveKey =","function mergeArchive")+part("const CLI_KINDS =","// 启动前先把人设")+
-   part("function tabNameOf","// The sidebar")+"new (class {"+part("  rememberBotTab(","  // 检测新对话")+part("  sleepLost(k,","  sleepIdle(cx, switching=false)")+
-   part("  finishPendingExit(","  async confirmSaved")+part("  async switchWake","  // 休眠对话的最后一来一回")+"})()",env);
+   part("function tabNameOf","// The sidebar")+"new (class {"+part("  rememberBotTab(","  // 检测新对话")+part("  sleepLost(k,","  async confirmSaved")+
+   part("  async switchWake","  // 休眠对话的最后一来一回")+"})()",env);
  Object.assign(a,{friendsData:{friends:[{id:"demo",name:"演示"}]},cx0:cx,bornAt:Date.now(),modelsCfg:cfg,sleepReady:true,sleeping:[],archiveReady:true,archived:[],
    saveSleep(){state.disk=JSON.parse(JSON.stringify(this.sleeping))},archive(z){this.archived.push(z)},
    async confirmSaved(key){events.push([key]);if(state.failSave===key)throw Error("save failed")},
@@ -315,7 +321,7 @@ test("暂停休眠先核实存盘和同轮空闲，退出后只认原终端空 s
          labels:{"qq.bot":"demo"},argv:["zsh"],status:shell?null:"done",status_ms:1,turn:scenario==="changed"?gets:1,
          foreground:shell?{name:"zsh"}:{pid:7,argv:["claude"]}})};
      }};
-   const inst=vm.runInNewContext("new (class { "+part("  sleepIdle(cx, switching=false)","  async switchWake")+" })()",env);
+   const inst=vm.runInNewContext(switchHelpers+"new (class { "+part("  sleepIdle(cx, switching=false)","  async switchWake")+" })()",env);
    Object.assign(inst,{sleepReady:true,archiveReady:true,sleeping:[],saveSleep:()=>{}});
    const cx={timer:{after:(_,f)=>f()},notify:()=>{},spawn:f=>{pending=f(cx)}};
    inst.sleepIdle(cx,true); await pending;
@@ -352,7 +358,7 @@ test("退出超时保留待核实记录，后续巡检只在确认原会话没�
        }
        return {code:0,stdout:JSON.stringify(t)};
      }};
-   const inst=vm.runInNewContext("new (class { "+part("  sleepIdle(cx, switching=false)","  async switchWake")+
+   const inst=vm.runInNewContext(switchHelpers+"new (class { "+part("  sleepIdle(cx, switching=false)","  async switchWake")+
      part("  visibleSleeping() {","\n  }")+"\n  } })()",env);
    Object.assign(inst,{sleepReady:true,archiveReady:true,sleeping:[],saveSleep(){disk=JSON.parse(JSON.stringify(this.sleeping))}});
    const cx={timer:{after:(_,f)=>f()},notify(){},spawn:f=>{task=f(cx)}};
@@ -489,5 +495,134 @@ test("seven Herdr providers: pause, substitute, resume without starting a model"
    const dest=ids[(i+1)%ids.length];
    assert.equal(sw("pause",src,dest).routes[src],dest);
    assert.deepEqual(sw("resume",src).routes,{});
+ }
+});
+
+function activeSwitch(status="done"){
+ const fixture=restart(), {a,state,shell,cx}=fixture;
+ Object.assign(shell,{argv:["zsh","-lic","agy"],turn:14,status,status_ms:1,created_ms:100,
+   foreground:{pid:77,name:"agy",argv:["agy"],cwd:"/project"}});
+ const tick=async(switching=true)=>{
+   a.sleepIdle(cx,switching);
+   await state.pending;
+   await state.pending; // 自动接班沿用点击唤醒的异步任务
+ };
+ return {...fixture,tick};
+}
+test("报错的置顶父窗口、当前聊天和登录阻塞原地自动接班，不抢焦点",async()=>{
+ for(const mode of ["parent","view","auth","blocked"]){
+   const {state,shell,events,runs,warnings,tick,a}=activeSwitch(mode==="auth"?{state:"blocked",kind:"auth"}:mode==="parent"?"error":mode==="blocked"?"blocked":"idle");
+   if(mode==="parent"){
+     shell.pinned=true;
+     state.terms.push({state:"live",parent:shell.address,address:"t8",status:"working"});
+     state.msgs=[{who:"me",text:"还剩两页"}];
+   }else state.view=true;
+   await tick(false);assert.equal(events.length,0);
+   await tick();await tick();
+   assert.deepEqual(warnings,[],mode);
+   assert.equal(state.disk.length,0,mode);
+   const sends=events.filter(e=>e[0]==="send");
+   assert.equal(sends.length,2,mode);
+   assert.equal(sends[0].includes("--force"),["auth","parent"].includes(mode));
+   assert.equal(sends[0].at(-1),"/exit");assert.equal(sends[1][1],"t7");
+   assert.match(sends[1][2],/codex/);assert.equal(runs.length,0);
+   const prompts=events.filter(e=>e[0]==="prompt");
+   assert.equal(prompts.length,1);assert.equal(prompts[0][1],"t7");
+   if(mode==="parent"){
+     assert.match(prompts[0][2],/还剩两页.*尚未答复/);
+     assert.equal(a.archived[0].pinned,true);
+   }
+ }
+});
+test("working 等下轮，普通置顶窗口可点开接班，真实拍板阻塞不强行确认",async()=>{
+ const {state,shell,tick,events}=activeSwitch("working");
+ shell.pinned=true;await tick();assert.equal(events.length,0);
+ shell.status="done";await tick();assert.equal(state.disk.length,1);assert(state.disk[0].pinned);
+ assert.equal(events.filter(e=>e[0]==="send").length,1);
+ const b=activeSwitch({state:"blocked",kind:"approval"});
+ b.state.view=b.state.refuse=true;await b.tick();
+ assert(!b.events.flat().includes("--force"));assert(!b.state.read);assert(b.state.disk[0].exitPending);
+});
+test("不在侧栏主列表的子对话和群成员只在原地址切，保留父窗口、标签和只读沙箱",async()=>{
+ for(const mode of ["child","edit","read","sandbox"]){
+   const {state,shell,tick,events,runs,warnings}=activeSwitch();
+   state.hidden=true;shell.parent="t5";
+   if(mode==="read"||mode==="edit")Object.assign(shell.labels,{"qq.group":"讨论","qq.nick":"小齐","qq.mode":"host","qq.perm":mode});
+   if(mode==="sandbox")shell.labels["qq.flags"]='["--read-only"]';
+   await tick();
+   assert.deepEqual(warnings,[],mode);assert.equal(runs.length,0);
+   const label=events.find(e=>e[0]==="label");
+   assert(!label.some(x=>/^qq\.(nick|group|mode|perm)=/.test(x)));
+   const start=events.filter(e=>e[0]==="send").at(-1);
+   assert.equal(start[1],"t7");
+   assert.equal(start[2].includes("'--sandbox' 'read-only' '--ask-for-approval' 'never'"),["read","sandbox"].includes(mode));
+   assert.match(events.find(e=>e[0]==="prompt")[2],/t5/);
+ }
+});
+test("无底层 shell、只读目标不支持、原地址失效或权限变化时不冒名重开",async()=>{
+ for(const mode of ["direct","unsupported","parent","perm","gone","reused"]){
+   const {state,shell,tick,events,runs}=activeSwitch();
+   shell.parent="t5";shell.labels["qq.perm"]="read";
+   if(mode==="direct")shell.argv=["agy"];
+   if(mode==="unsupported")state.route.gemini="claude";
+   state.afterExit=()=>{
+     if(mode==="parent")shell.parent="t6";
+     if(mode==="perm")shell.labels["qq.perm"]="edit";
+     if(mode==="gone"){state.terms=[];state.error="not_found"}
+     if(mode==="reused")shell.created_ms++;
+   };
+   await tick();
+   assert.equal(runs.length,0,mode);assert(!state.read,mode);
+   assert.equal(events.filter(e=>e[0]==="send").length,["direct","unsupported"].includes(mode)?0:1,mode);
+   assert(!events.some(e=>e[0]==="label"),mode);
+ }
+});
+test("聊天窗原地换家后不用旧启动参数识别模型，同家仍保留恢复参数",()=>{
+ const chat=fs.readFileSync(path.join(root,"mods/hualun-chat/main.js"),"utf8");
+ const current=vm.runInNewContext(chat.slice(chat.indexOf("function currentChatTerm"),chat.indexOf("\n}",chat.indexOf("function currentChatTerm"))+2)+"\ncurrentChatTerm");
+ for(const [old,app] of [["agy","codex"],["codex","claude"],["pi","agy"]]){
+   const g={argv:["zsh",old,"--resume","old"],status:{app}};
+   assert.equal(current(g).argv.length,0);assert.equal(g.argv.length,4);
+   g.status.app=old;assert.equal(current(g),g);
+ }
+});
+test("自定义权限不能等价迁移时不退出，最后一问仍经过凭据和附件检查",async()=>{
+ for(const args of [["--permission-mode","plan"],["--sandbox=workspace-write"],["--exclude-tools","edit,write"],["--disallowedTools","Write"]]){
+   const {state,shell,tick,events}=activeSwitch();
+   state.view=true;shell.foreground.argv.push(...args);
+   await tick();assert(!events.some(e=>e[0]==="send"));assert.equal(state.disk.length,0);
+ }
+ for(const msg of [{text:"密码占位"},{text:"看图",media:[{}]}]){
+   const {state,tick,events,warnings}=activeSwitch("error");
+   state.view=true;state.msgs=[{who:"me",...msg}];
+   await tick();assert.match(warnings[0].body,/凭据|附件/);
+   assert(!events.some(e=>e[0]==="label"));assert.equal(state.disk.length,1);
+ }
+});
+
+test("管家先发布路由，交接失败只提醒一次，不影响暂停和恢复",async()=>{
+ const bg=fs.readFileSync(path.join(root,"mods/hualun-bg/main.js"),"utf8");
+ const method=bg.slice(bg.indexOf("  switchModel(args"),bg.indexOf("  modelBar(pal"));
+ for(const op of ["pause","resume"]){
+   const events=[],notes=[],handover=["handover",op,"gemini","codex"];
+   const routes=op==="pause"?{gemini:"codex"}:{};
+   const inst=vm.runInNewContext("new (class {"+method+"})()",{
+     home:()=>"/mock",notify:n=>notes.push(n),setShared:(_,v)=>events.push(v),
+     exec:async(_,args)=>{
+       events.push(args[0]);
+       if(args[0]===op)return {code:0,stdout:JSON.stringify({providers:{},available:[],routes,handover})};
+       assert.equal(inst.switchBusy,false);
+       if(op==="resume")throw Error("SECRET");
+       return {code:0,stdout:JSON.stringify({ok:false,warning:"定时任务清点失败"})};
+     }
+   });
+   let task;
+   const cx={notify(){},spawn:f=>{task=f(cx)}};
+   inst.switchModel([op,"gemini",...(op==="pause"?["codex"]:[])],cx);await task;
+   assert.equal(JSON.stringify(events),JSON.stringify([op,routes,"handover"]));
+   assert.equal(JSON.stringify(inst.switchState.routes),JSON.stringify(routes));
+   assert.equal(notes.length,1);assert.equal(notes[0].level,"warning");
+   assert.match(notes[0].body,op==="pause"?/定时任务清点失败/:/未确认/);
+   assert(!JSON.stringify(notes).includes("SECRET"));
  }
 });

@@ -80,10 +80,12 @@ def update(root, args):
                  and (shutil.which(BINS[p["id"]]) or
                       os.access(Path.home()/".local/bin"/BINS[p["id"]], os.X_OK))]
     routes = read_routes(root)
+    handover = None
     if args != ["status"]:
         op, src, *rest = args
         if src not in BINS:
             raise ValueError("未知模型")
+        previous = routes.get(src)
         if op == "resume" and not rest:
             routes.pop(src, None)
         elif op == "pause" and len(rest) == 1:
@@ -103,6 +105,9 @@ def update(root, args):
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(f.name, root/"model-switch.json")
+            # 在同一次加锁中记下恢复前的接班模型。面板发布路由后再执行慢操作。
+            if op == "pause" or previous:
+                handover = ["handover", op, src, routes.get(src, previous)]
         except Exception:
             for call,addr,previous in reversed(undo):
                 try:call("label",addr,*previous)
@@ -125,11 +130,21 @@ def update(root, args):
             runner = "Pi Agent"
             title = display if display.lower().startswith(enabled[pid].lower()) else (enabled[pid]+" "+display).strip()
         details[pid] = dict(title=title, runner=runner, model=model)
-    return dict(routes=routes, providers=enabled, available=available, details=details)
+    result = dict(routes=routes, providers=enabled, available=available, details=details)
+    if handover:
+        result["handover"] = handover
+    return result
 
 
 def main(args):
     root = data_dir()
+    if args[:1] == ["handover"]:
+        import runpy
+        if len(args)!=4 or args[1] not in ("pause","resume") or any(k not in BINS for k in args[2:]) or args[2]==args[3]:
+            raise ValueError("交接参数有误")
+        handover = runpy.run_path(str(Path(__file__).resolve().with_name("herdr_model_handover.py")))["handover"]
+        print(json.dumps(handover(root, *args[1:], read_routes), ensure_ascii=False))
+        return
     if args[:1] == ["resolve"] and len(args) == 2:
         print(routed(root, args[1]))
         return

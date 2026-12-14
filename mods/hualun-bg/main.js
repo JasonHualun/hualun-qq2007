@@ -185,6 +185,7 @@ export default class HualunBg extends View {
     if (this.switchBusy) return;
     this.switchBusy = true;
     cx.spawn(async (cx) => {
+      let handover;
       try {
         const r = await exec(home() + "/.local/bin/herdr-model-switch", args);
         const state = JSON.parse(r.stdout || "{}");
@@ -194,9 +195,7 @@ export default class HualunBg extends View {
         this.switchState = state;
         this.replaceSource = "";
         setShared("hualun.routes", state.routes);
-        if (args[0] !== "status") notify({title:"模型切换", body: args[0] === "resume"
-          ? "新任务恢复原首选，正在做的任务不打断"
-          : "已接入的新任务已切换。普通单聊空闲后休眠，点开交接。群聊和受限任务请单独处理。"});
+        if (args[0] !== "status") handover = state.handover;
       } catch (e) {
         if (!this.switchState || args[0] === "status") {
           this.switchState = null;
@@ -205,6 +204,18 @@ export default class HualunBg extends View {
         }
         notify({title:"模型设置未确认", body:String(e.message || e), level:"warning"});
       } finally { this.switchBusy = false; cx.notify(); }
+      if (!handover) return;
+      // 路由已生效。清点或通知失败不回滚，不把后台错误原文带进弹窗。
+      const title = args[0] === "resume" ? "模型已恢复" : "模型已暂停";
+      try {
+        const r = await exec(home() + "/.local/bin/herdr-model-switch", handover, {timeout:120000});
+        const report = JSON.parse(r.stdout);
+        if (r.code !== 0 || (!report.ok && !report.warning)) throw Error();
+        if (report.stale) return;
+        notify(report.warning ? {title,body:report.warning,level:"warning"} : {title,body:"已通知接班人"});
+      } catch {
+        notify({title,body:"交接结果未确认，请核对接班窗口",level:"warning"});
+      }
     });
   }
 

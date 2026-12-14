@@ -129,6 +129,21 @@ const authBlocked = (g) => stateOf(g) === "blocked" && String(g?.status?.kind ??
 const erroredOf = (g) => stateOf(g) === "error" && !["zsh", "bash", "fish", "sh"].includes(String(g?.foreground?.name ?? "").toLowerCase());
 const retryable = (g) => authBlocked(g) || erroredOf(g);
 const isAgyOf = (g) => /antigravity|agy|gemini/i.test(String(g?.status?.app ?? g?.foreground?.name ?? ""));
+// 原地接班后 hc 的 argv 仍是首个模型。只在前台明确换家时丢弃旧启动参数和旧会话号。
+function currentChatTerm(g) {
+  const kind = name => {
+    const bin = String(name).split("/").pop().toLowerCase();
+    if (["agy","antigravity","gemini"].includes(bin)) return "agy";
+    if (["claude","claude-real","deepseek-code"].includes(bin)) return "claude";
+    if (["ollama","herdr-local-dsh","hualun-dsh"].includes(bin)) return "ollama";
+    if (bin==="cbc") return "codebuddy";
+    return ["codex","pi","codebuddy","doubao"].includes(bin) ? bin : null;
+  };
+  const first = argv => (argv ?? []).map(kind).find(Boolean);
+  const initial = first(g.argv);
+  const current = kind(g.status?.app) || kind(g.foreground?.name) || first(g.foreground?.argv);
+  return initial && current && initial!==current ? {...g, argv:[]} : g;
+}
 // Gemini (agy) 写完 Artifact 后屏幕角落留着「1 artifact · /artifact to review」，
 // herdr-core 会误报 blocked (Approve plan)，其实底部已经是空闲的「>」输入框 +「? for shortcuts」，直接放行并带 --force。
 async function isFalseAgyBlocked(addr, g) {
@@ -565,7 +580,7 @@ export default class Chat extends View {
     this.busy = true;
     cx.spawn(async (cx) => {
       try {
-        const g = JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout);
+        const g = currentChatTerm(JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout));
         if (myReq !== this.reqId) return;
         const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
         const st = String(g.status?.state ?? g.status ?? "").toLowerCase() || noOscState(addr);
@@ -755,7 +770,7 @@ export default class Chat extends View {
         for (const m of membersMeta) {
           try {
             const gr = await exec("hc", ["get", m.addr, "--json"]);
-            const g = JSON.parse(gr.stdout);
+            const g = currentChatTerm(JSON.parse(gr.stdout));
             const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
             const st = String(g.status?.state ?? g.status ?? "").toLowerCase();
             const isAgy = /antigravity|agy|gemini/.test(app) || (g.argv ?? []).some((x) => x === "agy");
@@ -1788,7 +1803,7 @@ export default class Chat extends View {
         try {
           const gr = await exec("hc", ["get", targetAddr, "--json"]);
           if (gr.code !== 0) throw new Error(hcErr(gr.stderr || gr.stdout));
-          g = JSON.parse(gr.stdout);
+          g = currentChatTerm(JSON.parse(gr.stdout));
         } catch (e) {
           throw new Error(String(e?.message ?? "这个对话已经关了"));
         }

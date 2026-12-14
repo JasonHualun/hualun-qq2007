@@ -138,6 +138,16 @@ MODEL_DISPLAY = {
     "ollama": "本地 Ollama",
 }
 
+# 从原命令提取模型名，避免后台显示名截断命令或把 Bot 首选误当成定时任务指定的模型。
+MODEL_NAMES = {**{m:m for m in MODEL_DISPLAY}, "agy":"gemini", "antigravity":"gemini",
+               "claude-code":"claude", "claude-real":"claude", "cbc":"codebuddy",
+               "herdr-local-dsh":"ollama", "hualun-dsh":"ollama"}
+MODEL_WORD = re.compile(r"(?<![\w.-])(" + "|".join(MODEL_NAMES) + r")(?![\w./-])", re.I)
+
+
+def model_refs(text):
+    return sorted({MODEL_NAMES[m.lower()] for m in MODEL_WORD.findall(text)})
+
 
 def get_data_dir() -> Path:
     default_dir = HOME / ".claude" / "herdr-quota"
@@ -578,6 +588,7 @@ def scan_launch_agents(friends: list, cfg: dict, ps_table: dict, launchctl_map: 
             time_note = plist_last_activity(d, p)
             schedules.append({
                 "id": f"launchd:{label}",
+                "modelRefs": model_refs(match_text),
                 "name": cn_name,
                 "rawName": short_key,
                 "desc": cn_desc,
@@ -638,6 +649,7 @@ def scan_crontab(friends: list, cfg: dict, now: datetime) -> list:
         owner_id, owner_name, owner_ids, owner_friend = match_owners(cmd, friends, cfg)
         out.append({
             "id": f"crontab:{idx}",
+            "modelRefs": model_refs(cmd),
             "name": cmd[:44],
             "rawName": cmd[:44],
             "desc": "系统 crontab 定时脚本",
@@ -689,6 +701,7 @@ def scan_hermes_cron(friends: list, cfg: dict, now: datetime) -> list:
         time_info = f"上次运行 {str(last_run)[:16]}" if last_run else ""
         out.append({
             "id": f"hermes:{job_id}",
+            "modelRefs": model_refs(f"{name} {prompt} {j.get('command','')} {model_tag}"),
             "name": name,
             "rawName": job_id,
             "desc": "由 Hermes 后台定时引擎调度",
@@ -775,6 +788,7 @@ def scan_project_schedules(friends: list, now: datetime) -> list:
                     item_id = str(it.get("id") if it.get("id") is not None else idx)
                     out.append({
                         "id": f"project:{fp}:{item_id}",
+                        "modelRefs": model_refs(f"{raw_text} {it.get('run','')} {it.get('command','')} {it.get('model','')}"),
                         "name": title,
                         "rawName": item_id,
                         "desc": f"项目内部提醒表（{fp.name}）",

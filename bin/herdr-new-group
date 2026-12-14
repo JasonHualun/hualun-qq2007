@@ -518,7 +518,9 @@ def main():
         kid_persona = "\n\n".join(p for p in persona_parts if p)
         try:
             argv = build_launch_argv(pv, bot.get("submodel"), bot.get("level"), kid_persona if is_claude else "")
-            if codex_read:
+            if not editable and provider == "ollama" and os.path.basename(argv[0]) == "herdr-local-dsh":
+                argv.append("--read-only")
+            elif codex_read:
                 argv[2:2] = ["--sandbox", "read-only", "--ask-for-approval", "never"]
             elif not editable and provider in ("claude", "deepseek"):
                 # 门卫不在时 Claude Code 会把钩子出错当成放行，所以先确认它在，不在就不拉这个成员

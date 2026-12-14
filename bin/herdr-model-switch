@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -31,15 +32,47 @@ def read_routes(root):
 
 def routed(root, provider, bot=None):
     target = read_routes(root).get(provider, provider)
-    if target != provider and bot:
-        if bot.get("id") in ("f_health_01", "f_inbox_01") or bot.get("private"):
-            raise ValueError("隐私岗位暂停，不能转交")
-        if bot.get("requiresMedia"):
-            raise ValueError("原音视频岗位暂停，不能自动转交")
+    if target != provider and bot and bot.get("requiresMedia"):
+        raise ValueError("原音视频岗位暂停，不能自动转交")
     return target
 
 
+def sync_revive(paused, undo=None):
+    """Revive 在 shell 启动时先于侧栏运行。只撤销本功能设过的自动接回开关。"""
+    if not (Path.home()/".config/herdr-app/mods/revive/revive.mjs").is_file():return
+    hc=Path.home()/".local/bin/hc"
+    def call(*args):
+        try:r=subprocess.run([str(hc),*args],capture_output=True,text=True,timeout=5)
+        except subprocess.TimeoutExpired:raise ValueError("核实 Revive 开关超时，请重试") from None
+        if r.returncode:raise ValueError("未能核实 Revive 开关，请重试")
+        return r.stdout
+    selector="revive.agent=claude" if paused else "qq.pauseRevive=claude"
+    for item in json.loads(call("ls","--label",selector,"--json"))["terminals"]:
+        addr=item["address"]
+        if item["state"]!="live" or "/" in addr:continue
+        term=json.loads(call("get",addr,"--json"))
+        labels=term.get("labels") or {}
+        if term["address"]!=addr or term["state"]!="live":continue
+        if paused:
+            if (labels.get("revive.agent")!="claude" or labels.get("revive.auto")=="off"
+                    or labels.get("herdr.launcher")=="deepseek-code"
+                    or any(os.path.basename(w)=="deepseek-code" for w in term.get("argv") or [])):continue
+            changes=["revive.auto=off","qq.pauseRevive=claude"]
+        elif labels.get("qq.pauseRevive")=="claude":
+            clear=["revive.auto="] if labels.get("revive.auto")=="off" else []
+            changes=["qq.pauseRevive=",*clear]
+        else:continue
+        call("label",addr,*changes)
+        if undo is not None:
+            previous=[key+"="+labels.get(key,"") for key in (x.split("=")[0] for x in changes)]
+            undo.append((call,addr,previous))
+
+
 def update(root, args):
+    if args==["sync-revive"]:
+        # 与暂停/恢复共用同一把锁，以落盘的最新选择为准。
+        if read_routes(root).get("claude"):sync_revive(True)
+        return {}
     providers = json.loads((root / "models.json").read_text())["providers"]
     enabled = {p["id"]: p.get("label") or p["id"] for p in providers if p["id"] in BINS}
     available = [p["id"] for p in providers if p.get("id") in enabled
@@ -62,12 +95,37 @@ def update(root, args):
             routes[src] = dst
         else:
             raise ValueError("用法：status / pause 来源 接替 / resume 来源 / resolve 来源")
-        with tempfile.NamedTemporaryFile(dir=root, delete=False, mode="w") as f:
-            json.dump(routes, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(f.name, root/"model-switch.json")
-    return dict(routes=routes, providers=enabled, available=available)
+        undo=[]
+        try:
+            if src=="claude":sync_revive(op=="pause",undo)
+            with tempfile.NamedTemporaryFile(dir=root, delete=False, mode="w") as f:
+                json.dump(routes, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(f.name, root/"model-switch.json")
+        except Exception:
+            for call,addr,previous in reversed(undo):
+                try:call("label",addr,*previous)
+                except (OSError,ValueError):pass
+            raise
+    details = {}
+    for p in providers:
+        pid = p["id"]
+        if pid not in ("pi", "ollama"):
+            continue
+        model = p.get("defaultModel") or ""
+        display = next((m["label"] for m in p.get("models") or []
+                        if isinstance(m, dict) and m.get("id") == model and m.get("label")), model)
+        if pid == "ollama":
+            harness = (os.access(Path.home()/".local/bin/herdr-local-dsh", os.X_OK)
+                       and (Path.home()/".dsh/profiles/headless/cordis.yml").is_file())
+            runner = "DeepSeek Harness · Ollama" if harness else "Ollama"
+            title = enabled[pid] + (" · " + display if display else "")
+        else:
+            runner = "Pi Agent"
+            title = display if display.lower().startswith(enabled[pid].lower()) else (enabled[pid]+" "+display).strip()
+        details[pid] = dict(title=title, runner=runner, model=model)
+    return dict(routes=routes, providers=enabled, available=available, details=details)
 
 
 def main(args):

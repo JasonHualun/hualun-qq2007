@@ -38,6 +38,36 @@ const fmtTokensShort = (n) => {
   return String(Math.round(v));
 };
 
+// Codex 回报的是整个周期已用的比例，包含休息时间。只外推至本次重置。
+function quotaDuration(seconds) {
+  const minutes = Math.ceil(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  const days = Math.floor(hours / 24);
+  if (minutes <= 0) return "0 分钟";
+  return [days && days+" 天", hours%24 && hours%24+" 小时", minutes%60 && minutes%60+" 分钟"].filter(Boolean).join(" ");
+}
+
+function weeklyForecast(sample, now) {
+  if (!sample) return {title:"暂无周额度数据"};
+  const {used, at, reset} = sample;
+  const elapsed = at - (reset - 604800);
+  if (![used,at,reset].every(Number.isFinite) || used<0 || used>100 || at>now || elapsed<0 || elapsed>=604800)
+    return {title:"暂无周额度数据"};
+  if (now >= reset) return {title:"已到重置时间，等待新额度"};
+  const left = reset-now;
+  const info = {remaining:Math.round((100-used)*10)/10, reset:quotaDuration(left),
+    age:now-at>=3600 ? quotaDuration(now-at)+"前更新" : ""};
+  if (used===100) return {...info,title:"本周额度已用完",tone:"warn"};
+  if (used===0 || elapsed<3600) return {...info,title:"用量积累中，暂不预测"};
+  const daily = used * 86400 / elapsed;
+  const until = at + (100-used)*elapsed/used - now;
+  const rate = "日均用掉 "+Number(daily.toFixed(2))+"%";
+  if (until<=0) return {...info,title:"已过预计耗尽时间，等待新用量",rate};
+  if (until>=left) return {...info,title:"预计能撑到重置",rate,tone:"ok"};
+  return {...info,title:"预计还能用 "+quotaDuration(until),rate,
+    warning:"提前 "+quotaDuration(left-until)+" 用完",tone:"warn"};
+}
+
 export default class HualunWallet extends View {
   init(_p, cx) {
     this.overlayId = props()?.overlay;
@@ -55,6 +85,19 @@ export default class HualunWallet extends View {
     this.renameIn = InputState.new({ placeholder: "输入账号昵称，如 Gemini 主号" });
     this.expIn = InputState.new({ placeholder: "到期日 YYYY-MM-DD（如 2027-03-09）" });
     this.refresh(cx, false);
+    cx.timer.every(60000, (cx) => this.readCodexWeek(cx));
+  }
+
+  readCodexWeek(cx) {
+    if (this.weekBusy) return;
+    this.weekBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(this.walletBin(), ["codex-week"], { timeout: 5000 });
+        this.week = JSON.parse(typeof res === "string" ? res : res.stdout);
+      } catch { this.week = null; }
+      finally { this.weekBusy = false; cx.notify(); }
+    });
   }
 
   walletBin() {
@@ -91,6 +134,7 @@ export default class HualunWallet extends View {
   }
 
   refresh(cx, force = false) {
+    this.readCodexWeek(cx);
     cx.spawn(async (cx) => {
       await this._doRefresh(cx, force);
     });
@@ -206,6 +250,32 @@ export default class HualunWallet extends View {
       .child(div().flex_1().text_size(11).text_color(ready ? "#1f7a34" : pal.headSub).child(countdown || ""));
   }
 
+  renderCodexWeek(pal) {
+    const f = weeklyForecast(this.week, Date.now()/1000);
+    const color = f.tone==="warn" ? (pal.dark?"#ff958c":"#ba372b") :
+      f.tone==="ok" ? (pal.dark?"#69db95":"#187443") : pal.headSub;
+    return v_flex().id("wal-codex-week").w_full().p(10).gap(6).rounded(5)
+      .bg(pal.msgBg).border_1().border_color(f.reset ? pal.primary : pal.borderSoft)
+      .tooltip("按本轮周额度自重置后的平均消耗估算，包含休息时间。额度页打开期间每分钟更新。")
+      .child(h_flex().gap(6).items_center().flex_wrap()
+        .child(div().px(5).py(1).rounded(3).bg(f.reset ? "#e6f9ec" : pal.secTop).border_1()
+          .border_color(f.reset ? "#8fd19e" : pal.borderSoft)
+          .text_size(10.5).font_semibold().text_color(f.reset ? "#1f7a34" : pal.headSub)
+          .child(f.reset ? "当前在用" : "待更新"))
+        .child(div().px(5).py(1).rounded(3).bg(pal.navBg).text_size(10.5).font_semibold().text_color(pal.navText).child("Codex"))
+        .child(div().text_size(11.5).font_bold().text_color(pal.text).child("周额度"))
+        .child(div().text_size(11.5).font_semibold().text_color(color).child(f.title))
+        .child(div().flex_1())
+        .when(!!f.age, row=>row.child(div().text_size(11).text_color(pal.headSub).child(f.age))))
+      .when(!!f.reset, card=>card
+        .child(this.renderMeter(pal, "本 周", this.week.used, f.reset+"后重置", false))
+        .child(h_flex().gap(8).items_center().flex_wrap()
+          .child(div().w(44).text_size(11).text_color(pal.headSub).child("剩 余"))
+          .child(div().text_size(11.5).font_semibold().text_color(pal.text).child(f.remaining+"%"))
+          .when(!!f.rate, row=>row.child(div().text_size(11).text_color(pal.headSub).child(f.rate)))
+          .when(!!f.warning, row=>row.child(div().text_size(11.5).font_semibold().text_color(color).child(f.warning)))));
+  }
+
   render() {
     const pal = shared("hualun.qqPalette") ?? DEFAULT_PAL;
     const accounts = this.data.accounts || [];
@@ -233,23 +303,34 @@ export default class HualunWallet extends View {
       .child(gloss(h_flex().w_full().h(36).px(10).gap(6).items_center(), pal.barTop, pal.barBot, 36)
         .border_b(1).border_color(pal.barBorder)
         .child(div().relative().text_size(12.5).font_bold().text_color("#ffffff").mr(4).child("🧰 管家"))
-        .child(div().id("hub-t-bg").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+        .child(div().id("hub-t-bg").relative().px(6).h(24).flex().items_center().rounded(4).cursor_pointer()
           .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
           .on_click(() => this.switchTab("hualun-bg", 840, 0.84)).child("⏰ 后台"))
-        .child(div().id("hub-t-arm").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+        .children([["projects","📁 项目"],["history","💬 上下文"],["recycle","🗑 回收站"]].map(([mode,label]) =>
+          div().id("center-"+mode).relative().px(7).h(24).flex().items_center().rounded(4).cursor_pointer()
+            .bg(this.center===mode?"#ffffff":pal.primaryDark).text_size(11.5)
+            .text_color(this.center===mode?pal.primaryDark:"#e6f2ff").hover(s=>s.opacity(0.88))
+            .on_click((_e,cx)=>{
+              const cur=this.overlayId ?? props()?.overlay;
+              if(cur) closeOverlay(cur);
+              const id=openOverlay({mod:"hualun-bg",kind:"dialog",key:"hualun-hub",
+                width:840,height:0.84,props:{center:mode}});
+              setShared("hualun.hubOverlayId",id);
+            }).child(label)))
+        .child(div().id("hub-t-arm").relative().px(6).h(24).flex().items_center().rounded(4).cursor_pointer()
           .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
           .on_click(() => this.switchTab("hualun-armory", 840, 0.84)).child("⚔️ 武器库"))
-        .child(div().id("hub-t-mem").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+        .child(div().id("hub-t-mem").relative().px(6).h(24).flex().items_center().rounded(4).cursor_pointer()
           .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
           .on_click(() => this.switchTab("hualun-memory", 880, 0.85))
           .child(unread > 0 ? `📒 记忆本 ★${unread}` : "📒 记忆本"))
-        .child(div().id("hub-t-wal").relative().px(9).h(24).flex().items_center().rounded(4)
+        .child(div().id("hub-t-wal").relative().px(6).h(24).flex().items_center().rounded(4)
           .bg("#ffffff").text_size(11.5).font_bold().text_color(pal.primaryDark).child("💰 额度"))
-        .child(div().id("hub-models").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+        .child(div().id("hub-models").relative().px(6).h(24).flex().items_center().rounded(4).cursor_pointer()
           .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
           .on_click(() => openOverlay({ mod: "hualun-bg", kind: "dialog", key: "hualun-model-panel",
-            width: 388, height: 436, props: { modelsOnly: true } }))
-          .child("🔄 模型切换"))
+            width: 640, height: 0.78, props: { modelsOnly: true } }))
+          .child("🔄 Agent 管理"))
         .child(div().flex_1())
         .child(div().id("wal-refresh").relative().px(8).h(22).flex().items_center().rounded(3).cursor_pointer()
           .bg(pal.btnTop).border_1().border_color(pal.btnBorder).text_size(11.5).text_color(pal.btnText)
@@ -374,12 +455,12 @@ export default class HualunWallet extends View {
         // Section 1: Subscription multi-account tracker (Claude & Gemini)
         .child(v_flex().gap(6)
           .child(h_flex().items_center().justify_between().px(2).gap(6)
-            .child(div().text_size(12.5).font_bold().text_color(pal.navText).child(`🔄 订阅多账号切号监控 (${accounts.length})`))
+            .child(div().text_size(12.5).font_bold().text_color(pal.navText).child(`🔄 订阅多账号切号监控 (${accounts.length + (this.week ? 1 : 0)})`))
             .child(h_flex().gap(6).items_center()
               .child(this.renderBtn(pal, "wal-sw-claude", "🔑 换 Claude 号", "normal", (_e, cx) => { this.confirmRestart = false; this.confirmSwitch = "claude"; cx.notify(); }))
               .child(this.renderBtn(pal, "wal-sw-gemini", "🔑 换 Gemini 号", "normal", (_e, cx) => { this.confirmRestart = false; this.confirmSwitch = "gemini"; cx.notify(); }))
               .child(this.renderBtn(pal, "wal-rs-gemini", this.restarting ? "重连中…" : "♻️ 重连旧会话", "green", (_e, cx) => { if (!this.restarting) { this.confirmSwitch = null; this.confirmRestart = true; cx.notify(); } }))))
-          .when(accounts.length === 0, (b) => b.child(div().p(12).rounded(4).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
+          .when(accounts.length === 0 && !this.week, (b) => b.child(div().p(12).rounded(4).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
             .text_size(11.5).text_color(pal.headSub).child(this.loading ? "正在读取订阅额度…" : "暂无账号记录，聊一句后点右上角刷新即可自动入账")))
           .children(accounts.map((a, i) => {
             const isEditing = this.editAccId === a.id;
@@ -439,7 +520,8 @@ export default class HualunWallet extends View {
               .when(!isEditingExp && Boolean(a.expiresAt), (el) => el.child(h_flex().gap(8).items_center()
                 .child(div().w(44).text_size(11).text_color(pal.headSub).child("会 员"))
                 .child(div().text_size(11).font_semibold().text_color(expRed ? "#cf1322" : (expWarn ? "#a85d00" : pal.text)).child(a.expiryText || a.expiresAt))));
-          })))
+          }))
+          .when(!!this.week, b=>b.child(this.renderCodexWeek(pal))))
         // Section 2: API Wallets (DeepSeek live balance)
         .child(v_flex().gap(6)
           .child(h_flex().items_center().justify_between().px(2)

@@ -767,17 +767,23 @@ def codex_windows(limits):
 
 
 def codex_question(p):
-    # 异步提问不阻塞终端。只接有明确选项的单题，其他情况保留文字。
+    # 一次调用对应一张待答卡，多道选择题在客户端逐题回答后合并提交。
     try:
         qs = json.loads(p["arguments"])["questions"]
-        if len(qs) != 1:
+        if not isinstance(qs, list) or not qs:
             return None
-        title, opts = qs[0]["title"], qs[0]["options"]
-        if not isinstance(title, str) or not title.strip() or not isinstance(opts, list) or not 2 <= len(opts) <= 9:
-            return None
-        if not all(isinstance(x, str) and x.strip() for x in opts):
-            return None
-        return {"id": p["call_id"], "title": title, "options": opts}
+        items = []
+        for q in qs:
+            title, opts = q["title"], q["options"]
+            if not isinstance(title, str) or not title.strip() or not isinstance(opts, list) or not 2 <= len(opts) <= 9:
+                return None
+            if not all(isinstance(x, str) and x.strip() for x in opts):
+                return None
+            items.append({"title": title, "options": opts})
+        card = {"id": p["call_id"], **items[0]}
+        if len(items) > 1:
+            card["questions"] = items
+        return card
     except (KeyError, TypeError, ValueError, IndexError):
         return None
 
@@ -946,9 +952,14 @@ def codex_agent_states(payload, states):
 
 # 只在显示时剥离 Codex 回复末尾的记忆来源，不改原始记录或正文示例。
 _CODEX_MEMORY_FOOTER = re.compile(
-    r"(?m)^[ \t]*<oai-mem-citation>\s*<citation_entries>[^<]*</citation_entries>"
+    r"<oai-mem-citation>\s*<citation_entries>[^<]*</citation_entries>"
     r"\s*<rollout_ids>[^<]*</rollout_ids>\s*</oai-mem-citation>\s*\Z"
 )
+
+
+def codex_display_answer(text):
+    # 引用块可能紧贴最后一个字。只处理回复末尾结构完整的标注。
+    return _CODEX_MEMORY_FOOTER.sub("", text).strip()
 
 
 def run_codex(pid, cwd, created_ms=0, sid="", *, exact_file=None, card_only=False):
@@ -961,6 +972,7 @@ def run_codex(pid, cwd, created_ms=0, sid="", *, exact_file=None, card_only=Fals
         return {"stamp": "", "msgs": [], "activity": "", "noread": True}
     rounds = []
     last_tool = ""
+    seen_questions = set()
     windows, question, resolved_question = [], None, None
     panel, agents = TaskPanel(), {}
     ctx = None  # 上下文占比：最近一次 token_count 事件里「这一轮用了多少 / 上限多大」
@@ -1018,7 +1030,7 @@ def run_codex(pid, cwd, created_ms=0, sid="", *, exact_file=None, card_only=Fals
         elif t == "message" and p.get("role") == "assistant" and rounds:
             ai = rounds[-1][1]
             a = "\n".join(x.get("text", "") for x in (p.get("content") or []) if x.get("type") == "output_text").strip()
-            a = _CODEX_MEMORY_FOOTER.sub("", a).rstrip()
+            a = codex_display_answer(a)
             a = panel.text(a, ts_raw)
             if a:
                 field = "progress" if p.get("phase") == "commentary" else "text"
@@ -1034,7 +1046,17 @@ def run_codex(pid, cwd, created_ms=0, sid="", *, exact_file=None, card_only=Fals
             last_tool = p.get("name", "")
             panel.tool(p, ts_raw)
             if last_tool == "request_user_input_async":
-                question = codex_question(p) or question
+                card = codex_question(p)
+                if card and isinstance(card["id"], str) and card["id"] not in seen_questions:
+                    seen_questions.add(card["id"])
+                    question = card
+                    if not card_only:
+                        # 底栏只保留待答题。把紧邻提问的说明和选项留在原轮次，答完也能回看。
+                        if ai.get("progress"):
+                            ai["text"].append(ai["progress"].pop())
+                        for item in card.get("questions", [card]):
+                            options = "\n".join(f"{i}. {opt}" for i, opt in enumerate(item["options"], 1))
+                            ai["text"].append(f'**拍板**　{item["title"]}\n\n{options}')
         if len(rounds) > 80:
             rounds = rounds[-30:]
     msgs = []
@@ -1053,7 +1075,8 @@ def run_codex(pid, cwd, created_ms=0, sid="", *, exact_file=None, card_only=Fals
         if ai["text"] or ai["tools"] or ai.get("codexAgents"):
             ai["text"] = "\n\n".join(ai["text"])
             msgs.append(ai)
-    return {"stamp": str(os.path.getmtime(f)), "msgs": attach_media(msgs), "activity": tool_label(last_tool),
+    # 新显示规则也要刷新已打开的旧对话，即使记录文件的修改时间未变。
+    return {"stamp": "codex-v2:" + str(os.path.getmtime(f)), "msgs": attach_media(msgs), "activity": tool_label(last_tool),
             "ctx": ctx, "windows": windows, "question": question,
             **panel.fields(), "resolvedQuestion": resolved_question,
             "sideOpen": any(_codex_side(m) for _, m in records) if records else None}
@@ -1545,7 +1568,7 @@ def codex_side_answer(path, question):
             elif matched and p.get("role") == "assistant" and p.get("phase") == "final_answer":
                 answer = "\n".join(x.get("text", "") for x in p.get("content", []) if x.get("type") == "output_text")
         elif event.get("type") == "event_msg" and matched and p.get("type") == "task_complete":
-            return answer.strip()
+            return codex_display_answer(answer)
     return ""
 
 

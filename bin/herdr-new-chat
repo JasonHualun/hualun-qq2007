@@ -372,6 +372,31 @@ def fg_name(g):
     return str(((g or {}).get("foreground") or {}).get("name") or "").lower()
 
 
+def send_first(addr, text, provider):
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.5)
+            g = hc_get(addr) or {}
+            status = g.get("status")
+            state = status.get("state") if isinstance(status, dict) else status
+            if (g.get("address") != addr or g.get("state") != "live" or
+                    fg_name(g).split("/")[-1] != PROVIDER_CMD.get(provider) or state != "idle"):
+                return result
+        args = ["--if", "idle"] if attempt else []
+        result = run_cmd([HC_BIN, "send", *args, addr, text], timeout=15)
+        if result.returncode == 0:
+            return result
+        try:
+            error = json.loads(result.stderr.strip() or result.stdout)["error"]
+        except (KeyError, TypeError, ValueError):
+            return result
+        if not isinstance(error, dict) or error.get("kind") != "unavailable" or error.get("hint") not in (
+            "nothing was typed", f"nothing was typed; check hc read {addr}, then retry"
+        ):
+            return result
+    return result
+
+
 def wait_agent_ready(addr, pid, timeout):
     """等新终端里的 AI 真起来：返回 (就绪, 人话原因)。
     Herdr 开标签会包一层 zsh，AI 没装、崩了或退出时前台会回到 shell；这时绝不能发首条消息，
@@ -467,6 +492,21 @@ def main():
     is_agy = provider == "gemini"
     argv = build_launch_argv(pv, submodel, level, persona if is_claude else "")
 
+    # 拼装需要通过首条消息注入的内容（非 Claude 的人设 + 用户的首条提示词）
+    first_parts = []
+    if persona and not is_claude:
+        first_parts.append(f"{persona}\n\n{HERDR_CHAT_STYLE}")
+    if prompt_text:
+        first_parts.append(prompt_text)
+    elif persona and not is_claude:
+        first_parts.append(f"以上是开场设定。现在只用你的身份简短打个招呼确认已就位，先别读文件、别调工具；等{CALL_NAME}发来第一条消息再按设定里的规矩开工。")
+    first_msg = "\n\n".join(first_parts).strip()
+
+    # 仅固定开场进入启动参数，显式任务正文继续通过原通道发送。
+    inline = provider == "codex" and bool(persona) and not prompt_text
+    if inline:
+        argv.append(first_msg)
+
     ls_before = herdr_ls()
     before_terms = all_terminals_map(ls_before)
 
@@ -509,6 +549,8 @@ def main():
     trust_folder(provider, folder or (space or {}).get("folder") or "")
     r_do = run_cmd([find_herdr_app(), "do", cmd_name, json.dumps(payload, ensure_ascii=False)], timeout=15)
     if r_do.returncode != 0:
+        if inline:
+            raise CliError("建窗结果未确认，请核对 Herdr，避免重复启动")
         raise CliError(f"herdr-app do {cmd_name} 失败: {(r_do.stderr or r_do.stdout).strip()}")
 
     # 轮询 herdr-app ls 找到刚创建的新终端地址
@@ -532,25 +574,24 @@ def main():
             created = now_terms[mine[0]]
             break
         if len(mine) > 1:
+            if inline:
+                raise CliError("同时启动了多个同名对话，开场已随命令带入，请核对窗口，勿重复发送", candidates=mine)
             raise CliError("同时冒出好几个一模一样的新对话，认不出哪个是这次开的，首条提示词没发；去 Herdr 里看一眼", candidates=mine)
 
     if not created:
         raise CliError("已下发建窗命令，但 10 秒内未在 herdr-app ls 中检测到新终端")
 
     addr = created["address"]
+    # 只给按启动参数唯一核实的终端贴身份。重启后的标题不代表 Bot。
+    if bot and bot.get("id"):
+        run_cmd([HC_BIN, "label", addr, "qq.bot="+str(bot["id"])], timeout=5)
 
-    # 拼装需要通过首条消息注入的内容（非 Claude 的人设 + 用户的首条提示词）
-    first_parts = []
-    if persona and not is_claude:
-        first_parts.append(f"{persona}\n\n{HERDR_CHAT_STYLE}")
-    if prompt_text:
-        first_parts.append(prompt_text)
-    elif persona and not is_claude:
-        first_parts.append(f"以上是开场设定。现在只用你的身份简短打个招呼确认已就位，先别读文件、别调工具；等{CALL_NAME}发来第一条消息再按设定里的规矩开工。")
-    first_msg = "\n\n".join(first_parts).strip()
-
-    prompt_sent = False
-    if first_msg:
+    if inline:
+        ready, why = wait_agent_ready(addr, provider, args.wait_ready)
+        if not ready:
+            raise CliError(f"开场已随命令带入，但 Codex 启动未确认，勿重复发送：{why}", address=addr)
+    prompt_sent = inline
+    if first_msg and not inline:
         # 等新终端里的 AI 真起来再发；没起来就报错不发（否则文字会被当成 shell 命令执行）
         ready, why = wait_agent_ready(addr, provider, args.wait_ready)
         if not ready:
@@ -561,7 +602,7 @@ def main():
             )
         # 略等 0.5 秒让 TUI 输入框完全稳定
         time.sleep(0.5)
-        r_send = run_cmd([HC_BIN, "send", addr, first_msg], timeout=15)
+        r_send = send_first(addr, first_msg, provider)
         if r_send.returncode != 0:
             print(json.dumps({
                 "ok": False,

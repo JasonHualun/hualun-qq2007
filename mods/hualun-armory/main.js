@@ -57,12 +57,14 @@ export default class HualunArmory extends View {
   }
 
   async _doRefresh(cx) {
+    const scanId = this.scanId = (this.scanId || 0) + 1;
     this.loading = true;
     this.error = "";
     cx.notify();
     try {
       const out = await exec(this.armoryBin(), ["--include-workbuddy", "scan"], { timeout: 15000 });
       const text = typeof out === "string" ? out : (out?.stdout ?? "");
+      if (scanId !== this.scanId) return;
       const parsed = JSON.parse(text || "{}");
       if (parsed && Array.isArray(parsed.skills)) {
         this.data = parsed;
@@ -70,9 +72,10 @@ export default class HualunArmory extends View {
         this.error = parsed?.error || "扫描返回格式异常";
       }
     } catch (e) {
+      if (scanId !== this.scanId) return;
       this.error = `扫描失败：${String(e?.message ?? e).slice(0, 120)}`;
     } finally {
-      this.loading = false;
+      if (scanId === this.scanId) this.loading = false;
       cx.notify();
     }
   }
@@ -89,7 +92,7 @@ export default class HualunArmory extends View {
   }
 
   runAction(cx, act) {
-    if (!act) return;
+    if (!act || this.busyKey) return;
     this.busyKey = act.busyKey || act.name;
     this.confirmAct = null;
     cx.notify();
@@ -103,7 +106,10 @@ export default class HualunArmory extends View {
       args = ["skill-delete", "--name", act.name, "--scope", act.scope];
       if (act.agent) args.push("--agent", act.agent);
     } else if (act.kind === "mcp-delete") {
-      args = ["mcp-delete", "--name", act.name, "--agent", act.agent];
+      args = ["mcp-delete", "--name", act.name, "--all", "--revision", act.rev];
+    } else if (act.kind === "mcp-toggle") {
+      args = ["mcp-toggle", "--name", act.name, "--agent", act.agent, "--enable", String(act.enable), "--revision", act.rev];
+      if (act.source) args.push("--source", act.source);
     } else if (act.kind === "candidate-delete") {
       args = ["candidate-delete", "--path", act.path];
     }
@@ -112,17 +118,15 @@ export default class HualunArmory extends View {
       try {
         const out = await exec(this.armoryBin(), ["--include-workbuddy", ...args], { timeout: 20000 });
         const text = typeof out === "string" ? out : (out?.stdout ?? "");
-        let msg = "操作完成";
-        try {
-          const res = JSON.parse(text || "{}");
-          if (res.message) msg = res.message;
-          if (res.ok === false && res.error) throw new Error(res.error);
-        } catch (pe) {
-          if (pe instanceof Error && pe.message && !pe.message.includes("JSON")) throw pe;
-        }
+        let res;
+        try { res = JSON.parse(text); }
+        catch { throw new Error("未取得操作回执，请刷新核对"); }
+        if (out?.code || res?.ok !== true) throw new Error(res?.error || "操作未确认，请刷新核对");
+        const msg = res.message || "操作完成";
         notify({ title: "武器库", body: msg });
         await this._doRefresh(cx);
       } catch (e) {
+        if (act.kind.startsWith("mcp-")) await this._doRefresh(cx);
         notify({ title: "武器库操作失败", body: String(e?.message ?? e).slice(0, 150), level: "warning" });
       } finally {
         this.busyKey = null;
@@ -155,8 +159,8 @@ export default class HualunArmory extends View {
       .child(label);
   }
 
-  renderAgentToggle(pal, id, agentName, hasIt, clickable, disabled, onClick) {
-    const tip = clickable
+  renderAgentToggle(pal, id, agentName, hasIt, clickable, disabled, onClick, mcp = false) {
+    const tip = mcp ? (hasIt ? "仅解除 " + agentName + " 的关联" : "关联到 " + agentName) : clickable
       ? (hasIt ? `已接入 ${agentName}，点击解除接入（仅断开链接，不删原件）` : `未接入 ${agentName}，点击立即接入`)
       : (hasIt ? `${agentName} 独有（设为全员共享后可按 Agent 开关）` : `未接入 ${agentName}`);
     return div().id(id).px(6).h(20).flex().items_center().rounded(3)
@@ -171,8 +175,46 @@ export default class HualunArmory extends View {
       .child(hasIt ? `✓ ${agentName}` : `+ ${agentName}`);
   }
 
+  askMcp(cx, m, agent) {
+    if (this.busyKey || this.loading || this.confirmAct || !m.revision || this.data.mcpErrors?.length) return;
+    const owners = m.configuredAgents;
+    const enable = !!agent && !m.agents.includes(agent);
+    const sources = enable && !owners.includes(agent) ? owners : [];
+    const blocked = m.privateAgents || [];
+    this.confirmAct = { kind: agent ? "mcp-toggle" : "mcp-delete", name: m.name,
+      title: m.title || m.name, rev: m.revision, owners, agent, enable, sources, blocked,
+      source: sources.find(a => !blocked.includes(a)) || sources[0] };
+    cx.notify();
+  }
+
+  renderMcpDialog(pal, act) {
+    const del = act.kind === "mcp-delete";
+    const primary = del ? "全部删除" : act.enable ? "确认关联" : "解除关联";
+    const label = del ? "删除整个 MCP？" : (act.enable ? "关联到 " : "解除关联 · ") + act.agent + "？";
+    const blocked = act.source && act.blocked.includes(act.source);
+    const hint = del ? "移除 " + act.owners.join("、") + " 中的全部同名配置，包括已停用项。不会卸载软件。"
+      : !act.enable ? "只解除 " + act.agent + "，其他 Agent 不变。以后可重新关联。"
+      : act.source ? "沿用 " + act.source + " 的连接配置。目标 Agent 下次启动时可能运行该服务。"
+      : "重新启用 " + act.agent + " 已有的配置。";
+    return v_flex().size_full().items_center().justify_center().bg(pal.chatBg)
+      .child(v_flex().w(420).p(18).gap(12).rounded(8).bg(pal.msgBg).border_1().border_color(pal.barBorder)
+        .child(div().text_size(15).font_bold().text_color(del ? "#dc4343" : pal.text).child(label))
+        .child(div().text_size(13).font_semibold().text_color(pal.text).child(act.title === act.name ? act.name : act.title + " · " + act.name))
+        .when(act.sources.length > 1, e => e.child(h_flex().gap(5).flex_wrap().items_center()
+          .child(div().text_size(12).text_color(pal.headSub).child("配置来源"))
+          .children(act.sources.map(a => this.renderChip(pal, "arm-source-"+a, a, act.source === a,
+            (_e,cx) => { act.source = a; cx.notify(); })))))
+        .child(div().text_size(12).text_color(pal.headSub).child(blocked ? "来源包含凭据，请在目标端单独配置，或换一个来源。" : hint))
+        .child(h_flex().w_full().gap(8).items_center()
+          .child(div().flex_1())
+          .child(this.renderActionBtn(pal,"arm-cfm-no","取消","normal",false,cx => { this.confirmAct=null; cx.notify(); }))
+          .child(this.renderActionBtn(pal,"arm-cfm-yes",primary,del || !act.enable ? "danger" : "green",
+            !!blocked || !!this.busyKey, cx => { if (this.confirmAct === act) this.runAction(cx,act); }))));
+  }
+
   render() {
     const pal = shared("hualun.qqPalette") ?? DEFAULT_PAL;
+    if (this.confirmAct?.kind?.startsWith("mcp-")) return this.renderMcpDialog(pal,this.confirmAct);
     const sum = this.data.summary || {};
     const agents = this.data.agents || [];
     const q = (this.searchIn.value() || "").trim().toLowerCase();
@@ -214,7 +256,7 @@ export default class HualunArmory extends View {
       .child(gloss(h_flex().w_full().h(36).px(10).gap(6).items_center(), pal.barTop, pal.barBot, 36)
         .border_b(1).border_color(pal.barBorder)
         .child(div().relative().text_size(12.5).font_bold().text_color("#ffffff").mr(4).child("🧰 管家"))
-        .child(div().id("hub-t-bg").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+        .child(div().id("hub-t-bg").relative().px(6).h(24).flex().items_center().rounded(4).cursor_pointer()
           .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
           .on_click(() => {
             const cur = this.overlayId ?? props()?.overlay;
@@ -223,9 +265,20 @@ export default class HualunArmory extends View {
             setShared("hualun.hubOverlayId", id);
           })
           .child("⏰ 后台"))
-        .child(div().id("hub-t-arm").relative().px(9).h(24).flex().items_center().rounded(4)
+        .children([["projects","📁 项目"],["history","💬 上下文"],["recycle","🗑 回收站"]].map(([mode,label]) =>
+          div().id("center-"+mode).relative().px(7).h(24).flex().items_center().rounded(4).cursor_pointer()
+            .bg(this.center===mode?"#ffffff":pal.primaryDark).text_size(11.5)
+            .text_color(this.center===mode?pal.primaryDark:"#e6f2ff").hover(s=>s.opacity(0.88))
+            .on_click((_e,cx)=>{
+              const cur=this.overlayId ?? props()?.overlay;
+              if(cur) closeOverlay(cur);
+              const id=openOverlay({mod:"hualun-bg",kind:"dialog",key:"hualun-hub",
+                width:840,height:0.84,props:{center:mode}});
+              setShared("hualun.hubOverlayId",id);
+            }).child(label)))
+        .child(div().id("hub-t-arm").relative().px(6).h(24).flex().items_center().rounded(4)
           .bg("#ffffff").text_size(11.5).font_bold().text_color(pal.primaryDark).child("⚔️ 武器库"))
-        .child(div().id("hub-t-mem").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+        .child(div().id("hub-t-mem").relative().px(6).h(24).flex().items_center().rounded(4).cursor_pointer()
           .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
           .on_click(() => {
             const cur = this.overlayId ?? props()?.overlay;
@@ -234,7 +287,7 @@ export default class HualunArmory extends View {
             setShared("hualun.hubOverlayId", id);
           })
           .child((shared("hualun.memoryUnread") || 0) > 0 ? `📒 记忆本 ★${shared("hualun.memoryUnread")}` : "📒 记忆本"))
-        .child(div().id("hub-t-wal").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+        .child(div().id("hub-t-wal").relative().px(6).h(24).flex().items_center().rounded(4).cursor_pointer()
           .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
           .on_click(() => {
             const cur = this.overlayId ?? props()?.overlay;
@@ -243,11 +296,11 @@ export default class HualunArmory extends View {
             setShared("hualun.hubOverlayId", id);
           })
           .child("💰 额度"))
-        .child(div().id("hub-models").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+        .child(div().id("hub-models").relative().px(6).h(24).flex().items_center().rounded(4).cursor_pointer()
           .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
           .on_click(() => openOverlay({ mod: "hualun-bg", kind: "dialog", key: "hualun-model-panel",
-            width: 388, height: 436, props: { modelsOnly: true } }))
-          .child("🔄 模型切换"))
+            width: 640, height: 0.78, props: { modelsOnly: true } }))
+          .child("🔄 Agent 管理"))
         .child(div().flex_1())
         .child(div().id("arm-refresh").relative().px(8).h(22).flex().items_center().rounded(3).cursor_pointer()
           .bg(pal.btnTop).border_1().border_color(pal.btnBorder).text_size(11.5).text_color(pal.btnText)
@@ -413,10 +466,11 @@ export default class HualunArmory extends View {
           })))
         // 2. MCP list
         .when(this.tab === "mcps", (el) => el
+          .when(!!this.data.mcpErrors?.length, b => b.child(div().p(10).text_size(12).text_color("#c44").child((this.data.mcpErrors || []).join(" "))))
           .when(mcps.length === 0, (b) => b.child(div().p(12).rounded(4).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
             .text_size(11.5).text_color(pal.headSub).child(this.loading ? "正在扫描 MCP…" : "没有匹配的 MCP")))
           .children(mcps.map((m, i) => {
-            const busy = this.busyKey === m.name;
+            const busy = !!this.busyKey || this.loading || !m.revision || !!this.data.mcpErrors?.length;
             const editable = m.editableAgents || [];
             return h_flex().id(`arm-mcp-${i}`).w_full().px(9).py(7).gap(8).items_center().rounded(4)
               .bg(pal.msgBg).border_1().border_color(pal.borderSoft)
@@ -427,14 +481,11 @@ export default class HualunArmory extends View {
                   .when(Boolean(m.title && m.title !== m.name), (t) => t.child(div().flex_none().px(5).py(1).rounded(3).bg(pal.secTop).text_size(10).text_color(pal.headSub).child(m.name))))
                 .when(Boolean(m.detail), (t) => t.child(div().text_size(11).text_color(pal.headSub).truncate().child(m.detail)))
                 .child(h_flex().gap(4).flex_wrap().items_center()
-                  .children(["Claude", "Gemini", "Codex", "Hermes", "WorkBuddy"].map((ag) => {
-                    const hasIt = (m.agents || []).includes(ag);
-                    return this.renderAgentToggle(pal, `arm-ma-${i}-${ag}`, ag, hasIt, false, false, () => {});
-                  }))))
-              .children(editable.map((ag) => this.renderActionBtn(pal, `arm-mdel-${i}-${ag}`, `删 ${ag}`, "danger", busy, (cx) => {
-                this.confirmAct = { kind: "mcp-delete", name: m.name, agent: ag, label: `确认从 ${ag} 移除 MCP「${m.name}」？（原配置会自动留备份）` };
-                cx.notify();
-              })));
+                  .children(editable.map(ag =>
+                    this.renderAgentToggle(pal, `arm-ma-${i}-${ag}`, ag, m.agents.includes(ag),
+                      true, busy, cx => this.askMcp(cx,m,ag), true)))))
+              .child(this.renderActionBtn(pal, `arm-mdel-${i}`, "🗑", "danger", busy,
+                cx => this.askMcp(cx,m,null)).tooltip("删除此 MCP 在所有 Agent 的配置"));
           })))
         // 3. Local Tools list
         .when(this.tab === "tools", (el) => el

@@ -6,7 +6,8 @@ Subcommands:
   skill-toggle --name NAME --agent AGENT --enable true|false  Link or unlink a shared skill for an agent
   skill-share  --name NAME --agent AGENT                      Promote an agent-exclusive skill to shared and link to all agents
   skill-delete --name NAME --scope shared|agent [--agent A]   Safely move a skill (or shared source) to Trash
-  mcp-delete   --name NAME --agent AGENT                      Remove an MCP entry from agent config (with .bak backup)
+  mcp-toggle   --name NAME --agent AGENT --enable true|false --revision REV [--source AGENT]
+  mcp-delete   --name NAME --all --revision REV               Remove one MCP from all managed agents
 """
 import argparse
 import json
@@ -413,99 +414,23 @@ def scan_skills(shared_dir: Path, agents: list) -> list:
     return out
 
 
-def scan_mcps(include_workbuddy: bool = False) -> list:
-    mcp_map = {}
-    all_agents = ["Claude", "Gemini", "Codex", "Hermes"] + (["WorkBuddy"] if include_workbuddy else [])
+def mcp_backend():
+    import runpy
+    return runpy.run_path(str(Path(__file__).resolve().with_name("herdr_armory_mcp.py")))
 
-    def add_mcp(name: str, agent: str, editable: bool, detail: str = ""):
-        clean = name.strip()
-        if not clean:
-            return
-        rec = mcp_map.setdefault(clean, {"name": clean, "agents": [], "editableAgents": [], "detail": detail})
-        if agent not in rec["agents"]:
-            rec["agents"].append(agent)
-        if editable and agent not in rec["editableAgents"]:
-            rec["editableAgents"].append(agent)
-        if detail and not rec["detail"]:
-            rec["detail"] = detail
 
-    # 1. Claude (~/.claude.json & ~/.claude/settings.json)
-    for cp in (HOME / ".claude.json", HOME / ".claude" / "settings.json"):
-        if cp.exists():
-            try:
-                d = json.loads(cp.read_text(encoding="utf-8"))
-                for k, v in (d.get("mcpServers") or {}).items():
-                    cmd = v.get("command") or v.get("url") or "" if isinstance(v, dict) else ""
-                    add_mcp(k, "Claude", True, str(cmd)[:60])
-            except Exception:
-                pass
-
-    # 2. Gemini (~/.gemini/antigravity-cli/mcp/)
-    gd = HOME / ".gemini" / "antigravity-cli" / "mcp"
-    if gd.is_dir():
-        for item in sorted(gd.iterdir()):
-            if item.is_dir() and not item.name.startswith("."):
-                add_mcp(item.name, "Gemini", True, "Antigravity MCP")
-
-    # 3. Codex (~/.codex/config.toml)
-    codex_cfg = HOME / ".codex" / "config.toml"
-    if codex_cfg.exists():
-        try:
-            txt = codex_cfg.read_text(encoding="utf-8")
-            for sec in re.findall(r"\[mcp_servers\.([A-Za-z0-9_-]+)\]", txt):
-                add_mcp(sec, "Codex", True, "Codex TOML MCP")
-        except Exception:
-            pass
-
-    # 4. Hermes (~/.hermes/config.yaml)
-    hermes_cfg = HOME / ".hermes" / "config.yaml"
-    if hermes_cfg.exists():
-        try:
-            txt = hermes_cfg.read_text(encoding="utf-8")
-            m = re.search(r"^mcp_servers:\s*\n(.*?)(^\S|\Z)", txt, re.M | re.S)
-            if m:
-                for name in re.findall(r"^\s{2}([A-Za-z0-9_-]+):", m.group(1), re.M):
-                    add_mcp(name, "Hermes", True, "Hermes YAML MCP")
-        except Exception:
-            pass
-
-    # 5. WorkBuddy (~/.workbuddy/mcp.json) - only when explicitly enabled by GUI
-    if include_workbuddy:
-        wb_mcp = HOME / ".workbuddy" / "mcp.json"
-        if wb_mcp.exists():
-            try:
-                d = json.loads(wb_mcp.read_text(encoding="utf-8"))
-                srvs = d.get("mcpServers") if isinstance(d.get("mcpServers"), dict) else d
-                if isinstance(srvs, dict):
-                    for k, v in srvs.items():
-                        if isinstance(v, dict):
-                            add_mcp(k, "WorkBuddy", True, "WorkBuddy MCP")
-            except Exception:
-                pass
-
-    out = []
-    for name, rec in sorted(mcp_map.items(), key=lambda kv: (-len(kv[1]["agents"]), kv[0].lower())):
-        missing = [a for a in all_agents if a not in rec["agents"]]
-        cn_title, cn_desc = KNOWN_MCP_CN.get(name, (name, ""))
-        if not cn_desc:
-            d_raw = rec["detail"]
-            if "Antigravity" in d_raw:
-                cn_desc = "Gemini 内置 MCP 扩展接口"
-            elif "Codex" in d_raw:
-                cn_desc = "Codex 配置的 MCP 工具接口"
-            elif "Hermes" in d_raw:
-                cn_desc = "Hermes 配置的 MCP 工具接口"
-            else:
-                cn_desc = "本地 MCP 工具接口"
-        out.append({
-            "name": name,
-            "title": cn_title,
-            "agents": rec["agents"],
-            "missingAgents": missing,
-            "editableAgents": rec["editableAgents"],
-            "detail": cn_desc,
-        })
-    return out
+def scan_mcps(include_workbuddy=False, errors=None):
+    registry = mcp_backend()["Registry"](HOME, include_workbuddy)
+    if errors is not None:
+        errors.extend(registry.errors)
+    rows = []
+    for name in registry.names:
+        row = registry.describe(name)
+        title, detail = KNOWN_MCP_CN.get(name, (name, ""))
+        row.update(title=title, detail=detail,
+                   missingAgents=[a for a in registry.agents if a not in row["agents"]])
+        rows.append(row)
+    return rows
 
 
 def scan_tools(shared_dir: Path, skills: list) -> list:
@@ -642,7 +567,8 @@ def do_scan(include_workbuddy: bool = False):
     agents = load_agents(shared_dir, include_workbuddy=include_workbuddy)
     skills = scan_skills(shared_dir, agents)
     candidates = scan_candidates(shared_dir)
-    mcps = scan_mcps(include_workbuddy=include_workbuddy)
+    mcp_errors = []
+    mcps = scan_mcps(include_workbuddy=include_workbuddy, errors=mcp_errors)
     tools = scan_tools(shared_dir, skills)
 
     summary = {
@@ -664,6 +590,7 @@ def do_scan(include_workbuddy: bool = False):
         "skills": skills,
         "candidates": candidates,
         "mcps": mcps,
+        "mcpErrors": mcp_errors,
         "tools": tools,
         "summary": summary,
     }, ensure_ascii=False))
@@ -754,90 +681,21 @@ def do_skill_delete(name: str, scope: str, agent_name: str, include_workbuddy: b
         print(json.dumps({"ok": True, "message": msg}, ensure_ascii=False))
 
 
-def do_mcp_delete(name: str, agent_name: str):
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    low = agent_name.lower()
-    if low == "claude":
-        removed = False
-        for cp in (HOME / ".claude.json", HOME / ".claude" / "settings.json"):
-            if not cp.exists():
-                continue
-            d = json.loads(cp.read_text(encoding="utf-8"))
-            if isinstance(d.get("mcpServers"), dict) and name in d["mcpServers"]:
-                shutil.copy2(cp, cp.with_name(f"{cp.name}.bak-armory-{ts}"))
-                del d["mcpServers"][name]
-                cp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
-                removed = True
-        if not removed:
-            raise ValueError(f"Claude 配置中未找到 MCP：{name}")
-        print(json.dumps({"ok": True, "message": f"已从 Claude 移除 MCP「{name}」（已自动备份）"}, ensure_ascii=False))
-        return
-    elif low == "codex":
-        cp = HOME / ".codex" / "config.toml"
-        if not cp.exists():
-            raise ValueError("找不到 Codex 配置文件")
-        txt = cp.read_text(encoding="utf-8")
-        pat = re.compile(rf"(?ms)^\[mcp_servers\.{re.escape(name)}(?:\.[^\]]+)?\]\n.*?(?=^\[|\Z)")
-        if not pat.search(txt):
-            raise ValueError(f"Codex 配置中未找到 MCP：{name}")
-        shutil.copy2(cp, cp.with_name(f"{cp.name}.bak-armory-{ts}"))
-        new_txt = pat.sub("", txt)
-        cp.write_text(new_txt, encoding="utf-8")
-        print(json.dumps({"ok": True, "message": f"已从 Codex 移除 MCP「{name}」（已自动备份）"}, ensure_ascii=False))
-        return
-    elif low == "hermes":
-        hp = HOME / ".hermes" / "config.yaml"
-        if not hp.exists():
-            raise ValueError("找不到 Hermes 配置文件")
-        txt = hp.read_text(encoding="utf-8")
-        blk_m = re.search(r"(^mcp_servers:\s*\n)(.*?)(?=^\S|\Z)", txt, re.M | re.S)
-        if not blk_m:
-            raise ValueError("Hermes 配置中未找到 mcp_servers 区块")
-        pat = re.compile(rf"(?ms)^  {re.escape(name)}:\s*\n(?:    .*\n|\n)*")
-        if not pat.search(blk_m.group(2)):
-            raise ValueError(f"Hermes mcp_servers 中未找到 MCP：{name}")
-        shutil.copy2(hp, hp.with_name(f"{hp.name}.bak-armory-{ts}"))
-        new_blk = pat.sub("", blk_m.group(2), count=1)
-        new_txt = txt[:blk_m.start(2)] + new_blk + txt[blk_m.end(2):]
-        hp.write_text(new_txt, encoding="utf-8")
-        print(json.dumps({"ok": True, "message": f"已从 Hermes 移除 MCP「{name}」（已自动备份）"}, ensure_ascii=False))
-        return
-    elif low == "gemini":
-        if not name or "/" in name or "\\" in name or name in (".", ".."):
-            raise ValueError(f"非法的 MCP 名称：{name}")
-        removed_cli = False
-        agy_bin = shutil.which("agy") or str(HOME / ".local" / "bin" / "agy")
-        if agy_bin and os.path.exists(agy_bin):
-            r = subprocess.run([agy_bin, "mcp", "remove", name], capture_output=True, text=True, timeout=15)
-            if r.returncode == 0:
-                removed_cli = True
-        removed_dir = False
-        gd = (HOME / ".gemini" / "antigravity-cli" / "mcp").resolve()
-        target = (gd / name).resolve()
-        if target.parent == gd and target.exists():
-            rt = subprocess.run(["/usr/bin/trash", str(target)], capture_output=True, text=True, timeout=15)
-            if rt.returncode != 0:
-                raise RuntimeError(rt.stderr.strip() or "移入废纸篓失败")
-            removed_dir = True
-        if not removed_cli and not removed_dir:
-            raise ValueError(f"Gemini 中未找到 MCP：{name}")
-        detail = "（已通过官方命令移除并清理缓存）" if (removed_cli and removed_dir) else ("（已通过官方命令移除）" if removed_cli else "（已将本地缓存目录移入废纸篓）")
-        print(json.dumps({"ok": True, "message": f"已从 Gemini 移除 MCP「{name}」{detail}"}, ensure_ascii=False))
-        return
-    elif low == "workbuddy":
-        cp = HOME / ".workbuddy" / "mcp.json"
-        if not cp.exists():
-            raise ValueError("找不到 WorkBuddy MCP 配置文件")
-        d = json.loads(cp.read_text(encoding="utf-8"))
-        srvs = d.get("mcpServers") if isinstance(d.get("mcpServers"), dict) else d
-        if not isinstance(srvs, dict) or name not in srvs:
-            raise ValueError(f"WorkBuddy 配置中未找到 MCP：{name}")
-        shutil.copy2(cp, cp.with_name(f"{cp.name}.bak-armory-{ts}"))
-        del srvs[name]
-        cp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(json.dumps({"ok": True, "message": f"已从 WorkBuddy 移除 MCP「{name}」（已自动备份）"}, ensure_ascii=False))
-        return
-    raise ValueError(f"{agent_name} 的 MCP 暂不支持通过面板删除")
+def change_mcp(args, include_workbuddy):
+    mod = mcp_backend()
+    try:
+        with mod["locked"](HOME):
+            registry = mod["Registry"](HOME, include_workbuddy)
+            if args.cmd == "mcp-delete":
+                message = registry.apply(args.name, args.revision)
+            else:
+                message = registry.apply(args.name, args.revision, args.agent,
+                                         args.enable == "true", args.source)
+    except mod["ConfigError"]:
+        raise
+    except Exception:
+        raise ValueError("配置无法安全修改，请刷新后核对。") from None
+    print(json.dumps({"ok": True, "message": message}, ensure_ascii=False))
 
 
 def do_candidate_delete(path_str: str):
@@ -874,7 +732,14 @@ def main():
 
     p4 = sub.add_parser("mcp-delete")
     p4.add_argument("--name", required=True)
-    p4.add_argument("--agent", required=True)
+    p4.add_argument("--all", required=True, action="store_true")
+    p4.add_argument("--revision", required=True)
+    toggle = sub.add_parser("mcp-toggle")
+    toggle.add_argument("--name", required=True)
+    toggle.add_argument("--agent", required=True)
+    toggle.add_argument("--source")
+    toggle.add_argument("--enable", choices=["true","false"], required=True)
+    toggle.add_argument("--revision", required=True)
 
     p5 = sub.add_parser("candidate-delete")
     p5.add_argument("--path", required=True)
@@ -891,10 +756,8 @@ def main():
             do_skill_promote(args.name, args.agent, include_workbuddy=inc_wb)
         elif args.cmd == "skill-delete":
             do_skill_delete(args.name, args.scope, args.agent, include_workbuddy=inc_wb)
-        elif args.cmd == "mcp-delete":
-            if args.agent.lower() == "workbuddy" and not inc_wb:
-                raise ValueError("当前环境禁止操作 WorkBuddy 配置")
-            do_mcp_delete(args.name, args.agent)
+        elif args.cmd in ("mcp-delete", "mcp-toggle"):
+            change_mcp(args, inc_wb)
         elif args.cmd == "candidate-delete":
             do_candidate_delete(args.path)
     except Exception as e:

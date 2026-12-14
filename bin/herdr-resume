@@ -27,11 +27,13 @@
 import json
 import os
 import re
+import runpy
 import shlex
 import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 
 def _hq_data():
@@ -167,6 +169,31 @@ def note(text):
     return f"printf '\\033[2m%s\\033[0m\\n' {shlex.quote(text)}"
 
 
+def claude_paused(t):
+    try:
+        (Path(DATA)/"model-switch.json").stat()
+    except FileNotFoundError:
+        return False  # 从没设过暂停，无需记录异常。
+    except OSError as exc:
+        reason = type(exc).__name__
+    else:
+        try:
+            switch = runpy.run_path(str(Path(__file__).resolve().with_name("herdr-model-switch")))
+            return bool(switch["read_routes"](Path(DATA)).get("claude"))
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            reason = type(exc).__name__
+    # 配置异常仅记错误类型，不记录内容、路径或异常原文。日志失败也不妨碍正常接回。
+    try:
+        row = dict(at=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()), addr=t, agent="claude",
+                   what="model-switch.json 读取失败，按未暂停处理", error=reason)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(os.path.join(DATA,"close-log.jsonl"),flags,0o600),"a",encoding="utf-8") as log:
+            log.write(json.dumps(row,ensure_ascii=False)+"\n")
+    except OSError:
+        pass
+    return False
+
+
 def decide(t, shell_pid):
     """返回要打印的 shell 代码；不接回返回空串。"""
     raw = hc("get", t, "--json")
@@ -197,6 +224,8 @@ def decide(t, shell_pid):
     if why:
         return note(f"↻ 没自动接回对话 {sid[:8]}：{why}")
     launcher = lb.get("herdr.launcher") or "claude"
+    if launcher == "claude" and claude_paused(t):
+        return ""  # 暂停时由侧栏放入休眠，等点击。
     if launcher not in LAUNCHERS:
         return note(f"↻ 没自动接回对话 {sid[:8]}：启动命令不认识")
     cwd = mine(lb.get("revive.cwd") or "", True) if safe_text(lb.get("revive.cwd") or "") else None

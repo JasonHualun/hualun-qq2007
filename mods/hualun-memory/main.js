@@ -325,7 +325,7 @@ export default class HualunMemory extends View {
       .child(gloss(h_flex().w_full().h(36).px(10).gap(6).items_center(), pal.barTop, pal.barBot, 36)
         .border_b(1).border_color(pal.barBorder)
         .child(div().relative().text_size(12.5).font_bold().text_color("#ffffff").mr(4).child("🧰 管家"))
-        .child(div().id("hub-t-bg").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+        .child(div().id("hub-t-bg").relative().px(6).h(24).flex().items_center().rounded(4).cursor_pointer()
           .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
           .on_click((_e, cx) => this.requestSwitch(cx, () => {
             const cur = this.overlayId ?? props()?.overlay;
@@ -334,7 +334,18 @@ export default class HualunMemory extends View {
             setShared("hualun.hubOverlayId", id);
           }))
           .child("⏰ 后台"))
-        .child(div().id("hub-t-arm").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+        .children([["projects","📁 项目"],["history","💬 上下文"],["recycle","🗑 回收站"]].map(([mode,label]) =>
+          div().id("center-"+mode).relative().px(7).h(24).flex().items_center().rounded(4).cursor_pointer()
+            .bg(this.center===mode?"#ffffff":pal.primaryDark).text_size(11.5)
+            .text_color(this.center===mode?pal.primaryDark:"#e6f2ff").hover(s=>s.opacity(0.88))
+            .on_click((_e,cx)=>this.requestSwitch(cx, () => {
+              const cur=this.overlayId ?? props()?.overlay;
+              if(cur) closeOverlay(cur);
+              const id=openOverlay({mod:"hualun-bg",kind:"dialog",key:"hualun-hub",
+                width:840,height:0.84,props:{center:mode}});
+              setShared("hualun.hubOverlayId",id);
+            })).child(label)))
+        .child(div().id("hub-t-arm").relative().px(6).h(24).flex().items_center().rounded(4).cursor_pointer()
           .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
           .on_click((_e, cx) => this.requestSwitch(cx, () => {
             const cur = this.overlayId ?? props()?.overlay;
@@ -343,10 +354,10 @@ export default class HualunMemory extends View {
             setShared("hualun.hubOverlayId", id);
           }))
           .child("⚔️ 武器库"))
-        .child(div().id("hub-t-mem").relative().px(9).h(24).flex().items_center().rounded(4)
+        .child(div().id("hub-t-mem").relative().px(6).h(24).flex().items_center().rounded(4)
           .bg("#ffffff").text_size(11.5).font_bold().text_color(pal.primaryDark)
           .child(unreadTotal > 0 ? `📒 记忆本 ★${unreadTotal}` : "📒 记忆本"))
-        .child(div().id("hub-t-wal").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+        .child(div().id("hub-t-wal").relative().px(6).h(24).flex().items_center().rounded(4).cursor_pointer()
           .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
           .on_click((_e, cx) => this.requestSwitch(cx, () => {
             const cur = this.overlayId ?? props()?.overlay;
@@ -355,11 +366,11 @@ export default class HualunMemory extends View {
             setShared("hualun.hubOverlayId", id);
           }))
           .child("💰 额度"))
-        .child(div().id("hub-models").relative().px(9).h(24).flex().items_center().rounded(4).cursor_pointer()
+        .child(div().id("hub-models").relative().px(6).h(24).flex().items_center().rounded(4).cursor_pointer()
           .bg(pal.primaryDark).text_size(11.5).text_color("#e6f2ff").hover((s) => s.opacity(0.88))
           .on_click(() => openOverlay({ mod: "hualun-bg", kind: "dialog", key: "hualun-model-panel",
-            width: 388, height: 436, props: { modelsOnly: true } }))
-          .child("🔄 模型切换"))
+            width: 640, height: 0.78, props: { modelsOnly: true } }))
+          .child("🔄 Agent 管理"))
         .child(div().flex_1())
         .child(div().id("mem-refresh").relative().px(8).h(22).flex().items_center().rounded(3).cursor_pointer()
           .bg(pal.btnTop).border_1().border_color(pal.btnBorder).text_size(11.5).text_color(pal.btnText)

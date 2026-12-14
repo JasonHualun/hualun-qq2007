@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI训练师花伦 · interactive local-only DSH bridge for Herdr."""
+"""AI训练师花伦 · interactive Ollama DSH bridge for Herdr."""
 import argparse
 import json
 import os
@@ -25,14 +25,65 @@ def clean(text):
     return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", str(text))
 
 
-def patch(model):
+# The search provider receives just the query. No chat history, cookies or model credentials.
+SEARCH_PLUGIN = """
+import {execFile} from "node:child_process";
+export const name = "hualun-public-search";
+export const inject = ["web"];
+export function apply(ctx) {
+  ctx.web.registerSearchProvider({
+    id: "hualun-bing",
+    available: () => true,
+    search({query}, signal) {
+      return new Promise((resolve,reject)=>{
+        const child=execFile(process.env.HUALUN_DSH_BRIDGE,["--public-search"],
+          {signal,timeout:20000,maxBuffer:512*1024},(err,out)=>{
+            if(err) return reject(new Error("公开搜索未返回结果"));
+            try { resolve(JSON.parse(out)); } catch(e) { reject(e); }
+          });
+        child.stdin.on("error",()=>{});
+        child.stdin.end(query);
+      });
+    }
+  });
+}
+"""
+
+
+def public_search(query):
+    from urllib.parse import urlencode, urlsplit
+    import xml.etree.ElementTree as ET
+    query = query.strip()
+    if not query or len(query) > 320 or re.search(r"(?i)(@|/Users/|Bearer |[a-z_]*(?:key|token|password)\s*[:=]|\d{11}|[a-z0-9_-]{40,})",query):
+        raise ValueError("请使用简短、无隐私的公开关键词")
+    url="https://www.bing.com/search?"+urlencode({"format":"rss","q":query})
+    result=subprocess.run(["/usr/bin/curl","-q","--fail","--silent","--max-time","15",
+                           "--max-filesize","1048576","--proto","=https",url],
+                          capture_output=True,check=True,timeout=18)
+    root=ET.fromstring(result.stdout)
+    sources=[]
+    for item in root.findall("./channel/item")[:8]:
+        link=item.findtext("link","").strip()
+        if urlsplit(link).scheme not in ("http","https"): continue
+        sources.append({"url":link,"title":item.findtext("title","")[:200],
+                        "snippet":item.findtext("description","")[:480]})
+    if not sources: raise ValueError("未找到公开结果")
+    return {"sources":sources,"truncated":False}
+
+
+def patch(model, search_plugin=None):
     provider = {"api":"openai-completions","baseURL":LOCAL+"/v1","displayName":"Ollama",
                 "apiKeyEnv":"HERDR_OLLAMA_LOCAL","models":[{"id":model,"name":model,
                 "contextWindow":131072,"input":["text"],"reasoningEfforts":{"off":"none","low":"low"}}]}
     off = ("session-title-llm session-telemetry-otel web-search-deepseek web-deepseek-api "
            "web-fetch-http tool-web tool-subagent tool-subagent-control tool-subagent-fork "
            "llm-deepseek llm-deepseek-account")
-    return [{"id":k,"disabled":True} for k in off.split()] + [
+    web = []
+    if search_plugin:
+        off = off.replace("web-fetch-http tool-web ", "")
+        web = [{"id":"web","config":{"searchProvider":"hualun-bing","fetchProvider":"http"}},
+               {"insert":[{"id":"hualun-public-search","name":str(search_plugin)}]}]
+    return web + [{"id":k,"disabled":True} for k in off.split()] + [
         {"id":"llm-pi-ai","name":"@deepseek-ai/dsh-llm-pi-ai","config":{"providers":{"herdr-local":provider}}},
         {"id":"agent-default-model","config":{"provider":"herdr-local","model":model,"reasoningEffort":"off"}}]
 
@@ -73,16 +124,16 @@ def read_prompt():
         print("\033[?2004l",flush=True)
 
 
-def label_session(sid,model):
+def label_session(sid,model,mode):
     addr=os.getenv("HC_TERMINAL_ID")
     if addr:
         subprocess.run(["hc","label",addr,"qq.agent=ollama","qq.session="+sid[8:],
-            "qq.flags="+json.dumps(["--model",model]),"qq.cwd="+os.getcwd(),
+            "qq.flags="+json.dumps(["--model",model]+(["--read-only"] if mode=="read-only" else [])),"qq.cwd="+os.getcwd(),
             "qq.pid="+str(os.getpid())],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 
 
 def run_turn(env,config,sid,prompt,model):
-    cmd=["dsh","headless","--patch",config,"--json","--permission-mode","read-only","--approval-policy","never"]
+    cmd=["dsh","headless","--patch",config,"--json","--permission-mode",env["DSH_PERMISSION_MODE"],"--approval-policy","never"]
     if sid: cmd.extend(["--session-id",sid])
     report("working")
     final=False
@@ -96,7 +147,7 @@ def run_turn(env,config,sid,prompt,model):
                 except ValueError: continue
                 if e.get("type")=="session" and SESSION.fullmatch(e.get("sessionId","")):
                     sid=e["sessionId"]
-                    label_session(sid,model)
+                    label_session(sid,model,env["DSH_PERMISSION_MODE"])
                 if e.get("type")=="tool_call": print("·",clean(e.get("tool","工具")),flush=True)
                 if e.get("type")=="final" and e.get("text"):
                     print(clean(e["text"]),flush=True)
@@ -115,6 +166,7 @@ def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("--model",required=True)
     ap.add_argument("--resume")
+    ap.add_argument("--read-only",action="store_true")
     args=ap.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}",args.model): ap.error("模型名无效")
     sid="session-"+args.resume if args.resume else None
@@ -128,7 +180,9 @@ def main():
         try: profiles.symlink_to(src,target_is_directory=True)
         except FileExistsError: pass
     if not (profiles/"headless/cordis.yml").is_file(): sys.exit("本地 Harness 配置链接失效，请检查 profiles。")
-    env=dict(os.environ,DSH_HOME=str(ROOT),HERDR_OLLAMA_LOCAL="ollama",DSH_PERMISSION_MODE="read-only")
+    mode = "read-only" if args.read_only or Path.cwd() in (Path.home(),Path("/")) else "workspace-write"
+    env=dict(os.environ,DSH_HOME=str(ROOT),HERDR_OLLAMA_LOCAL="ollama",DSH_PERMISSION_MODE=mode,
+             HUALUN_DSH_BRIDGE=str(Path(__file__).resolve()))
     for key in list(env):
         if key.upper().endswith(("_API_KEY","_AUTH_TOKEN")) or key.startswith("DEEPSEEK_"): env.pop(key)
     try:
@@ -136,10 +190,14 @@ def main():
         with client.open(LOCAL+"/api/tags",timeout=4) as r: names={m["name"] for m in json.load(r)["models"]}
     except (OSError, ValueError, KeyError, TypeError): sys.exit("本机 Ollama 服务不可用，请先启动服务。")
     if args.model not in names and args.model+":latest" not in names: sys.exit("本地没有这个模型，未下载或调用其他模型。")
-    with tempfile.NamedTemporaryFile(mode="w",suffix=".yml",dir=ROOT) as f:
-        json.dump(patch(args.model),f);f.flush()
-        print("本地模型 · DeepSeek Harness · "+args.model+"（只读）",flush=True)
-        if sid: label_session(sid,args.model)
+    with tempfile.TemporaryDirectory(dir=ROOT) as run:
+        plugin=Path(run)/"search.mjs"
+        if mode == "workspace-write": plugin.write_text(SEARCH_PLUGIN)
+        config=Path(run)/"local.yml"
+        config.write_text(json.dumps(patch(args.model,plugin if plugin.exists() else None)))
+        label="只读" if mode=="read-only" else "项目读写 · 联网搜索"
+        print(f"本地模型 · DeepSeek Harness · {args.model}（{label}）",flush=True)
+        if sid: label_session(sid,args.model,mode)
         report("idle")
         while True:
             try: line=read_prompt().strip()
@@ -152,7 +210,11 @@ def main():
                     subprocess.run(["hc","label",os.environ["HC_TERMINAL_ID"],"qq.session="],stdout=subprocess.DEVNULL)
                 report("idle")
                 continue
-            sid=run_turn(env,f.name,sid,line,args.model)
+            sid=run_turn(env,str(config),sid,line,args.model)
 
 
-if __name__=="__main__": main()
+if __name__=="__main__":
+    if sys.argv[1:] == ["--public-search"]:
+        try: print(json.dumps(public_search(sys.stdin.read(321)),ensure_ascii=False))
+        except Exception: sys.exit("公开搜索不可用")
+    else: main()

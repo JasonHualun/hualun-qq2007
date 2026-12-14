@@ -23,7 +23,13 @@ class CodexChat(unittest.TestCase):
         for phase, tail in [(None, footer), ('final_answer', footer.replace('\n', ' ')),
                             ('final_answer', footer.replace('<rollout_ids>', '<rollout_ids>abc'))]:
             self.assertEqual(read(user, msg(phase, '正文\n\n'+tail))['msgs'][-1]['text'], '正文')
-        for text in ('普通正文', '示例\n```\n'+footer+'\n```', footer+'\n下文', '正文\n'+footer[:-1]):
+        for separator in ("", " ", "\n", "\r\n"):
+            text = "正文。" + separator + footer
+            old = read(user, msg("final_answer", text), user, msg("final_answer", "下一轮"))
+            self.assertEqual(old["msgs"][1]["text"], "正文。")
+            self.assertEqual(old["msgs"][-1]["text"], "下一轮")
+            self.assertNotEqual(old["stamp"], "1")
+        for text in ("English MEMORY.md:1-2", "示例 `"+footer+"`", "正文"+footer+"后文", '普通正文', '示例\n```\n'+footer+'\n```', footer+'\n下文', '正文\n'+footer[:-1]):
             self.assertEqual(read(user, msg('final_answer', text))['msgs'][-1]['text'], text)
         quoted = dict(user, content=[dict(type='input_text',text='用户引用\n'+footer)])
         self.assertEqual(read(quoted)['msgs'][0]['text'], '用户引用\n'+footer)
@@ -55,6 +61,42 @@ class CodexChat(unittest.TestCase):
             self.assertIsNone(read(*done,end)['question'])
             self.assertIsNone(read(user,question,end)['question'])
         self.assertIsNone(talk.codex_question(dict(arguments='bad')))
+
+    def test_decision_keeps_proposal_question_and_options_in_history(self):
+        proposal = "拟加入的条文\n\n> 操作电脑时优先使用自带能力。"
+        events = [user, msg("commentary", "正在查重"), msg("commentary", proposal), question]
+        for tail in ([], [msg("final_answer","等你拍板")], [dict(type="turn_aborted")],
+                     [msg("final_answer","等你拍板"), user]):
+            data = read(*events, *tail)
+            answer = data["msgs"][1]
+            text = answer["text"]
+            self.assertEqual(text.count(proposal), 1)
+            self.assertIn("Pick", text)
+            self.assertIn("1. A", text)
+            self.assertIn("2. B", text)
+            self.assertEqual(answer["progress"], "正在查重")
+            self.assertEqual(data["question"] is None, bool(tail and tail[-1] in [user,dict(type="turn_aborted")]))
+            self.assertEqual(data["msgs"], read(*events,*tail)["msgs"])
+
+    def test_question_history_does_not_reopen_or_duplicate_cards(self):
+        q2 = dict(question, call_id="q2", arguments=json.dumps({"questions":[{"title":"Next","options":["C","D"]}]}))
+        result = read(user, question, question, q2, msg("final_answer","完成"))
+        self.assertEqual(result["msgs"][1]["text"].count("Pick"),1)
+        self.assertIn("Next",result["msgs"][1]["text"])
+        self.assertEqual(result["question"]["id"],"q2")
+        self.assertIsNone(read(user,question,q2,user)["question"])
+
+    def test_grouped_questions(self):
+        items = [dict(title=t, options=["甲", "乙"]) for t in ["仓库", "会话", "盘点"]]
+        event = dict(question, arguments=json.dumps(dict(questions=items)))
+        result = read(user, event, event, msg("final_answer", "等待"))
+        self.assertEqual(result["question"]["questions"], items)
+        for item in items:
+            self.assertEqual(result["msgs"][1]["text"].count(item["title"]), 1)
+        for end in [user, dict(type="turn_aborted")]:
+            self.assertIsNone(read(user, event, end)["question"])
+        items[1]["options"] = []
+        self.assertIsNone(talk.codex_question(dict(question, arguments=json.dumps(dict(questions=items)))))
 
     def test_question_file_ownership(self):
         meta = {"main":{"id":"m"}, "kid":{"source":{"subagent":{}}},
@@ -120,6 +162,12 @@ class CodexChat(unittest.TestCase):
         events.append(dict(type="event_msg", payload=dict(type="task_complete")))
         self.assertEqual(result("other"), "")
         self.assertEqual(result("test"), "answer")
+        footer = ("<oai-mem-citation><citation_entries>MEMORY.md:1-2|note=[demo]</citation_entries>"
+                  "<rollout_ids>abc</rollout_ids></oai-mem-citation>")
+        for body, shown in [("回答"+footer,"回答"), ("回答\n"+footer,"回答"),
+                            ("示例"+footer+"下文","示例"+footer+"下文")]:
+            events[2]["payload"] = msg("final_answer", body)
+            self.assertEqual(result("test"), shown)
 
 if __name__=='__main__':
     unittest.main()

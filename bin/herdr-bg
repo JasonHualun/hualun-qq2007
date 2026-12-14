@@ -3,6 +3,8 @@
 
 Subcommands:
   scan                                                 Output JSON of schedules, daemons, friends, summary
+  pause-all | restore-all | release-idle               Preview globally, then --confirm the returned digest
+  Optional bg-config.json: releasableModels is an explicit list of exact local Ollama model names.
   start   --kind launchd --label LABEL                 Load & start a user LaunchAgent
   restart --kind launchd --label LABEL                 Restart a user LaunchAgent
   stop    --kind launchd --label LABEL                 Unload & stop a user LaunchAgent
@@ -12,6 +14,10 @@ Subcommands:
   delete  --kind hermes --id ID                        Remove a Hermes cron job (with backup)
 """
 import argparse
+import fcntl
+import hashlib
+import tempfile
+from contextlib import contextmanager
 import json
 import os
 import plistlib
@@ -103,6 +109,7 @@ SKIP_PROC_SUBSTRINGS = (
 
 # Generic human-readable Chinese names & purposes (no personal data)
 KNOWN_LABELS = [
+    ("recycle-expire", "管家回收站到期转送", "每天检查项目和会话，满 30 天后转入系统废纸篓"),
     ("comfyui", "ComfyUI 本地生图引擎", "本地 AI 画图后端服务，不用时可停掉省内存"),
     ("ollama", "Ollama 本地大模型", "本地开源大模型推理服务"),
     ("qwen-rerank", "Qwen 本地精排模型", "本地文本精排与打分服务"),
@@ -484,7 +491,7 @@ def subtree_stats(root_pid: int, ps_table: dict) -> tuple:
     return round(total_kb / 1024.0, 1), round(total_cpu, 1), fmt_etime(ps_table[root_pid]["etime"]), visited
 
 
-def get_launchctl_map() -> dict:
+def get_launchctl_map(strict=False) -> dict:
     loaded = {}
     try:
         out = subprocess.check_output(["launchctl", "list"], text=True, stderr=subprocess.DEVNULL)
@@ -493,7 +500,8 @@ def get_launchctl_map() -> dict:
             if len(parts) >= 3:
                 loaded[parts[2]] = (parts[0], parts[1])
     except Exception:
-        pass
+        if strict:
+            raise ValueError("无法确认系统任务状态")
     return loaded
 
 
@@ -837,7 +845,7 @@ def scan_extra_processes(friends: list, cfg: dict, ps_table: dict, claimed_pids:
     return out
 
 
-def do_scan():
+def collect_scan():
     now = datetime.now()
     data_dir = get_data_dir()
     friends = load_friends(data_dir)
@@ -868,6 +876,26 @@ def do_scan():
         "daemons": daemons,
         "summary": summary,
     }
+    return result
+
+
+def do_scan():
+    result = collect_scan()
+    result["memory"] = system_memory()
+    try:
+        snapshots = read_batch()
+        result["pendingRestore"] = len(snapshots)
+        for item in result["schedules"] + result["daemons"]:
+            ctrl = item.get("control") or {}
+            if ctrl.get("kind") == "launchd" and digest(item["id"]) in snapshots:
+                path = Path(ctrl["plist"])
+                if path.is_symlink():
+                    continue
+                fingerprint = hashlib.sha256(path.read_bytes()).hexdigest()
+                if snapshots[digest(item["id"])]["after"] != fingerprint:
+                    ctrl["changedPlist"] = fingerprint
+    except (OSError, ValueError):
+        result["batchError"] = "恢复记录不可读，批量操作已锁定"
     print(json.dumps(result, ensure_ascii=False))
 
 
@@ -1060,10 +1088,523 @@ def do_control(action: str, kind: str, label: str, pid: int, job_id: str, file_s
     raise ValueError(f"不支持的操作：{action} / {kind}")
 
 
+
+# 批量操作只记录不可逆摘要和原开关，不保存命令、提醒正文或完整配置。
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+@contextmanager
+def batch_lock():
+    folder = get_data_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / ".bg.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("其他后台操作正在执行，请稍后再试")
+        yield
+
+
+def batch_file():
+    return get_data_dir() / "bg-paused.json"
+
+
+def read_batch():
+    path = batch_file()
+    if not path.exists():
+        return {}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or any(
+        not isinstance(rec, dict) or not {"before", "after"} <= rec.keys()
+        for rec in raw.values()
+    ):
+        raise ValueError("恢复记录格式异常，未执行")
+    return raw
+
+
+def atomic_json(path, value, expected=None):
+    # 保留已有文件权限，提交前复查，避免覆盖同时写入的任务表。
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".bg-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if expected is not None:
+            if path.is_symlink() or path.read_bytes() != expected:
+                raise ValueError("配置在操作中变化")
+            os.chmod(tmp, path.stat().st_mode & 0o777)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def forget_manual_change(args):
+    if args.kind == "pid" or not batch_file().exists():
+        return
+    target = {"launchd": args.label, "project": f"{Path(args.file).resolve()}:{args.id}", "hermes": args.id}[args.kind]
+    key = digest(f"{args.kind}:{target}")
+    state = read_batch()
+    if state.pop(key, None) is not None:
+        atomic_json(batch_file(), state)
+
+
+def read_job(control):
+    """按唯一 ID 定位，不凭列表位置猜测。"""
+    hermes = control["kind"] == "hermes"
+    path = HERMES_JOBS_FILE if hermes else Path(control["file"])
+    if path.is_symlink() or path.stat().st_uid != os.getuid() or path.stat().st_nlink != 1:
+        raise ValueError("文件归属不明确")
+    if not hermes:
+        if path.name not in {"提醒.json", "cron.json", "schedules.json"} or not any(
+            f.get("realCwd") and Path(f["realCwd"]) in path.resolve().parents
+            for f in load_friends(get_data_dir())
+        ):
+            raise ValueError("不在已登记项目中")
+    buf = path.read_bytes()
+    raw = json.loads(buf)
+    keys = ("jobs",) if hermes else ("items", "reminders", "jobs")
+    items = raw if isinstance(raw, list) else next((raw[k] for k in keys if k in raw), None)
+    if not isinstance(items, list):
+        raise ValueError("不支持写入该格式")
+    def matches(row):
+        if not isinstance(row, dict):
+            return False
+        ident = row.get("id")
+        # 列表下标会在增删、重排时漂移，不能用来跨次恢复。
+        return (type(ident) in (int, str) and bool(ident) and str(ident).strip() not in ("", "0")
+                and str(ident) == control["id"])
+    hits = [row for row in items if matches(row)]
+    if len(hits) != 1:
+        raise ValueError("缺少唯一稳定的任务标识")
+    return path, buf, raw, hits[0]
+
+
+def job_values(control, saved):
+    hermes = control["kind"] == "hermes"
+    path, buf, raw, job = read_job(control)
+    if any(k in str(job).lower() for k in PROTECTED_KEYWORDS if k not in ("launchd", "herdr")):
+        raise ValueError("受保护任务")
+    if job.get("running") or job.get("state") not in (None, "scheduled", "paused", "active", "idle") or job.get("status") in ("running", "busy", "working"):
+        raise ValueError("正在执行或状态未知")
+    if not isinstance(job.get("enabled", True), bool):
+        raise ValueError("开关类型不明")
+    current = digest(job)
+    if saved is None:
+        if not job.get("enabled", True) or job.get("state") == "paused":
+            raise ValueError("已暂停")
+        original = {k: job[k] for k in (("enabled", "state") if hermes else ("enabled",)) if k in job}
+        job["enabled"] = False
+        if hermes:
+            job["state"] = "paused"
+        saved = {"before": current, "after": digest(job), "fields": original}
+    else:
+        if current != saved["after"]:
+            raise ValueError("已变更，不恢复")
+        job.pop("enabled", None)
+        if hermes:
+            job.pop("state", None)
+        job.update(saved["fields"])
+        if digest(job) != saved["before"]:
+            raise ValueError("原始状态不匹配")
+    return saved, lambda: atomic_json(path, raw, buf)
+
+
+def launch(*args):
+    r = subprocess.run(["launchctl", *args], capture_output=True, text=True, timeout=6)
+    if r.returncode:
+        raise ValueError("系统未确认操作，请刷新核对")
+    return r.stdout
+
+def observe_launch(label):
+    domain = f"gui/{os.getuid()}"
+    status = get_launchctl_map(strict=True).get(label)
+    disabled_list = launch("print-disabled", domain)
+    if "disabled services" not in disabled_list:
+        raise ValueError("无法确认系统暂停状态")
+    disabled = bool(re.search(r'"' + re.escape(label) + r'"\s*=>\s*(?:disabled|true)\b', disabled_list))
+    return disabled, bool(status), bool(status and status[0] != "-")
+
+def confirmed_enabled(control):
+    """失败后按实际开关核对。只清理已确认没有暂停的记录。"""
+    if control["kind"] == "launchd":
+        return observe_launch(control["label"])[:2] == (False, True)
+    job = read_job(control)[3]
+    return job.get("enabled", True) is True and job.get("state") != "paused"
+
+
+def launch_values(control, saved, owner):
+    label = control["label"]
+    path = validate_user_launchd_label(label)
+    if (str(path) != control["plist"] or path.is_symlink() or path.stat().st_uid != os.getuid()
+            or path.name.lower().startswith(SKIP_PLIST_PREFIXES)):
+        raise ValueError("非用户定时任务")
+    buf = path.read_bytes()
+    plist = plistlib.loads(buf)
+    if plist.get("Label") != label or not ("StartCalendarInterval" in plist or "StartInterval" in plist):
+        raise ValueError("非日历或间隔任务")
+    if any(plist.get(k) for k in ("KeepAlive", "WatchPaths", "QueueDirectories", "Sockets", "MachServices", "RunAtLoad", "Disabled")):
+        raise ValueError("兼有常驻或加载触发，需单独处理")
+    if not owner and not label.startswith(("local.hualun.", "com.hualun.")):
+        raise ValueError("未确认归属，需单独处理")
+    if any(k in str(plist).lower() for k in PROTECTED_KEYWORDS if k not in ("launchd", "herdr")):
+        raise ValueError("受保护服务")
+    fingerprint = hashlib.sha256(buf).hexdigest()
+    restoring = saved is not None
+    if restoring and saved["after"] != fingerprint:
+        raise ValueError("配置已变更，不恢复")
+    domain = f"gui/{os.getuid()}"
+    target = f"{domain}/{label}"
+
+    def observe():
+        return observe_launch(label)
+
+    def check():
+        disabled, loaded, running = observe()
+        if running:
+            raise ValueError("正在执行，不中断")
+        if restoring:
+            if not disabled and saved.get("transition") not in ("pausing", "restoring"):
+                raise ValueError("启用状态已被手动修改")
+        elif disabled or not loaded:
+            raise ValueError("加载状态发生变化，需核对")
+        return disabled, loaded
+
+    def ensure_enabled():
+        disabled, loaded, _ = observe()
+        if disabled:
+            launch("enable", target)
+        if not loaded:
+            if path.is_symlink() or path.read_bytes() != buf:
+                raise ValueError("配置在操作中变化")
+            launch("bootstrap", domain, str(path))
+        if observe()[:2] != (False, True):
+            raise ValueError("系统未确认已恢复")
+
+    initial = check()
+    def apply():
+        if path.is_symlink() or path.read_bytes() != buf or check() != initial:
+            raise ValueError("配置在操作中变化")
+        if restoring:
+            # 断电可能发生在 enable 成功、bootstrap 未执行之间。重试时只需补齐缺的动作。
+            try:
+                ensure_enabled()
+            except Exception:
+                if observe()[:2] == (False, True):
+                    return  # 超时后系统仍完成了加载
+                raise
+            return
+        try:
+            launch("disable", target)
+            if observe() != (True, True, False):
+                raise ValueError("任务状态改变，跳过")
+            launch("bootout", domain, str(path))
+            if observe()[:2] != (True, False):
+                raise ValueError("系统未确认暂停")
+        except Exception:
+            # bootout 超时不代表任务仍在。回滚时按实时状态恢复启用及加载。
+            ensure_enabled()
+            raise
+    return saved if restoring else {"before": fingerprint, "after": fingerprint}, apply
+
+
+def prepare(row, saved):
+    ctrl = row.get("control") or {}
+    if ctrl.get("kind") in ("project", "hermes"):
+        return job_values(ctrl, saved)
+    if ctrl.get("kind") == "launchd":
+        return launch_values(ctrl, saved, row.get("ownerId"))
+    raise ValueError("只读来源")
+
+
+def task_plan(rows, state, restoring):
+    ready, skipped, seen = {}, [], set()
+    for row in rows:
+        key = digest(row["id"])
+        name = row["name"] if row.get("control") else row["id"]
+        if key in seen:
+            ready.pop(key, None)
+            skipped.append(f"{name} · 标识重复")
+            continue
+        seen.add(key)
+        if restoring and key not in state:
+            if row["enabled"]:
+                skipped.append(f"{name} · 不在本次暂停名单")
+            continue
+        if not restoring and not row["enabled"]:
+            continue
+        if not restoring and key in state:
+            skipped.append(f"{name} · 已有恢复记录")
+            continue
+        try:
+            if row.get("status") == "running":
+                raise ValueError("正在执行，不中断")
+            if row.get("expired"):
+                raise ValueError("已过期")
+            if restoring and row["enabled"] and (row["control"]["kind"] != "launchd" or not state[key].get("transition")):
+                raise ValueError("已启用，不重复恢复")
+            rec, _ = prepare(row, state.get(key))
+            ready[key] = (name, rec, row)
+        except (OSError, TypeError, ValueError, KeyError, plistlib.InvalidFileException, subprocess.SubprocessError) as err:
+            reason = str(err) if type(err) is ValueError and len(str(err)) < 32 else "读取失败"
+            skipped.append(f"{name} · {reason}")
+    if restoring and state.keys() - seen:
+        skipped.append(f"{len(state.keys() - seen)} 项缺失或已删除，保留恢复记录")
+    return ready, skipped
+
+
+
+def system_memory():
+    result = {}
+    def read(*args):
+        return subprocess.check_output(args, text=True, timeout=2, stderr=subprocess.DEVNULL)
+    try:
+        result["totalMb"] = int(read("/usr/sbin/sysctl", "-n", "hw.memsize")) // (1024 * 1024)
+        stats = read("/usr/bin/vm_stat")
+        size = re.search(r"page size of (\d+)", stats)
+        free = re.search(r"Pages free:\s*(\d+)", stats)
+        if size and free:
+            result["freeMb"] = round(int(size[1]) * int(free[1]) / (1024 * 1024))
+        level = int(read("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"))
+        result["pressure"] = {1: "正常", 2: "偏高", 4: "高"}.get(level, "未知")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return result
+
+
+def check_idle_sessions(for_model=False):
+    live = subprocess.check_output(["hc", "ls", "--json"], text=True, timeout=3, stderr=subprocess.DEVNULL)
+    terminals = json.loads(live).get("terminals") if live.strip().startswith("{") else None
+    if not isinstance(terminals, list):
+        raise ValueError("无法确认当前会话状态")
+    for term in terminals:
+        if not isinstance(term, dict):
+            raise ValueError("无法确认当前会话状态")
+        current = term.get("status")
+        state = current.get("state") if isinstance(current, dict) else current
+        if state not in (None, "idle", "done") or (for_model and "ollama" in str(term).lower()):
+            raise ValueError("存在工作中或等待答复的对话")
+
+
+def inspect_preview(pid):
+    # 只接受当前用户的、无控制终端的回环静态预览。命令、启动时间、连接在执行前再核对。
+    if pid <= 1 or pid == os.getpid():
+        raise ValueError("进程不明")
+    def read(*args):
+        return subprocess.check_output(args, text=True, timeout=3, stderr=subprocess.DEVNULL,
+                                       env={**os.environ, "LC_ALL": "C"})
+    row = read("ps", "-p", str(pid), "-o", "uid=,tty=,pcpu=,lstart=").strip().split(None, 3)
+    if len(row) != 4 or int(row[0]) != os.getuid() or row[1] not in ("??", "?") or float(row[2]) > 0.0:
+        raise ValueError("正在使用或归属不明")
+    command = read("ps", "-ww", "-p", str(pid), "-o", "command=").strip()
+    executable = Path(read("ps", "-ww", "-p", str(pid), "-o", "comm=").strip()).name.lower()
+    if not re.fullmatch(r"python(?:3(?:\.\d+)?)?", executable):
+        raise ValueError("非预览程序")
+    if not re.fullmatch(r"(?:\S*/)?[Pp]ython(?:3(?:\.\d+)?)? -m http\.server(?: [^\n]+)?", command):
+        raise ValueError("非静态预览")
+    if any(k in command.lower() for k in PROTECTED_KEYWORDS) or "--cgi" in command:
+        raise ValueError("受保护进程")
+    sockets = read("/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-i", "-Fn").splitlines()
+    listeners = [v for v in sockets if v.startswith("n")]
+    if not listeners or any(not re.fullmatch(r"n(?:127\.0\.0\.1|\[::1\]):\d+", v) for v in listeners):
+        raise ValueError("有网络连接或非本地预览")
+    ports = {int(v.rsplit(":", 1)[1]) for v in listeners}
+    allowed = load_bg_config(get_data_dir()).get("releasablePreviewPorts", [])
+    if not isinstance(allowed, list) or not ports <= {p for p in allowed if type(p) is int}:
+        raise ValueError("未明确允许关闭此预览端口")
+    check_idle_sessions()
+    return digest([pid, row[3], command, listeners]), ", ".join(map(str, sorted(ports)))
+
+
+def model_command(*args):
+    # 不连接环境变量中的其他主机，不转发代理或云端请求。
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(HOME), "OLLAMA_HOST": "127.0.0.1:11434"}
+    return subprocess.check_output(["ollama", *args], env=env, timeout=6, text=True, stderr=subprocess.DEVNULL)
+
+
+def idle_models(allowed):
+    if not isinstance(allowed, list) or not allowed:
+        return {}
+    # 非回环、在生成、命令行聊天、挂起的对话或状态不明时均不卸载。
+    try:
+        peers = subprocess.check_output(["/usr/sbin/lsof", "-nP", "-iTCP:11434", "-Fn"], text=True,
+                                        timeout=3, stderr=subprocess.DEVNULL).splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    names = [p for p in peers if p.startswith("n")]
+    if not names or any(n != "n127.0.0.1:11434" for n in names):
+        return {}
+    try:
+        check_idle_sessions(for_model=True)
+    except ValueError:
+        return {}
+    if any("ollama run " in p["cmd"] for p in get_ps_table().values()):
+        return {}
+    lines = model_command("ps").splitlines()
+    models = {}
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in allowed and re.fullmatch(r"[A-Za-z0-9][\w:./-]*", parts[0]):
+            models[parts[0]] = digest(parts[:2])
+    return models
+
+
+def release_plan(daemons):
+    ready, skipped = {}, []
+    cfg = load_bg_config(get_data_dir())
+    allowed = cfg.get("releasableModels", [])
+    for item in daemons:
+        if not item.get("running"):
+            continue
+        name = item["name"]
+        if item.get("kind") != "process" or item.get("rawName") != "http.server" or not item.get("ownerId"):
+            skipped.append(f"{name} · 常驻或未确认空闲")
+            continue
+        try:
+            pid = item["pid"]
+            key = digest(["preview", pid])
+            mark, ports = inspect_preview(pid)
+            ready[key] = (f"关闭 {name} · 端口 {ports} · PID {pid}", mark, ("preview", pid))
+        except (ValueError, OSError, subprocess.SubprocessError):
+            skipped.append(f"{name} · 未授权端口或未确认空闲")
+    try:
+        models = idle_models(allowed)
+        for name, mark in models.items():
+            ready[digest(["model", name])] = (f"卸载模型 {name}", mark, ("model", name))
+        if allowed and not models:
+            skipped.append("本地模型 · 使用中或未加载可释放模型")
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+        skipped.append("本地模型 · 无法确认空闲")
+    return ready, skipped
+
+
+def release_one(item, mark):
+    kind, target = item
+    if kind == "preview":
+        if inspect_preview(target)[0] != mark:
+            raise ValueError("预览状态变化")
+        os.kill(target, signal.SIGTERM)
+        for _ in range(15):
+            time.sleep(.1)
+            try:
+                os.kill(target, 0)
+                state = subprocess.check_output(["ps", "-p", str(target), "-o", "stat="], text=True,
+                                                timeout=2, stderr=subprocess.DEVNULL)
+                if state.strip().startswith("Z"):
+                    return
+            except ProcessLookupError:
+                return
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode != 1:
+                    raise
+                try:
+                    os.kill(target, 0)
+                except ProcessLookupError:
+                    return
+        raise ValueError("程序未退出")
+    allowed = load_bg_config(get_data_dir()).get("releasableModels", [])
+    if idle_models(allowed).get(target) != mark:
+        raise ValueError("模型状态变化")
+    model_command("stop", target)
+    if any(line.split()[:1] == [target] for line in model_command("ps").splitlines()[1:]):
+        raise ValueError("未确认卸载")
+
+
+def batch(action, confirmation):
+    release = action == "release-idle"
+    restoring = action == "restore-all"
+    state = {} if release else read_batch()
+    scan = collect_scan()
+    if release:
+        ready, skipped = release_plan(scan["daemons"])
+    else:
+        ready, skipped = task_plan(scan["schedules"], state, restoring)
+    check = digest([action, sorted((key, name, mark) for key, (name, mark, _) in ready.items())])
+    result = {"ok": True, "skipped": skipped, "items": [name for name, _, _ in ready.values()]}
+    if not confirmation:
+        return {**result, "confirm": check}
+    if confirmation != check:
+        raise ValueError("候选已变化，请重新预览")
+    done, failed = [], []
+    if release:
+        result["before"] = system_memory()
+    for key, (name, mark, item) in ready.items():
+        try:
+            if release:
+                release_one(item, mark)
+            else:
+                current, apply = prepare(item, state.get(key))
+                if current != mark:
+                    raise ValueError("配置变化")
+                is_launch = item["control"]["kind"] == "launchd"
+                if is_launch:
+                    state[key] = {**mark, "transition": "restoring" if restoring else "pausing"}
+                    atomic_json(batch_file(), state)
+                elif not restoring:
+                    state[key] = mark
+                    atomic_json(batch_file(), state)
+                apply()
+                if restoring:
+                    del state[key]
+                    atomic_json(batch_file(), state)
+                elif is_launch:
+                    state[key] = mark
+                    atomic_json(batch_file(), state)
+            done.append(name)
+        except Exception:
+            # 写前日志在进程突然退出时仍可还原。已证实未修改的失败项不进入恢复名单。
+            if not restoring and not release and key in state:
+                try:
+                    if confirmed_enabled(item["control"]):
+                        del state[key]
+                        atomic_json(batch_file(), state)
+                except Exception:
+                    pass
+            failed.append(f"{name} · 状态变化或未确认完成，请刷新核对")
+    if release:
+        result["after"] = system_memory()
+    return {**result, "done": done, "failed": failed}
+
+
+def manual_control(args):
+    # 批量暂停会跨重启禁用系统任务。单项启用时也必须成对恢复，不能直接 kickstart。
+    if args.kind == "launchd" and args.cmd in ("start", "restart"):
+        key = digest(f"launchd:{args.label}")
+        state = read_batch()
+        snapshot = state.get(key)
+        reviewed = getattr(args, "reviewed_plist", "")
+        if reviewed and not snapshot:
+            raise ValueError("暂停记录已改变，请重新预览")
+        if snapshot:
+            path = validate_user_launchd_label(args.label)
+            if path.is_symlink():
+                raise ValueError("配置路径不可核验")
+            fingerprint = hashlib.sha256(path.read_bytes()).hexdigest()
+            if reviewed or fingerprint != snapshot["after"]:
+                if reviewed != fingerprint:
+                    raise ValueError("配置已变更，请刷新后核对新配置并单独确认")
+                snapshot = {**snapshot, "before": fingerprint, "after": fingerprint}
+            _, restore = launch_values({"label": args.label, "plist": str(path)}, snapshot, True)
+            state[key] = {**snapshot, "transition": "restoring"}
+            atomic_json(batch_file(), state)
+            restore()
+            forget_manual_change(args)
+            print(json.dumps({"ok": True, "message": "已从批量暂停中单独恢复"}, ensure_ascii=False))
+            return
+    do_control(args.cmd, args.kind, args.label, args.pid, args.id, args.file, str(args.enable).lower() == "true")
+    if args.cmd in ("start", "restart", "delete") or (args.cmd == "toggle" and str(args.enable).lower() == "true"):
+        forget_manual_change(args)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Hualun QQ2007 background tasks & daemons monitor")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("scan")
+    for cmd in ("pause-all", "restore-all", "release-idle"):
+        p = sub.add_parser(cmd)
+        p.add_argument("--confirm", default="", help="先预览，再携带预览摘要确认")
     for act in ("start", "restart", "stop", "toggle", "delete"):
         p = sub.add_parser(act)
         p.add_argument("--kind", required=True, choices=["launchd", "pid", "hermes", "project"])
@@ -1072,13 +1613,19 @@ def main():
         p.add_argument("--id", default="")
         p.add_argument("--file", default="")
         p.add_argument("--enable", default="true")
+        p.add_argument("--reviewed-plist", default="", help="手动确认已改动的系统任务配置摘要")
 
     args = parser.parse_args()
     try:
         if args.cmd == "scan":
             do_scan()
+        elif args.cmd in ("pause-all", "restore-all", "release-idle"):
+            with batch_lock():
+                result = batch(args.cmd, args.confirm)
+            print(json.dumps(result, ensure_ascii=False))
         else:
-            do_control(args.cmd, args.kind, args.label, args.pid, args.id, args.file, str(args.enable).lower() == "true")
+            with batch_lock():
+                manual_control(args)
     except Exception as e:
         print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
         sys.exit(1)

@@ -150,11 +150,67 @@ export default class Decide extends View {
     });
   }
 
+  // 自填和追问使用不同草稿，切换题目时只保留同一批次的内容，不写磁盘。
+  syncKey(c) {
+    if (!c) return null;
+    if (c.codex) return c.step;
+    // 勾选框状态不是新题。换题、换选项或换终端时必须清掉旧输入。
+    return JSON.stringify([c.addr, c.summary, c.items.map(x => x.label.replace(/^\[[ xX✔✓☑]\]\s*/, ""))]);
+  }
+  syncEditor(c, mode) {
+    const batch = c?.codex ? JSON.stringify([c.addr, c.codex.pid, c.codex.id]) : "";
+    const key = this.syncKey(c);
+    if (batch === this.batch && key === this.editorKey && mode === undefined) return;
+    if (this.batch && this.editorKey != null) {
+      const old = this.editors.get(this.editorKey) ?? {};
+      old.mode = this.mode;
+      if (this.mode) old[this.mode] = this.say.value();
+      this.editors.set(this.editorKey, old);
+    }
+    // 同步权限卡可能临时抢占。只恢复同一终端、进程和问题的输入，绝不填进权限卡。
+    if (batch !== this.batch) {
+      const paused = (this.pausedEditors ??= new Map());
+      if (this.batch) paused.set(this.editorAddr, { batch: this.batch, editors: this.editors, seen: Date.now() });
+      const pending = shared("hualun.codexQuestions") ?? {};
+      for (const [addr, saved] of paused) {
+        const item = pending[addr];
+        if (item ? saved.batch !== JSON.stringify([addr, item.pid, item.id]) : Date.now() - saved.seen > 180000)
+          paused.delete(addr);
+      }
+      this.batch = batch;
+      this.editorAddr = c?.addr;
+      const saved = paused.get(c?.addr);
+      this.editors = batch && batch === saved?.batch ? saved.editors : new Map();
+      if (batch) paused.delete(c.addr);
+    }
+    this.editorKey = key;
+    const saved = this.editors.get(key);
+    this.mode = mode ?? saved?.mode ?? "";
+    this.sayOn = Boolean(this.mode);
+    this.say.set_value(saved?.[this.mode] ?? "");
+  }
+
+  codexAction(c, kind, n) {
+    const active = shared("hualun.choice");
+    if (!c?.codex || active?.busy || active?.codex?.id !== c.codex.id ||
+        active.addr !== c.addr || active.codex.pid !== c.codex.pid || active.step !== c.step) return;
+    const text = this.say.value().trim();
+    if (kind === "write" && !text) return;
+    setShared("hualun.otherText", { addr: c.addr, pid: c.codex.pid, codexId: c.codex.id,
+      step: c.step, kind, n, text: kind === "ask" || kind === "write" ? text : "" });
+    run("hualun-agents.card_say");
+  }
+
   // 单选题「改口 / 自己说」：写的话交给 hualun-agents，由它移到打字那一行、粘进去回车
   sayOne() {
     const c = shared("hualun.choice");
     const text = this.say.value().trim();
-    if (!c || !text) return;
+    if (c?.codex) {
+      if (this.batch === JSON.stringify([c.addr, c.codex.pid, c.codex.id]) && this.editorKey === c.step && this.mode)
+        this.codexAction(c, this.mode);
+      return;
+    }
+    if (!c || !text || this.batch || this.editorKey !== this.syncKey(c)) return;
     setShared("hualun.otherText", { addr: c.addr, text });
     this.sayOn = false;
     this.say.set_value("");
@@ -163,7 +219,8 @@ export default class Decide extends View {
   // 翻下一题：卡片输入框里写了话就经 shared("hualun.otherText") 交给 hualun-agents，由它粘进打字框
   next() {
     const c = shared("hualun.choice");
-    setShared("hualun.otherText", c && this.sayOn ? { addr: c.addr, text: this.say.value() } : null);
+    if (!c?.multi || this.batch || this.editorKey !== this.syncKey(c)) return;
+    setShared("hualun.otherText", this.sayOn ? { addr: c.addr, text: this.say.value() } : null);
     this.sayOn = false;
     this.say.set_value("");
     run("hualun-agents.card_next");
@@ -172,19 +229,25 @@ export default class Decide extends View {
     const t = theme();
     const c = shared("hualun.choice");
     const qq = String(shared("hualun.skin") || "QQ冰蓝").startsWith("QQ");
+    this.syncEditor(c);
     if (!c) return div();
     // 按按钮文字估算要几排，自动调卡片高度（问题区约 50，每排按钮 32）。
-    const est = c.items.map((x) => Math.min(260, 50 + [...zhChoice(x.label)].reduce((w, ch) => w + (ch.charCodeAt(0) > 255 ? 12 : 7), 0)));
+    const est = c.items.map((x) => Math.min(260, 50 + [...(c.codex ? x.label : zhChoice(x.label))].reduce((w, ch) => w + (ch.charCodeAt(0) > 255 ? 12 : 7), 0)));
     let rows = 1, line = 0;
     for (const w of est) { if (line && line + 6 + w > 700) { rows++; line = w; } else line += (line ? 6 : 0) + w; }
     // 多选题最后一个带勾的选项就是「Type something」打字框
     // 单选题：认翻译成「改口 / 自己说」的那项（Claude 的 Type something、Gemini 的 Write-in）
-    const otherN = c.multi ? Math.max(0, ...c.items.filter((x) => /^\[[ xX✔✓☑]\]/.test(x.label)).map((x) => x.n))
+    const otherN = c.codex ? 0 : c.multi ? Math.max(0, ...c.items.filter((x) => /^\[[ xX✔✓☑]\]/.test(x.label)).map((x) => x.n))
       : (c.items.find((x) => zhChoice(x.label) === "改口 / 自己说")?.n ?? 0);
-    if (this.sayAddr !== c.addr) { this.sayAddr = c.addr; this.sayOn = false; this.say.set_value(""); }
-    const showCtx = Boolean(this.ctxOpen && this.ctxText);
-    const ctxH = showCtx ? Math.min(200, Math.max(88, Math.ceil(this.ctxText.length / 44) * 20 + 22)) : 0;
-    const px = 50 + rows * 32 + (otherN && this.sayOn ? 32 : 0) + (showCtx ? ctxH + 6 : 0);
+    if (c.explanation && this.explanation !== c.explanation) {
+      this.ctxOpen = true;
+      this.ctxManual = true;
+    }
+    this.explanation = c.explanation;
+    const context = c.explanation || this.ctxText;
+    const showCtx = Boolean(context && (this.ctxOpen || (c.explanation && !this.ctxManual)));
+    const ctxH = showCtx ? Math.min(200, Math.max(88, Math.ceil(context.length / 44) * 20 + 22)) : 0;
+    const px = 50 + rows * 32 + (c.codex ? 32 : 0) + ((c.codex || otherN) && this.sayOn ? 32 : 0) + (showCtx ? ctxH + 6 : 0);
     if (px !== this.px) { this.px = px; run("layout.resize", { id: "decide", px }); }
     // 上面是「等你拍板 + 哪个对话 + 问的什么 + 看说明开关」，中间是可滚动的 AI 说明（按需展开），下面一排按钮放不下就换行。
     const card = v_flex().size_full().px(10).py(8).gap(6).rounded(qq ? 6 : 10).border_1().overflow_hidden();
@@ -218,13 +281,13 @@ export default class Decide extends View {
         .on_click(() => openChat(c.addr))
         // Gemini 题头带「Question 1/2: 」：只有一题就去掉，多题翻成「第 1/2 题：」
         .child(String(c.summary || "点击查看详情后再拍板").replace(/^question\s+(\d+)\s*\/\s*(\d+)\s*[:：]\s*/i, (_m, i, n) => n === "1" ? "" : `第 ${i}/${n} 题：`)))
-      .when(Boolean(this.ctxText), (el) => el.child(div().id("dc-ctx-btn").relative().flex_none().px(7).h(20).flex().items_center().rounded(3).cursor_pointer()
+      .when(Boolean(context), (el) => el.child(div().id("dc-ctx-btn").relative().flex_none().px(7).h(20).flex().items_center().rounded(3).cursor_pointer()
         .bg(showCtx ? (qq ? skc("#e6f2ff") : t.accent + "22") : (qq ? skc("#ffffff") : t.background))
         .border_1().border_color(qq ? skc("#7aaed8") : t.border)
         .text_size(11).font_semibold().text_color(qq ? skc("#175599") : t.accent)
         .hover((s) => s.opacity(0.85))
         .tooltip(showCtx ? "收起 AI 说明" : "展开查看 AI 拍板前说的完整说明")
-        .on_click((_e, cx) => { this.ctxManual = true; this.ctxOpen = !this.ctxOpen; cx?.notify?.(); })
+        .on_click((_e, cx) => { this.ctxManual = true; this.ctxOpen = !showCtx; cx?.notify?.(); })
         .child(showCtx ? "▲ 收起说明" : "📖 看说明")))
       .child(div().id("dc-term").relative().flex_none().px(6).h(20).flex().items_center().rounded(3).cursor_pointer()
         .bg(qq ? skc("#ffffff") : t.background).border_1().border_color(qq ? skc("#9cc3e6") : t.border)
@@ -237,12 +300,12 @@ export default class Decide extends View {
       .bg(qq ? skc("#ffffff") : t.background).border_color(qq ? skc("#a9cbea") : t.border)
       .font_family("PingFang SC").text_size(12).text_color(qq ? skc("#14365a") : t.foreground)
       .overflow_y_scrollbar()
-      .child(TextView.markdown(`dc-md-${c.addr}-${this.ctxText.length}`, this.ctxText)
+      .child(TextView.markdown(`dc-md-${c.addr}-${c.step ?? 0}-${context.length}`, context)
         .text_color(qq ? skc("#14365a") : t.foreground).selectable(true).raw_html(false)) : null;
     const btns = h_flex().relative().w_full().flex_wrap().gap(6)
       .children(c.items.map((x) => {
         // 接了 API 网关（DeepSeek、中转站等）的对话里，「切到自动模式」选了就会卡住（安全检查只认 Anthropic 官方接口），标出来
-        const cn = (x.n === otherN && this.sayOn ? (c.multi ? "☑ 改口 / 自己说 ✍" : "✍ 改口 / 自己说") : zhChoice(x.label)) + (c.gw && /auto mode/i.test(x.label) ? `（${c.gw} 上用不了，别选）` : "");
+        const cn = c.codex ? x.label : (x.n === otherN && this.sayOn ? (c.multi ? "☑ 改口 / 自己说 ✍" : "✍ 改口 / 自己说") : zhChoice(x.label)) + (c.gw && /auto mode/i.test(x.label) ? `（${c.gw} 上用不了，别选）` : "");
         const isNo = /^拒绝|^取消/.test(cn);
         const primary = x.n === c.cur;
         const key = x.n <= 3 ? `⌘${x.n}` : `${x.n}`;
@@ -252,6 +315,7 @@ export default class Decide extends View {
           .hover((s) => s.opacity(0.88))
           .on_click((_e, cx) => {
             // 改口 / 自己说：点一下打勾、下面冒出输入框；再点一下取消
+            if (c.codex) return this.codexAction(c, "pick", x.n);
             if (x.n !== otherN) return run(`hualun-agents.card_${x.n}`);
             this.sayOn = !this.sayOn;
             if (this.sayOn) this.say.focus();
@@ -279,17 +343,44 @@ export default class Decide extends View {
       .hover((s) => s.opacity(0.88))
       .on_click(() => this.next())
       .child("勾好了，下一题 →") : null;
-    const sayRow = otherN && this.sayOn ? h_flex().relative().w_full().h(26).px(8).gap(6).items_center().rounded(4).border_1()
+    const inputMode = this.mode;
+    const control = (kind, title) => div().id("dc-" + kind).relative().h(26).px(9).flex().items_center()
+      .rounded(4).border_1().cursor_pointer().text_size(11.5)
+      .bg(this.mode === kind ? (qq ? skc("#2475c9") : t.accent) : (qq ? "#ffffff" : t.background))
+      .border_color(qq ? skc("#7aaed8") : t.border)
+      .text_color(this.mode === kind ? "#ffffff" : (qq ? skc("#14365a") : t.foreground))
+      .hover((s) => s.opacity(0.85)).on_click((_e, cx) => {
+        const current = shared("hualun.choice");
+        if (c.busy || current?.busy || current?.codex?.id !== c.codex.id || current.step !== c.step ||
+            current.addr !== c.addr || current.codex.pid !== c.codex.pid) return;
+        if (kind === "back") return this.codexAction(c, "back");
+        this.syncEditor(c, this.mode === kind ? "" : kind);
+        if (this.sayOn) this.say.focus();
+        cx?.notify?.();
+      }).child(title);
+    const last = !c.codex?.questions || c.step + 1 === c.codex.questions.length;
+    const controls = c.codex ? h_flex().relative().w_full().h(26).gap(6).items_center()
+      .when(c.step > 0, (el) => el.child(control("back", "← 上一题")))
+      .child(control("write", "其他 / 自己填写"))
+      .child(control("ask", "先问清楚"))
+      .child(div().relative().truncate().text_size(11).text_color(qq ? skc("#5b7898") : t.muted)
+        .child(c.busy ? "处理中…" : this.mode === "ask" ? "只追问，不提交答案" : last ? "选定后提交" : "选定后进入下一题")) : null;
+    const sayRow = (c.codex || otherN) && this.sayOn ? h_flex().relative().w_full().h(26).px(8).gap(6).items_center().rounded(4).border_1()
       .bg(qq ? skc("#ffffff") : t.background).border_color(qq ? skc("#9cc3e6") : t.border)
-      .child(div().relative().flex_none().text_size(11.5).font_semibold().text_color(qq ? skc("#175599") : t.accent).child("✍ 改口 / 自己说："))
+      .child(div().relative().flex_none().text_size(11.5).font_semibold().text_color(qq ? skc("#175599") : t.accent).child(c.codex ? (this.mode === "ask" ? "想问什么？" : "我的回答") : "✍ 改口 / 自己说："))
       .child(Input.new(this.say).flex_1().text_size(11.5).text_color(qq ? skc("#14365a") : t.foreground))
       .when(!c.multi, (el) => el.child(div().id("dc-say").relative().flex_none().h(20).px(10).flex().items_center().rounded(3)
         .cursor_pointer().text_size(11.5).font_semibold().bg(qq ? skc("#2475c9") : t.accent).text_color("#ffffff")
-        .hover((s) => s.opacity(0.88)).on_click(() => this.sayOne()).child("发送"))) : null;
+        .hover((s) => s.opacity(0.88)).on_click(() => {
+          if (!c.codex) return this.sayOne();
+          if (inputMode === this.mode) this.codexAction(c, inputMode);
+        })
+        .child(c.codex ? (this.mode === "ask" ? "只追问" : last ? "提交" : "下一题") : "发送"))) : null;
     return box
       .child(head)
       .when(Boolean(ctxBox), (el) => el.child(ctxBox))
       .child(nextBtn ? btns.child(nextBtn) : btns)
+      .when(Boolean(controls), (el) => el.child(controls))
       .when(Boolean(sayRow), (el) => el.child(sayRow));
   }
 }

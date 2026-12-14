@@ -155,3 +155,42 @@ test("人设匹配本地和豆包终端，普通 shell 不接收；豆包数字�
   assert(api.validSession("doubao","123456"));
   assert(!api.validSession("codex","123456"));
 });
+
+test("三题逐题展示，重绘保留选择，校验整组后仅发送一次", async () => {
+  const questions=[{title:"仓库",options:["甲","乙"]},{title:"会话",options:["丙","丁","戊"]},{title:"盘点",options:["己","庚"]}];
+  const q={...card,...questions[0],questions};
+  let fresh=q, current=q;
+  const sent=[];
+  const exec=async(cmd,args)=>{
+    if(cmd==="python3") return {code:0,stdout:JSON.stringify(fresh)};
+    if(args[0]==="get") return {stdout:JSON.stringify({status:{app:"codex",state:"idle"},foreground:{pid:42}})};
+    sent.push(args);return {code:0};
+  };
+  const a=Function("exec","TALK","notify","return ({"+method(agents,"  async answerCodex(")+"})")(exec,()=>"",()=>{});
+  const render=Function("shared","all","viewingAddrs",`
+    const blockedCands=[], focusedBlocked=null, collapsed=false, skip=()=>false;
+    ${section(agents,'    const cards = Object.values(shared("hualun.codexQuestions")','    // 挂了 10 分钟')}
+    return this.choice;
+  `);
+  const show=()=>render.call(a,()=>({t1:current}),[{address:"t1",state:"live"}],()=>new Set(["t2"]));
+  const first=show();
+  assert.match(first.summary,/1\/3.*仓库/);
+  await Promise.all([a.answerCodex(first,2),a.answerCodex(first,2)]);
+  assert.match(show().summary,/2\/3.*会话/);
+  assert.equal(show().items.length,3);
+  await a.answerCodex(show(),3);
+  const last=show();
+  assert.match(last.summary,/3\/3.*盘点/);
+  fresh={...q,questions:[questions[0],questions[2],questions[2]]};
+  await a.answerCodex(last,1);
+  assert.equal(sent.length,0);
+  fresh=q;
+  await Promise.all([a.answerCodex(last,1),a.answerCodex(last,2)]);
+  await a.answerCodex(last,1);
+  assert.deepEqual(sent,[["send","--if","idle","t1","第1题选第2项：乙\n第2题选第3项：戊\n第3题选第1项：己"]]);
+  assert.equal(show(),null);
+  current={...q,id:"new"};
+  await a.answerCodex(show(),1);
+  current={...q,id:"replacement"};
+  assert.equal(show().step,0);
+});

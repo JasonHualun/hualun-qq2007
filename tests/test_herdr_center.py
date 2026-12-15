@@ -944,6 +944,33 @@ class Center(unittest.TestCase):
             limited = {r["title"]: r for r in self.rows("projects")}
         self.assertFalse(limited["deep_clean"]["review"])
 
+    def test_background_job_needs_steward_ui_and_token(self):
+        # 只有管家界面能发起后台任务；后台进程没有口令不能放行回收确认。
+        self.assertIn("error", self.main(["job-start", "smart-clean"]))
+        self.assertEqual(self.main(["job-start", "rm", "x"]), {"error": "不支持的任务"})
+        self.g["jobs_write"]([dict(id="abcdef123456", kind="smart-clean", status="running", pid=os.getpid(), auth="0" * 64)])
+        out = subprocess.run([str(SCRIPT), "job-run", "abcdef123456"], input="guess\n", capture_output=True, text=True)
+        self.assertEqual(json.loads(out.stdout), {"error": "任务未授权"})
+
+    def test_background_job_runs_detached_and_reports(self):
+        self.g["cleanup_api"] = lambda: dict(require_ui_confirmation=lambda: None, Stop=RuntimeError)
+        self.g["time"] = __import__("time");self.g["subprocess"] = subprocess
+        jid = self.main(["job-start", "restore", "a" * 64])["id"]
+        self.assertIn("error", self.main(["job-start", "restore", "b" * 64]))
+        import time as clock
+        for _ in range(100):
+            jobs = self.main(["job-status"])["jobs"]
+            if jobs[0]["status"] != "running":break
+            clock.sleep(0.1)
+        job = jobs[0]
+        self.assertEqual(job["id"], jid)
+        self.assertIn(job["status"], ("done", "failed"))
+        self.assertTrue(job["message"])
+        self.assertNotIn("auth", job)
+        self.main(["job-notified", jid]);self.main(["job-ack"])
+        job = self.main(["job-status"])["jobs"][0]
+        self.assertTrue(job["notified"] and job["acked"])
+
 
 if __name__ == "__main__":
     unittest.main()

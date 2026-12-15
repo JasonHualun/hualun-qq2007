@@ -1,7 +1,7 @@
 // 花伦：QQ 2007 皮肤的顶部标题栏（支持 4 套 QQ 配色动态换肤，由 hualun-agents 共享 hualun.qqPalette）。
 import { View, div, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { agents, run, openOverlay, closeOverlay, exec, home, shared, setShared } from "herdr";
+import { agents, run, openOverlay, closeOverlay, exec, home, shared, setShared, readTextFile, notify } from "herdr";
 
 // 换皮肤：下面代码里写的是冰蓝配色，显示时按当前皮肤换成对应颜色（皮肤表在 hualun-agents 的 SKINS）
 const SKIN_KEY = {"#2475c9": "primary", "#2f84d4": "barBot", "#17579d": "barBorder", "#175599": "primaryDark", "#15569c": "primaryDark", "#14365a": "btnText", "#5b7898": "headSub", "#6f8aa4": "headSub", "#79a7d4": "border", "#7aaed8": "border", "#8abae8": "border", "#4b8bc5": "btnBorder", "#e6f2ff": "navBg", "#e8f3ff": "navBg", "#e4f2fd": "navBg", "#9cc3e6": "borderSoft", "#b8d4ee": "borderSoft", "#a9cbea": "borderSoft", "#b5d4f0": "borderSoft", "#a6c9e8": "secBorder", "#0b2c52": "headText", "#f3f9ff": "headTop", "#f7fbff": "headTop", "#f6fbff": "toolTop", "#dbeeff": "btnBot", "#d4e8fa": "btnBot", "#f5faff": "btnTop", "#fbfdff": "btnTop", "#f3f8fd": "btnTop", "#174370": "navText", "#eff7fe": "chatBg", "#eef7ff": "codeBg", "#eef5fc": "secTop", "#e1f0fc": "secTop", "#cde2f5": "secBot", "#cce4f8": "secBot", "#e2f0fc": "toolBot", "#dceefc": "codeHead", "#d7ebfb": "headBot", "#0b5cb8": "aiColor"};
@@ -25,7 +25,48 @@ export default class QQBar extends View {
   init(_p, cx) {
     this.sound = localStorage.getItem("hualun.sound") !== "0";
     setShared("hualun.sound", this.sound);
-    cx.timer.every(3000, (cx) => cx.notify());
+    this.jobs = [];
+    this.toasted = new Set();
+    this.jobTick = 0;
+    cx.timer.every(3000, (cx) => { cx.notify(); this.pollJobs(cx); });
+  }
+
+  // 管家后台任务：按钮上显示进度；任务结束弹一次提示，按钮留 ✓ 直到打开管家看过。
+  async pollJobs(cx) {
+    if (this.jobBusy) return;
+    this.jobBusy = true;
+    try {
+      const bin = `${home()}/.local/bin/herdr-center`;
+      let jobs;
+      const live = this.jobs.some((j) => j.status === "running");
+      if (!this.jobFile || (live && this.jobTick++ % 10 === 0)) {
+        const r = await exec(bin, ["job-status"], { timeout: 15000 });
+        const d = JSON.parse(r.stdout);
+        this.jobFile = d.file;
+        jobs = d.jobs || [];
+      } else {
+        const t = await readTextFile(this.jobFile);
+        jobs = t ? (JSON.parse(t).jobs || []) : [];
+      }
+      for (const j of jobs) {
+        if (j.status === "running" || j.notified || this.toasted.has(j.id)) continue;
+        this.toasted.add(j.id);
+        const end = j.status === "done" ? "完成" : j.status === "stopped" ? "已停止" : "没有完成";
+        notify({ title: `🧰 管家：${j.title}${end}`, body: j.message || "", level: j.level || "info" });
+        try { run("hualun-agents.archive_refresh"); } catch {}
+        exec(bin, ["job-notified", j.id], { timeout: 15000 }).catch(() => {});
+      }
+      if (JSON.stringify(jobs) !== JSON.stringify(this.jobs)) { this.jobs = jobs; cx.notify(); }
+    } catch {} finally { this.jobBusy = false; }
+  }
+
+  hubLabel() {
+    const jobs = this.jobs || [];
+    const job = jobs.find((j) => j.status === "running");
+    if (job) return `🧰 ${job.title} ${job.total ? job.n + "/" + job.total : "…"}`;
+    const n = shared("hualun.memoryUnread") || 0;
+    const base = n > 0 ? `🧰 管家 ★${n}` : "🧰 管家";
+    return jobs.some((j) => j.status !== "running" && !j.acked) ? base + " ✓" : base;
   }
 
   toggleSound(cx) {
@@ -52,7 +93,7 @@ export default class QQBar extends View {
         .child(div().text_size(10).text_color(pal.headSub).child("⌘D")))
       .child(div().flex_1())
       .child(btn(pal, "qb-next", wait ? `⚡ 下一个待拍板 ${wait}` : "⚡ 下一个待拍板", () => run("hualun-agents.next_pending"), wait > 0))
-      .child(btn(pal, "qb-hub", (shared("hualun.memoryUnread") || 0) > 0 ? `🧰 管家 ★${shared("hualun.memoryUnread")}` : "🧰 管家", () => {
+      .child(btn(pal, "qb-hub", this.hubLabel(), () => {
         const prev = shared("hualun.hubOverlayId");
         if (prev) closeOverlay(prev);
         const id = openOverlay({ mod: "hualun-bg", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84 });

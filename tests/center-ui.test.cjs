@@ -21,8 +21,10 @@ test("选择只覆盖当前页允许项，确认之前不发动作",async()=>{
  v.centerData={rows:[{key:"a",can:true,size:3},{key:"b",can:false,size:5}]};
  tap("select");assert.deepEqual([...v.selected],["a"]);
  tap("apply");assert.equal(calls.length,0);
- replies.push({done:1,skipped:0},{rows:[]});await tap("apply");
- assert.deepEqual(calls[0],["put","a"]);assert.equal(v.selected.size,0);
+ replies.push({id:"job1"});await tap("apply");
+ // 批量移入回收站交给后台任务，界面只启动并显示进度
+ assert.deepEqual(calls[0],["job-start","put","a"]);assert.equal(v.selected.size,0);
+ assert.equal(v.job.kind,"put");
 });
 test("项目按完整目录筛选，回收站不继承勾选",async()=>{
  const {v,calls,replies,tap}=mount();v.center="projects";
@@ -298,18 +300,17 @@ test("项目清理清单只检查不删除，展示完整字段，blocked不可�
  await tap("cleanp1");
  draw();
  assert(click["center-clean-apply"]);
- replies.push({error:"目录正在被占用"});
+ // 执行清理交给后台任务；关掉管家也继续，结束后刷新项目列表
+ replies.push({id:"job-a"});
  await tap("clean-apply");
- assert.deepEqual(calls[5],["clean-apply","plan-2"]);
- draw();
- assert(texts.some(t=>t.includes("目录正在被占用")));
- assert.equal(v.cleanOpen,true);
-
- replies.push({done:1,message:"已移入回收站"},{rows:[]});
- await tap("clean-apply");
- assert.deepEqual(calls[6],["clean-apply","plan-2"]);
- assert.equal(calls[7][0],"projects");
+ assert.deepEqual(calls[5],["job-start","clean-apply","plan-2"]);
  assert.equal(v.cleanOpen,false);
+ assert.equal(v.job.kind,"clean-apply");
+ replies.push({},{rows:[]});
+ await v.applyJobs([{id:"job-a",kind:"clean-apply",status:"done",message:"已移入回收站"}],{notify(){}});
+ assert.deepEqual(calls[6],["job-ack"]);
+ assert.equal(calls[7][0],"projects");
+ assert.equal(v.job,null);
 });
 
 test("复杂项目自动轮询用cx.spawn上下文更新意见，无分析按钮、不默认确认，防重复启动与切页/迟到响应",async()=>{
@@ -438,18 +439,22 @@ test("回收站项目清理独立展示并二次确认恢复，失败必显，�
  assert(click["center-trash-confirm-tr-1"]);
  assert(texts.some(t=>t.includes("整组恢复到原位置")));
 
- // 恢复失败显示错误原因
- replies.push({error:"原路径已存在同名目录"});
+ // 后台任务没能启动：不进入运行态
+ replies.push({error:"管家正在后台处理任务"});
  await tap("trash-confirm-tr-1");
- assert.deepEqual(calls[1],["clean-restore","tr-1"]);
- draw();
- assert(texts.some(t=>t.includes("原路径已存在同名目录")));
+ assert.deepEqual(calls[1],["job-start","clean-restore","tr-1"]);
+ assert.equal(v.job,undefined);
 
- // 恢复成功后刷新 clean-list
- replies.push({done:1,message:"项目与配套已恢复"},{rows:[]});
+ // 恢复交给后台任务，结束后刷新 clean-list
+ tap("trash-restore-tr-1");
+ replies.push({id:"job-r"});
  await tap("trash-confirm-tr-1");
- assert.deepEqual(calls[2],["clean-restore","tr-1"]);
- assert.deepEqual(calls[3],["clean-list"]);
+ assert.deepEqual(calls[2],["job-start","clean-restore","tr-1"]);
+ assert.equal(v.job.kind,"clean-restore");
+ replies.push({},{rows:[]});
+ await v.applyJobs([{id:"job-r",kind:"clean-restore",status:"done",message:"项目与配套已恢复"}],{notify(){}});
+ assert.deepEqual(calls[3],["job-ack"]);
+ assert.deepEqual(calls[4],["clean-list"]);
  draw();
  assert(texts.some(t=>t.includes("暂无项目回收记录")));
 });

@@ -303,6 +303,42 @@ const parseBtwAgy = (screen, q) => {
 const normMsg = (s) => String(s || "").replace(/\r\n/g, "\n").trim();
 const codexItem = (item) => Boolean(item.codexPid || item.isCodexTarget);
 const wakeOf = addr => shared("hualun.waking")?.[addr];
+function trustAgent(g) {
+  if (g?.state !== "live" || !g.foreground?.pid || shellOf(g)) return "";
+  const app = String(g.status?.app || g.foreground.name || "").toLowerCase();
+  if (/^codex(?:$|-)/.test(app)) return "codex";
+  if (/^claude(?:$|-)/.test(app)) return "claude";
+  if (g.status?.app) return "";
+  const bin = (g.foreground.argv || []).map(s => String(s).split("/").pop());
+  return bin.includes("codex") ? "codex" : bin.some(s => /^(claude|claude-real|deepseek-code)$/.test(s)) ? "claude" : "";
+}
+
+// 只读当前屏幕。标题、成对选项、底部按键提示必须一起出现，正文引用或已滚过的菜单不算。
+async function folderScreen(g) {
+  const agent = trustAgent(g);
+  const folder = g.foreground?.cwd || g.cwd;
+  if (!agent || !folder) return null;
+  const r = await exec("hc", ["read", g.address, "--lines", "0"], {timeout:3000});
+  if (r.code !== 0) return null;
+  const lines = r.stdout.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").split("\n")
+    .map(l => l.trim().replace(/^[│┃]\s*|\s*[│┃]$/g, "").trim())
+    .filter(l => l && !/^(?:\[hc\]|[╰╭└┌─━═]{2,})/.test(l));
+  const text = lines.join(" ");
+  const codex = agent === "codex";
+  const menu = codex
+    ? /(?:^|\s)([❯>›▶]?)\s*1[.)]\s*Trust and continue\s+([❯>›▶]?)\s*2[.)]\s*Back to Agent Command Center\s+enter (?:to )?continue\s*[·•|]\s*esc (?:to )?(?:go )?back$/i
+    : /(?:^|\s)([❯>›▶]?)\s*1[.)]\s*Yes, (?:I trust this folder|proceed)\s+([❯>›▶]?)\s*2[.)]\s*No, exit\s+enter to confirm\s*[·•|]\s*esc to cancel$/i;
+  const heading = codex ? /^(?:[●◆•]\s*)?Folder access\b/i : /^Do you trust the files in this folder\?/i;
+  const match = menu.exec(text);
+  if (match && lines.some(l => heading.test(l)) && (!codex || /Trust this folder\?/i.test(text.slice(0,match.index)))) {
+    const path = lines.map(l => l.replace(/^(?:Folder|Path|Directory):\s*/i,""))
+      .find(l => /^(?:~?\/|[A-Za-z]:[\\/])/.test(l));
+    if (path && path.replace(/^~\//, home()+"/") !== folder) return null;
+    return {agent, folder, pid:g.foreground.pid, second:Boolean(match[2])};
+  }
+  return {input: !lines.some(l => /^Agent Command Center$/i.test(l)) &&
+    lines.slice(-8).some(l => /^[›❯>](?:\s|$)(?!\s*\d[.)])/.test(l))};
+}
 const meSig = (m) => `${m?.t || ""}\u0000${normMsg(m?.text)}`;
 const findNewStart = (realMe, baseMeCount, baseTail) => {
   if (!baseTail || !baseTail.length) return 0;
@@ -587,6 +623,11 @@ export default class Chat extends View {
         if (myReq !== this.reqId) return;
         const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
         const st = String(g.status?.state ?? g.status ?? "").toLowerCase() || noOscState(addr);
+        // 信任提示早于会话文件，有时连 status 都还没有。
+        if (!wakeOf(addr) && (switched || !g.turn || !g.status || st === "blocked")) {
+          await this.detectTrust(cx, addr, g);
+          if (myReq !== this.reqId) return;
+        }
         this.working = busyOf(g) || noOscState(addr) === "working";
         this.asleep = asleepOf(g);
         this.bgNote = bgOnly(g) ? `这一轮已经停下等你了，后台还挂着 ${bgCount(g)} 个任务（计时、渲染之类），消息可以直接发；想看它在跑什么，点右下「聊天记录 / 终端」。` : "";
@@ -1241,7 +1282,7 @@ export default class Chat extends View {
     const kept = [];
     let changed = false;
     for (const item of queue) {
-      if (item.status === "waiting") {
+      if (item.status === "waiting" || item.trustDenied) {
         kept.push(item);
         continue;
       }
@@ -1390,6 +1431,70 @@ export default class Chat extends View {
     return changed;
   }
 
+  // 信任确认是启动等待的一种，直接复用唤醒的按地址计时、轮询和排队。
+  async detectTrust(cx, addr, g) {
+    const wake = wakeOf(addr);
+    if (wake?.trust) return true;
+    if (g.address !== addr || !trustAgent(g)) return false;
+    const card = await folderScreen(g).catch(() => null);
+    if (!card?.folder) return false;
+    if (wakeOf(addr)?.at !== wake?.at || wakeOf(addr)?.trust) return Boolean(wakeOf(addr));
+    const next = wake || {at:Date.now(), created:g.created_ms, agent:card.agent, title:g.title || g.name};
+    setShared("hualun.waking", {...shared("hualun.waking"), [addr]:{...next, trust:card}});
+    cx.notify();
+    return true;
+  }
+
+  finishWake(cx, addr, started, error, pid) {
+    const current = { ...shared("hualun.waking") };
+    const wake = current[addr];
+    if (wake?.at !== started) return false;
+    delete current[addr];
+    setShared("hualun.waking", Object.keys(current).length ? current : null);
+    for (const item of this.pendingByAddr.get(addr) || []) {
+      if (item.status !== "waiting") continue;
+      if (error) {
+        item.status = "failed";
+        item.trustDenied = Boolean(wake.trust);
+        item.error = error;
+      } else if (wake.agent === "codex" && !item.codexPid) item.codexPid = pid;
+    }
+    if (wake.agent === "codex") this.saveCodexOutbox();
+    cx.notify();
+    return true;
+  }
+
+  async answerTrust(cx, addr, wake, allow) {
+    const card = wake.trust;
+    this.trustSending ??= new Set();
+    const active = () => {
+      const now = wakeOf(addr);
+      return now?.at === wake.at && now.trust?.pid === card.pid && now.trust.folder === card.folder && !now.trust.accepted;
+    };
+    if (!active() || this.trustSending.has(addr)) return;
+    this.trustSending.add(addr);
+    cx.notify();
+    try {
+      const r = await exec("hc", ["get", addr, "--json"], {timeout:3000});
+      const g = JSON.parse(r.stdout);
+      const fresh = r.code === 0 && g.address === addr && g.created_ms === wake.created && await folderScreen(g);
+      if (!active() || fresh?.pid !== card.pid || fresh.agent !== card.agent || fresh.folder !== card.folder)
+        return notify({title:"对话或信任提示已变化，这次没按键",level:"warning"});
+      if (allow && fresh.second) return notify({title:"终端当前选中的是退出，请到终端核对",level:"warning"});
+      const result = await exec("hc", ["keys", addr, allow ? "enter" : "esc"], {timeout:3000});
+      if (!active()) return;
+      if (!allow) this.finishWake(cx, addr, wake.at, "已选择不信任这个文件夹，消息未发送");
+      if (result.code !== 0) throw Error();
+      if (allow) setShared("hualun.waking", {...shared("hualun.waking"),
+        [addr]:{...wake, at:Date.now(), trust:{...card, accepted:true}}});
+    } catch {
+      notify({title:"未确认按键结果，请核对终端",level:"warning"});
+    } finally {
+      this.trustSending.delete(addr);
+      cx.notify();
+    }
+  }
+
   // 只有唤醒中的终端才额外轮询。切去其它聊天也继续；慢查询不重叠。
   pollWakes(cx) {
     const wakes = shared("hualun.waking");
@@ -1398,7 +1503,7 @@ export default class Chat extends View {
     const live = terminals();
     this.wakeChecks ??= new Set();
     for (const [addr, wake] of Object.entries(wakes)) {
-      if (this.wakeChecks.has(addr)) continue;
+      if (this.wakeChecks.has(addr) || this.trustSending?.has(addr)) continue;
       const started = wake.at;
       this.wakeChecks.add(addr);
       cx.spawn(async cx => {
@@ -1410,22 +1515,27 @@ export default class Chat extends View {
             const r = await exec("hc", ["get", addr, "--json"], { timeout: 3000 });
             if (r.code !== 0) return;
             g = JSON.parse(r.stdout);
+            if (wake.trust) {
+              const card = wake.trust;
+              if (!g.foreground?.pid || this.trustSending?.has(addr)) return;
+              if (g.foreground.pid !== card.pid || trustAgent(g) !== card.agent ||
+                  (g.foreground?.cwd || g.cwd) !== card.folder) {
+                this.finishWake(cx, addr, started, "信任确认的进程或目录已变化，消息未发送");
+                return;
+              }
+              // Enter 只表示按键已发出。屏幕仍是菜单或加载中时，哪怕 status 空闲也不能发。
+              const screen = await folderScreen(g);
+              if (!screen?.input) return;
+            } else if (await this.detectTrust(cx, addr, g)) return;
             if (!await this.wakeReady(addr, wake, g)) return;
           }
           // 异步核验期间可能又唤醒了其他终端，或同一地址已换了一次。
-          const current = { ...shared("hualun.waking") };
-          if (current[addr]?.at !== started) return;
-          delete current[addr];
-          setShared("hualun.waking", Object.keys(current).length ? current : null);
-          for (const item of this.pendingByAddr.get(addr) || []) {
-            if (item.status !== "waiting") continue;
-            if (!exists) {
-              item.status = "failed";
-              item.error = "唤醒的终端已关闭，未发送";
-            } else if (wake.agent === "codex" && !item.codexPid) item.codexPid = g.foreground.pid;
+          if (this.trustSending?.has(addr) || Boolean(wakeOf(addr)?.trust) !== Boolean(wake.trust)) return;
+          if (exists && wake.trust && !wake.trust.accepted) {
+            this.finishWake(cx, addr, started, "信任提示已消失，未确认选择，消息未发送");
+            return;
           }
-          if (wake.agent === "codex") this.saveCodexOutbox();
-          cx.notify();
+          if (!this.finishWake(cx, addr, started, exists ? "" : "唤醒的终端已关闭，未发送", g?.foreground?.pid)) return;
           if (!exists) return;
           if (addr === this.shown) {
             this.asleep = this.working = false;
@@ -1546,6 +1656,7 @@ export default class Chat extends View {
     item.error = "";
     item.paused = false;
     item.cardWait = false;
+    item.trustDenied = false;
     if (codexItem(item)) this.saveCodexOutbox();
     cx.notify();
     cx.spawn(async (cx) => {
@@ -1561,6 +1672,16 @@ export default class Chat extends View {
             if (gr.code !== 0) throw new Error(gr.stderr || gr.stdout || "not_found");
             const g = JSON.parse(gr.stdout);
             lastG = g;
+            // 用户可能比第一次界面轮询更快按下发送。先读菜单，不能把正文贴入权限选择。
+            if (item.queueKey === item.addr && (wakeOf(item.addr) ||
+                ((w === 0 || g.status != null || w === 7) && await this.detectTrust(cx, item.addr, g)))) {
+              if (item.attempt !== attempt) return;
+              item.status = "waiting";
+              item.isCodexTarget = wakeOf(item.addr)?.agent === "codex";
+              if (codexItem(item)) this.saveCodexOutbox();
+              cx.notify();
+              return;
+            }
             if (typeof g.turn === "number") baseTurn = g.turn;
             if (typeof g.status_ms === "number") baseStatusMs = g.status_ms;
             if (g.status != null) break;
@@ -2241,7 +2362,25 @@ export default class Chat extends View {
         }))));
   }
 
+  trustCard(addr, wake) {
+    const card = wake.trust;
+    const name = card.agent === "codex" ? "Codex" : "Claude";
+    const busy = this.trustSending?.has(addr);
+    const button = (allow, label) => div().id(allow ? "trust-yes" : "trust-no")
+      .px(10).py(4).rounded(4).bg("#ffffff").border_1().border_color("#d69d2c")
+      .cursor_pointer().hover(s => s.bg("#ffebaa"))
+      .on_click((_e, cx) => cx.spawn(cx => this.answerTrust(cx, addr, wake, allow))).child(label);
+    return v_flex().mx(8).mt(4).px(10).py(7).gap(5).flex_none().rounded(5)
+      .bg("#fff3c4").text_color("#7a3d00").text_size(13)
+      .child(div().font_semibold().child(name + " 要你确认是否信任这个文件夹：" + card.folder))
+      .child(h_flex().gap(8).items_center()
+        .when(!busy, el => el.child(button(true,"信任并继续")).child(button(false,"不信任")))
+        .when(Boolean(busy), el => el.child("正在核对终端…"))
+        .child(div().id("trust-view").cursor_pointer().on_click(() => run("terminal.peek", {terminal:addr})).child("查看终端")));
+  }
+
   wakeBanner(addr, wake) {
+    if (wake.trust && !wake.trust.accepted) return this.trustCard(addr, wake);
     const seconds = Math.max(0, Math.floor((Date.now() - wake.at) / 1000));
     const stalled = seconds >= 30;
     return div().id("chat-wake").mx(8).mt(4).px(10).py(5).rounded(4).flex_none()
@@ -2452,6 +2591,7 @@ export default class Chat extends View {
           ? "发送失败"
           : isWaiting && pm.paused ? "已暂停"
           : isWaiting && codexItem(pm) && pending.some((p) => p.id < pm.id && p.status === "failed") ? "请先核对前一条"
+          : isWaiting && wake?.trust && !wake.trust.accepted ? "等你确认信任后自动发"
           : isWaiting && wake ? "等它醒来后自动发"
           : isWaiting && this.codexSide.has(pm.addr) ? "排队中（等旁问关闭）"
           : cardWait

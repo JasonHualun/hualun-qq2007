@@ -2548,7 +2548,11 @@ export default class Agents extends View {
         const r = await exec("hc", ["read", a.address], { timeout: 5000 });
         const lines = (r.stdout ?? "").split("\n").slice(-50);
         const { items, cur, menuStart, title } = parseMenu(lines);  // 有编号、没编号的菜单都认（同 pick 用的同一套）
-        if (items.length >= 2) {
+        // 文件夹信任由聊天窗按目录和进程复核，不能再显示通用菜单或参与推荐代选。
+        const trust = shared("hualun.waking")?.[a.address]?.trust ||
+          (/^Trust and continue$/i.test(items[0]?.label) && /^Back to Agent Command Center$/i.test(items[1]?.label)) ||
+          (/Do you trust the files in this folder\?/i.test(lines.join(" ")) && /^No, exit$/i.test(items[1]?.label));
+        if (!trust && items.length >= 2) {
           // 从菜单上方提取「到底在让你拍板什么」（命令/文件/警告/问题），展示在拍板条中间。
           const above = menuStart > 0 ? lines.slice(0, menuStart) : [];
           let sepIdx = -1;
@@ -4379,12 +4383,13 @@ export default class Agents extends View {
 
   wakeRow(addr, wake, standalone) {
     const seconds = Math.max(0, Math.floor((Date.now() - wake.at) / 1000));
-    const stalled = seconds >= 30;
+    const trust = wake.trust && !wake.trust.accepted;
+    const stalled = !trust && seconds >= 30;
     return v_flex().id("wake-"+addr).px(8).py(4).rounded(4).cursor_pointer()
       .bg("#fff3c4").text_color("#7a3d00").text_size(12)
       .on_click(() => stalled ? this.peek(addr) : this.showChat(addr))
       .when(standalone, el => el.child(div().truncate().child(wake.title || addr)))
-      .child(stalled ? "⚠ 唤醒好像卡住了，点这里看看" : `⏳ 正在唤醒… 已等 ${seconds} 秒`);
+      .child(trust ? "等你确认是否信任文件夹" : stalled ? "⚠ 唤醒好像卡住了，点这里看看" : `⏳ 正在唤醒… 已等 ${seconds} 秒`);
   }
 
   // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.

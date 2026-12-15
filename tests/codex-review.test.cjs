@@ -70,7 +70,7 @@ test("默认档位不可用时按型号回退",()=>{
 
 function fixture() {
   const sends=[],tasks=[],memory=new Map();
-  const env={state:"done",side:false,checks:[],store:{},history:[],term:{address:"one",state:"live",created_ms:7}};
+  const env={state:"done",side:false,checks:[],keys:[],store:{},history:[],term:{address:"one",state:"live",created_ms:7}};
   const storage={getItem:k=>memory.get(k),setItem:(k,v)=>memory.set(k,v),removeItem:k=>memory.delete(k)};
   const exec=async(cmd,args)=>{
     if(cmd==="python3"){
@@ -78,7 +78,9 @@ function fixture() {
       return {code:0,stdout:JSON.stringify(env.result || {ready:!env.side,sideOpen:env.side})};
     }
     if(args[0]==="get")return {code:0,stdout:JSON.stringify({...env.term,address:args[1],turn:env.turn,
-      labels:env.labels,status:env.shell?null:{app:env.app||"codex",state:env.state},foreground:env.shell?{name:"zsh",pid:9}:{pid:42,name:env.app||"codex"}})};
+      labels:env.labels,status:env.shell||env.noStatus?null:{app:env.app||"codex",state:env.state},foreground:env.shell?{name:"zsh",pid:9}:{pid:env.pid||42,name:env.app||"codex"}})};
+    if(args[0]==="read")return {code:env.readError?1:0,stdout:env.screen||""};
+    if(args[0]==="keys"){env.keys.push(args.slice(1));return {code:env.keyError?1:0}}
     assert.equal(args[0],"send");sends.push(args.at(-1));return {code:0};
   };
   const Chat=Function("exec","sessionStorage","env",cut("const normMsg =", "// 48 个")+ `
@@ -104,6 +106,126 @@ function fixture() {
   const cx={notify(){},spawn:f=>tasks.push(f(cx)),timer:{after(){}}};
   return {Chat,env,sends,cx,settle:async()=>{while(tasks.length) await Promise.all(tasks.splice(0));}};
 }
+
+const trustText = [
+  "╭────────────────────────────────────────╮",
+  "│ Folder access                          │",
+  "│ /work/新 项目                          │",
+  "│ Trust this folder?                     │",
+  "│ › 1. Trust and continue                │",
+  "│   2. Back to Agent Command Center      │",
+  "╰────────────────────────────────────────╯",
+  "  enter continue · esc back",
+].join("\n");
+function trustFixture() {
+  const f=fixture(),c=new f.Chat();
+  f.env.term.cwd="/work/新 项目";f.env.turn=0;f.env.screen=trustText;
+  c.working=false;
+  return {...f,c,wake:()=>f.env.store["hualun.waking"]?.one};
+}
+test("Codex 无状态时也显示信任卡，双击只按一次 Enter，等正常输入框和主对话核验后自动发",async()=>{
+  const {c,env,cx,settle,sends,wake}=trustFixture();
+  env.noStatus=true;c.load(cx,true);await settle();
+  assert.equal(wake().trust.folder,env.term.cwd);
+  assert.equal(wake().trust.agent,"codex");
+  c.send(cx,"第一条");c.send(cx,"第二条");c.pollWakes(cx);await settle();
+  assert.deepEqual(env.keys,[]);assert.deepEqual(sends,[]);
+  const original=wake();
+  await Promise.all([true,true].map(allow=>c.answerTrust(cx,"one",original,allow)));
+  assert.deepEqual(env.keys,[["one","enter"]]);
+  env.noStatus=false;c.shown="two";
+  for(const text of [trustText,"初始化中…",""]){
+    env.screen=text;c.pollWakes(cx);c.flushWaitingBg(cx);await settle();
+    assert.deepEqual(sends,[]);
+  }
+  env.screen="› Ask anything\n? for shortcuts";env.result={ready:false};
+  c.pollWakes(cx);await settle();assert.deepEqual(sends,[]);
+  env.result={ready:false,empty:true};c.pollWakes(cx);await settle();
+  assert(!wake());assert.deepEqual(sends,["第一条"]);
+  c.reconcilePending("one",[{who:"me",text:"第一条"}]);c.flushWaiting(cx,"one");await settle();
+  assert.deepEqual(sends,["第一条","第二条"]);
+});
+test("信任卡显示完整路径，两个按钮分别只发 Enter 和 Esc",async()=>{
+  for (const [label,key] of [["信任并继续","enter"],["不信任","esc"]]) {
+    const {c,env,cx,settle,wake}=trustFixture();
+    c.load(cx,true);await settle();
+    const labels=[],clicks={};
+    const box=()=>{
+      let click;
+      const el=new Proxy({}, {get:(_,k)=>(arg,fn)=>{
+        if(k==="child" && typeof arg==="string"){labels.push(arg);if(click)clicks[arg]=click}
+        if(k==="when" && arg)fn(el);
+        if(k==="on_click")click=arg;
+        return el;
+      }});
+      return el;
+    };
+    const ui=Function("div","h_flex","v_flex","return ({"+method(chat,"  trustCard(")+","+method(chat,"  wakeBanner(")+"})")(box,box,box);
+    Object.assign(c,ui);c.wakeBanner("one",wake());
+    assert(labels.includes("Codex 要你确认是否信任这个文件夹："+env.term.cwd));
+    assert.deepEqual(env.keys,[]);
+    clicks[label](null,cx);await settle();assert.deepEqual(env.keys,[["one",key]]);
+  }
+});
+test("信任菜单自行消失不能视为用户点了信任",async()=>{
+  const {c,env,cx,settle,sends,wake}=trustFixture();
+  c.load(cx,true);await settle();c.send(cx,"不要误发");
+  env.screen="› Ask anything";c.pollWakes(cx);await settle();
+  assert(!wake());assert.deepEqual(sends,[]);assert.deepEqual(env.keys,[]);
+  assert.equal(c.pendingByAddr.get("one")[0].status,"failed");
+});
+test("第一次刷新前已经发送也会排队，拒绝只发 Esc，所有等待消息标明原因且不被同文历史误消",async()=>{
+  const {c,env,cx,settle,sends,wake}=trustFixture();
+  env.state="blocked";c.send(cx,"有历史的消息");await settle();
+  assert(wake()?.trust);c.send(cx,"新消息");
+  assert(c.pendingByAddr.get("one").every(p=>p.status==="waiting"));
+  await c.answerTrust(cx,"one",wake(),false);
+  assert.deepEqual(env.keys,[["one","esc"]]);assert(!wake());
+  c.reconcilePending("one",[{who:"me",text:"有历史的消息"}]);
+  c.flushWaiting(cx,"one");await settle();
+  const q=c.pendingByAddr.get("one");assert.equal(q.length,2);
+  assert(q.every(p=>p.status==="failed" && /不信任/.test(p.error)));
+  assert.deepEqual(sends,[]);
+});
+test("唤醒途中遇到信任卡，保留会话号；进程被替换不能把消息发给新进程",async()=>{
+  const {c,env,cx,settle,sends,wake}=trustFixture();
+  env.store["hualun.waking"]={one:{at:7,agent:"codex",session:"old",created:7}};
+  c.send(cx,"不能发错");c.pollWakes(cx);await settle();
+  assert.equal(wake().session,"old");assert(wake().trust);
+  await c.answerTrust(cx,"one",wake(),true);env.pid=43;env.screen="› ";
+  c.pollWakes(cx);await settle();
+  assert.deepEqual(sends,[]);assert.equal(c.pendingByAddr.get("one")[0].status,"failed");
+});
+test("普通对话引用、无按键提示、其他应用和目录不一致不显示信任卡",async()=>{
+  for (const text of ["有人问 Trust this folder?\n1. Trust and continue",trustText+"\n› 输入消息",
+    trustText.replace("enter continue · esc back",""),trustText.replace("/work/新 项目","/other"),
+    trustText.replace("Folder access","对话中引用 Folder access")]) {
+    const {c,env,cx,settle,wake}=trustFixture();
+    env.screen=text;c.load(cx,true);await settle();assert(!wake(),text);
+  }
+  const {c,env,cx,settle,wake}=trustFixture();
+  env.app="agy";c.load(cx,true);await settle();assert(!wake());
+});
+test("点击时复查地址、目录、进程、选中项和实时菜单，旧卡或读屏失败不发按键",async()=>{
+  for (const change of [
+    e=>e.pid=44,e=>e.term.created_ms++,e=>e.term.cwd="/elsewhere",e=>e.readError=true,
+    e=>e.screen="› Ask",e=>e.screen=trustText.replace("› 1.","  1.").replace("  2.","› 2.")]) {
+    const {c,env,cx,settle,wake}=trustFixture();
+    c.load(cx,true);await settle();const card=wake();change(env);
+    await c.answerTrust(cx,"one",card,true);assert.deepEqual(env.keys,[],String(change));
+  }
+});
+test("Claude 明确的信任菜单复用确认和排队，按键失败可重试",async()=>{
+  const {c,env,cx,settle,sends,wake}=trustFixture();
+  env.app="claude-code";env.state="blocked";
+  env.screen="Do you trust the files in this folder?\n/work/新 项目\n❯ 1. Yes, I trust this folder\n  2. No, exit\nEnter to confirm · Esc to cancel";
+  c.send(cx,"继续");await settle();assert.equal(wake().trust.agent,"claude");
+  env.keyError=true;await c.answerTrust(cx,"one",wake(),true);
+  assert(!wake().trust.accepted);assert.deepEqual(sends,[]);
+  env.keyError=false;await c.answerTrust(cx,"one",wake(),true);
+  env.state="idle";env.screen="❯ ";c.pollWakes(cx);await settle();
+  assert.deepEqual(sends,["继续"]);assert.deepEqual(env.checks,[]);
+});
 
 test("唤醒时不向 shell 或未确认的 Codex 发消息，切走后自动逐条发",async()=>{
   const {Chat,cx,settle,sends,env}=fixture(),c=new Chat();

@@ -229,6 +229,51 @@ class Handover(unittest.TestCase):
         self.assertEqual(refs("~/.codex/skills/notes --model codebuddy"),["codebuddy"])
         self.assertEqual(refs("pipecat deepseek-code"),[])
 
+    def test_skill_hits_only_commands_not_indexes_or_mentions(self):
+        for name in [".hub/test.md","index-cache/test.py","cache/test.sh","agents-index.json",
+                     "index.json","huge.json","real.md","exec.py","mcp.json"]:
+            p = self.shared/name
+            p.parent.mkdir(parents=True,exist_ok=True)
+            p.write_text("agy --model test\n" + ("x"*1048576 if name=="huge.json" else ""))
+        (self.shared/"real.md").write_text(
+            "Gemini 使用指南\n查阅 Gemini 文档\n# agy --help\n用模型 agy 做检查\n"
+            "agy --model example\nherdr-new-chat --model gemini\n")
+        (self.shared/"exec.py").write_text('name="gemini"\nsubprocess.run(["agy", "-p", task])\n')
+        (self.shared/"mcp.json").write_text('{"model":"gemini", "agents":["gemini"]}\n{"command":"/usr/bin/agy"}\n')
+        hits=self.job.__globals__["skill_hits"]("gemini")
+        self.assertEqual(sorted(x.split("/")[-1] for x in hits),
+                         ["exec.py:2","mcp.json:2","real.md:5","real.md:6"])
+
+    def test_keep_three_pauses_plus_unresolved_and_preserve_old_notes(self):
+        self.assertTrue(self.switch()["ok"])
+        with self.file.open("a") as f:
+            f.write("需保留的原值\n")
+        self.assertTrue(self.switch()["ok"])
+        self.addr="t10"
+        self.assertTrue(self.switch("resume")["ok"])
+        done=self.job.__globals__["RESTORED"]
+        self.assertIn(done,self.starts()[-1][-1])
+        with self.file.open("a") as f:
+            f.write("已还原记录\n"+done+"\n")
+        self.addr="t11"
+        for _ in range(4):
+            self.assertTrue(self.switch()["ok"])
+        content=self.file.read_text()
+        self.assertIn("需保留的原值",content)
+        self.assertNotIn("已还原记录",content)
+        self.assertEqual(content.count("gemini 暂停 →"),4)
+        self.assertEqual(self.file.stat().st_mode & 0o777,0o600)
+
+    def test_unconfirmed_restore_is_not_a_completion(self):
+        self.assertTrue(self.switch()["ok"])
+        self.addr="t10"
+        self.assertTrue(self.switch("resume")["ok"])
+        self.addr="t11"
+        for _ in range(4):
+            self.assertTrue(self.switch()["ok"])
+        self.assertIn("已恢复，待核对",self.file.read_text())
+        self.assertEqual(self.file.read_text().count("gemini 暂停 →"),4)
+
     def test_panel_command_in_isolated_home(self):
         # 通过面板使用的 CLI 和真实文件指针，只允许访问临时 HOME 的假命令。
         config = self.home/".config/herdr-app/hualun-qq2007.json"

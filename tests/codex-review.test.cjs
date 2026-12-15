@@ -70,11 +70,15 @@ test("默认档位不可用时按型号回退",()=>{
 
 function fixture() {
   const sends=[],tasks=[],memory=new Map();
-  const env={state:"done",side:false};
+  const env={state:"done",side:false,checks:[]};
   const storage={getItem:k=>memory.get(k),setItem:(k,v)=>memory.set(k,v),removeItem:k=>memory.delete(k)};
   const exec=async(cmd,args)=>{
-    if(cmd==="python3") return {code:0,stdout:JSON.stringify({ready:!env.side,sideOpen:env.side})};
-    if(args[0]==="get")return {code:0,stdout:JSON.stringify({status:{app:"codex",state:env.state},foreground:{pid:42}})};
+    if(cmd==="python3"){
+      env.checks.push(args.slice(1));env.onCheck?.();
+      return {code:0,stdout:JSON.stringify(env.result || {ready:!env.side,sideOpen:env.side})};
+    }
+    if(args[0]==="get")return {code:0,stdout:JSON.stringify({address:args[1],state:"live",turn:env.turn,
+      labels:env.labels,status:{app:"codex",state:env.state},foreground:{pid:42}})};
     assert.equal(args[0],"send");sends.push(args.at(-1));return {code:0};
   };
   const Chat=Function("exec","sessionStorage",cut("const normMsg =", "// 48 个")+ `
@@ -120,6 +124,33 @@ test("旁问未提交且切走不会锁死；后台真实旁问关闭后才放�
   c.shown="one";c.send(cx,"待发");c.shown="two";c.working=false;
   env.state="done";env.side=true;c.flushWaitingBg(cx);await settle();assert.equal(sends.length,0);
   env.side=false;c.flushWaitingBg(cx);await settle();assert.deepEqual(sends,["待发"]);
+});
+
+test("闲置单聊带上进程和会话标签，核验后标签改变或打开旁问时不发送",async()=>{
+  for(const mode of ["idle","done","change","side","wrongAgent","taggedFirst","first"]){
+    const {Chat,cx,settle,sends,env}=fixture(),c=new Chat();
+    env.state=mode==="idle"?"idle":"done";
+    env.turn=["taggedFirst","first"].includes(mode)?0:3;
+    const sid="01234567-89ab-cdef-0123-123456789abc";
+    if(mode!=="first")env.labels={"qq.agent":mode==="wrongAgent"?"agy":"codex","qq.session":sid,"qq.pid":"42"};
+    env.result=env.turn===0?{ready:false,empty:true}:{ready:true,fromLabel:true,sideOpen:false};
+    if(mode==="change")env.onCheck=()=>{env.labels["qq.session"]="other"};
+    if(mode==="side")env.onCheck=()=>c.codexSide.add("one");
+    c.working=false;c.send(cx,"新消息");await settle();
+    assert.deepEqual(env.checks[0],["codex-target","42",...(["wrongAgent","first"].includes(mode)?[]:[sid,"42"])],mode);
+    assert.equal(sends.length,["idle","done","first"].includes(mode)?1:0,mode);
+    if(mode==="side")assert(c.codexSide.has("one"));
+  }
+});
+
+test("切到后台后，闲置单聊的排队消息也核对相同标签",async()=>{
+  const {Chat,cx,settle,sends,env}=fixture(),c=new Chat();
+  env.labels={"qq.agent":"codex","qq.session":"01234567-89ab-cdef-0123-123456789abc","qq.pid":"42"};
+  env.result={ready:true,fromLabel:true,sideOpen:false};
+  c.send(cx,"后台消息");c.shown="two";c.working=false;c.flushWaitingBg(cx);await settle();
+  assert.deepEqual(sends,["后台消息"]);
+  assert.equal(env.checks.length,2);
+  for(const args of env.checks)assert.deepEqual(args,["codex-target","42",env.labels["qq.session"],"42"]);
 });
 
 test("后台提问不要求先打开，读失败时保留，确认答复后才撤卡", async () => {

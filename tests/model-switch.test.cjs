@@ -33,7 +33,9 @@ test("原地接班只发文件路径，正文和旧启动参数不进入命令",
  const sent=events.filter(e=>e[0]==="prompt");
  assert.equal(sent.length,1);assert.equal(sent[0][1],"t7");
  assert(!JSON.stringify(events).includes("杏"));assert.match(sent[0][2],/turns-test.json/);
- assert(state.context.includes("第4页")&&!state.context.includes("old"));
+ assert(state.context.includes("第4页")&&state.context.includes("old"));
+ assert.match(sent[0][2],/先只读.*摘要.*接到哪一步.*等我继续/);
+ assert(!sent[0][2].includes(JSON.parse(state.context).阅读回执));
  await a.switchWake({...z,readOnly:true},"codex",cx);
  assert.equal(events.filter(e=>e[0]==="prompt").length,1);assert.equal(warnings.length,1);
 });
@@ -65,7 +67,8 @@ function restart(){
      if(cmd==="/bin/sh")return {code:0};
      if(cmd==="/bin/chmod")return {code:0};
      if(cmd==="python3"&&args[0]==="-c")return {code:0,stdout:"turns-test.json"};
-     if(cmd==="python3"){state.read=true;return {stdout:JSON.stringify({msgs:state.msgs||[{who:"me",text:"读到哪"},{who:"ai",text:state.answer}]})}}
+     if(cmd==="python3"&&args[1]==="switch-clean"){(state.cleaned??=[]).push(args[2]);return {code:0}}
+     if(cmd==="python3"){state.read=true;state.mode=args[1];return {stdout:JSON.stringify({msgs:state.msgs||[{who:"me",text:"读到哪"},{who:"ai",text:state.answer}]})}}
      assert.equal(cmd,"hc");
      events.push([...args]);
      if(args[0]==="read")return {code:0,stdout:state.screen || ""};
@@ -634,18 +637,20 @@ test("管家先发布路由，交接失败只提醒一次，不影响暂停和�
  }
 });
 
-test("私有文件保留最近五轮，长轮截短，检查范围覆盖较早轮次与截断部分", async()=>{
+test("交接使用整段文字导出，保留早期问答，过滤工具和凭据", async()=>{
  const {a,state}=restart();
  state.msgs=Array.from({length:7},(_,i)=>[{who:"me",text:"问题"+i},{who:"ai",text:"回答"+i}]).flat();
  const z={agent:"agy",session:"fixture"};
- const turns=JSON.parse(await a.switchContext(z)).最近对话;
- assert.equal(turns.length,5);assert.equal(turns[0].提问,"问题2");assert.equal(turns[4].答复,"回答6");
+ state.msgs[1].tools=[{type:"command",output:"不要传递"}];
+ const turns=JSON.parse(await a.switchContext(z)).对话;
+ assert.equal(state.mode,"switch-export");assert(!JSON.stringify(turns).includes("不要传递"));
+ assert.equal(turns.length,14);assert.equal(turns[0].用户,"问题0");assert.equal(turns[13].回答,"回答6");
  state.msgs[4].media=[{}];await assert.rejects(a.switchContext(z),/附件/);delete state.msgs[4].media;
  state.msgs[4].text="凭据密码";await assert.rejects(a.switchContext(z),/凭据/);
  state.msgs[4].text="问题2";
  state.msgs.at(-1).text="首"+"长".repeat(15000)+"尾";
- const long=JSON.parse(await a.switchContext(z)).最近对话.at(-1).答复;
- assert(long.length<12100 && long.startsWith("首") && long.endsWith("尾"));
+ const long=JSON.parse(await a.switchContext(z)).对话.at(-1).回答;
+ assert(long.length===15002 && long.startsWith("首") && long.endsWith("尾"));
  state.msgs.at(-1).text="长".repeat(7500)+"Bearer "+"长".repeat(7500);
  await assert.rejects(a.switchContext(z),/凭据/);
 });
@@ -683,6 +688,12 @@ test("启动前已存待送，模拟重载接着送；收据须命中同一交�
  state.msgs=[{who:"me",text:events.find(e=>e[0]==="prompt")[2]}];
  a.continueHandoffs(cx);await state.pending;
  assert.equal(state.archive[0].handoff.phase,"sent");
+ assert(!state.cleaned);
+ state.msgs.push({who:"ai",text:"我会先读文件"});
+ await a.checkSwitchReceipt(a.archived[0]);assert(!state.cleaned);
+ state.msgs.push({who:"ai",text:"摘要。当前进度。"+JSON.parse(state.context).阅读回执});
+ await a.checkSwitchReceipt(a.archived[0]);
+ assert.deepEqual(state.cleaned,["turns-test.json"]);assert(state.archive[0].handoff.read);
  assert.equal(events.filter(e=>e[0]==="prompt").length,1);
 });
 test("发送结果不明重载后不盲发，显式确认才重试；地址被复用时不重试",async()=>{
@@ -815,4 +826,24 @@ test("归档里的老会话号不能冒充新一轮待送记录",async()=>{
    archiveText:async()=>JSON.stringify([saved])});
  await assert.rejects(a.confirmSaved("archive","mock","t1","id",{phase:"pending",file:"new.json"}),/未确认/);
  await a.confirmSaved("archive","mock","t1","id",saved.handoff);
+});
+test("可重试的失败保留文件，明确放弃或退回才清除",async()=>{
+ for(const mode of ["abandon","back","failed-save"]){
+   const {a,state,shell,cx}=restart();
+   await a.reviveLost();state.defer=true;
+   if(mode==="failed-save")state.failSave="archive";
+   await a.wake(a.sleeping[0],cx);await state.pending;
+   const z=a.archived[0];
+   if(mode!=="failed-save"){
+     assert(!state.cleaned);assert.equal(z.handoff.phase,"retry");
+     shell.turn=0;
+     a.switchAction(z,mode,cx);await state.pending;
+     if(mode==="abandon"){
+       assert(!state.cleaned);
+       a.switchAction(z,mode,cx);await state.pending;
+       assert.equal(z.handoff.phase,"abandoned");
+     }else assert.equal(z.handoff.phase,"returned");
+   }
+   assert.deepEqual(state.cleaned,["turns-test.json"],mode);
+ }
 });

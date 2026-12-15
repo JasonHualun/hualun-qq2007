@@ -677,7 +677,7 @@ export default class Chat extends View {
         this.codexUsage = isCodex ? { addr, windows: data.windows ?? [] } : null;
         if (isCodex && !this.sideRunning.has(addr) && !data.noread) {
           if (data.sideOpen) this.codexSide.add(addr);
-          else this.codexSide.delete(addr);
+          else if (data.sideOpen === false) this.codexSide.delete(addr);
         }
         if (isCodex && g.foreground?.pid && !data.noread) {
           this.syncCodexQuestion(addr, g.foreground.pid, nextTitle, data);
@@ -1416,7 +1416,7 @@ export default class Chat extends View {
           const g = JSON.parse(gr.stdout);
           if (q.some(codexItem)) {
             if (this.sideRunning.has(key) || g.status?.app !== "codex" || !g.foreground?.pid || !["idle", "done"].includes(stateOf(g))) return;
-            if (!await this.checkCodexTarget(key, g.foreground.pid)) return;
+            if (!await this.checkCodexTarget(key, g.foreground.pid, false, g)) return;
             if (q.some((p) => p.status === "queued" || p.status === "failed")) {
               const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
               const result = await readTranscript(script, "codex", String(g.foreground.pid), g.cwd || "", String(g.created_ms || 0));
@@ -1524,15 +1524,21 @@ export default class Chat extends View {
           if (lastG?.status?.app !== "codex" || !lastG.foreground?.pid ||
               (item.codexPid && item.codexPid !== lastG.foreground.pid)) throw new Error("Codex 会话已变化，请核对目标");
           item.codexPid = lastG.foreground.pid;
-          const ready = await this.checkCodexTarget(item.addr, item.codexPid, lastG.turn === 0);
+          const checked = lastG;
+          const ready = await this.checkCodexTarget(item.addr, item.codexPid, lastG.turn === 0, lastG);
           if (item.attempt !== attempt) return;
           if (!ready && !this.codexSide.has(item.addr) && !this.sideRunning.has(item.addr)) {
             throw new Error("未确认主对话，未发送");
           }
           if (ready) {
-            lastG = JSON.parse((await exec("hc", ["get", item.addr, "--json"])).stdout);
+            const latest = await exec("hc", ["get", item.addr, "--json"]);
+            if (latest.code !== 0) throw new Error("Codex 会话已变化，请核对目标");
+            lastG = JSON.parse(latest.stdout);
             if (item.attempt !== attempt) return;
-            if (lastG.foreground?.pid !== item.codexPid || lastG.status?.app !== "codex") throw new Error("Codex 会话已变化，请核对目标");
+            if (lastG.foreground?.pid !== item.codexPid || lastG.status?.app !== "codex" ||
+                lastG.address !== checked.address || lastG.state !== checked.state ||
+                ["qq.agent","qq.pid","qq.session"].some(k=>lastG.labels?.[k]!==checked.labels?.[k]))
+              throw new Error("Codex 会话已变化，请核对目标");
             effSt = stateOf(lastG);
           }
           if (!ready || this.codexSide.has(item.addr) || this.sideRunning.has(item.addr) || (effSt === "working" && !isRetry)) {
@@ -1662,17 +1668,25 @@ export default class Chat extends View {
 
   // /btw：不排队、不打断，直接贴进终端；每秒读一次屏幕，等小框答完把回答抓回来，再按 Esc 关掉小框。
   // kind：claude（含 DeepSeek）和 agy（Gemini）用 CLI 自带的 /btw 小框；pi 没有 /btw，交给 talk.py 分叉会话后台问。
-  async checkCodexTarget(addr, pid, firstTurn = false) {
+  async checkCodexTarget(addr, pid, firstTurn = false, terminal = null) {
     if (this.sideRunning.has(addr) || !pid) return false;
     if (isWin()) return !this.codexSide.has(addr);
+    if (terminal && (terminal.address !== addr || terminal.state !== "live" ||
+        terminal.status?.app !== "codex" || terminal.foreground?.pid !== pid)) return false;
     try {
       const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
-      const r = await exec("python3", [script, "codex-target", String(pid)], { timeout: 6000 });
+      const labels = terminal?.labels || {};
+      const tagged = !!(labels["qq.session"] || labels["qq.pid"]);
+      const idle = terminal && ["idle","done"].includes(stateOf(terminal)) && !this.codexSide.has(addr);
+      const hint = idle && tagged && labels["qq.agent"] === "codex"
+        ? [String(labels["qq.session"] || ""), String(labels["qq.pid"] || "")] : [];
+      const r = await exec("python3", [script, "codex-target", String(pid), ...hint], { timeout: 6000 });
       const result = JSON.parse(r.stdout);
-      if (this.sideRunning.has(addr)) return false;
+      if (r.code !== 0 || this.sideRunning.has(addr)) return false;
       if (result.sideOpen) this.codexSide.add(addr);
-      else if (result.ready) this.codexSide.delete(addr);
-      return r.code === 0 && (result.ready === true || (firstTurn && result.empty && !this.codexSide.has(addr)));
+      else if (result.ready && !result.fromLabel) this.codexSide.delete(addr);
+      if (this.codexSide.has(addr) || (result.fromLabel && !hint.length)) return false;
+      return result.ready === true || (firstTurn && !tagged && result.empty === true);
     } catch { return false; }
   }
 

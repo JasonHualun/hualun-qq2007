@@ -233,6 +233,17 @@ USER_PROMPT_TOOLS = {"AskUserQuestion", "ask_question", "ExitPlanMode", "notify_
 USER_MSG_MAX = 20000
 AI_MSG_MAX = 20000
 
+class SwitchMedia(Exception):
+    pass
+
+
+def check_switch_media(parts):
+    for part in parts if isinstance(parts, list) else []:
+        if isinstance(part, dict) and part.get("type") in (
+                "image", "input_image", "image_url", "document", "input_file", "file", "audio", "input_audio", "video"):
+            raise SwitchMedia()
+
+
 def clip_msg(text, limit, is_user=False):
     if len(text) <= limit:
         return text
@@ -243,7 +254,7 @@ def clip_msg(text, limit, is_user=False):
     )
     return text[:limit] + tip
 
-def run_claude(sid):
+def run_claude(sid, full=False):
     files = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{sid}.jsonl")) or glob.glob(os.path.expanduser(f"~/.claude-deepseek/projects/*/{sid}.jsonl"))  # 后者是 DeepSeek（deepseek-code）的记录
     if not files:
         return {"stamp": "", "msgs": [], "activity": ""}
@@ -266,6 +277,8 @@ def run_claude(sid):
             except Exception:
                 continue
             c = (e.get("message") or {}).get("content")
+            if full:
+                check_switch_media(c)
             if e.get("type") == "user":
                 if e.get("isMeta") or e.get("isCompactSummary"):
                     continue
@@ -274,12 +287,12 @@ def run_claude(sid):
                 q, relay_from = clean_user(text(c))
                 if re.search(r"\[Request interrupted by user", q):  # Claude 内部英文提示，换成中文并说明打断时它在干嘛
                     q = re.sub(r"\[Request interrupted by user[^\]]*\]", "", q).strip()
-                    q = ("（打断了）" + (f"\n它当时正在：{last_doing}" if last_doing else "") + (f"\n它刚说到：{last_mid[:300]}" if last_mid else "") + (f"\n{q}" if q else "")).strip()
+                    q = q if full else ("（打断了）" + (f"\n它当时正在：{last_doing}" if last_doing else "") + (f"\n它刚说到：{last_mid[:300]}" if last_mid else "") + (f"\n{q}" if q else "")).strip()
                 if not q or q.startswith("This session is being continued"):
                     continue
                 last_tool = last_doing = last_mid = ""
                 ts = to_ts(e.get("timestamp", ""))
-                me = {"who": "me", "t": hm(e.get("timestamp", "")), "ts": ts, "text": clip_msg(q, USER_MSG_MAX, True)}
+                me = {"who": "me", "t": hm(e.get("timestamp", "")), "ts": ts, "text": q if full else clip_msg(q, USER_MSG_MAX, True)}
                 if relay_from:
                     me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
                 rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
@@ -292,7 +305,7 @@ def run_claude(sid):
                         last_tool = ""
                         raw_ts = att.get("timestamp") or e.get("timestamp", "")
                         ts = to_ts(raw_ts)
-                        me = {"who": "me", "t": hm(raw_ts), "ts": ts, "text": clip_msg(q, USER_MSG_MAX, True)}
+                        me = {"who": "me", "t": hm(raw_ts), "ts": ts, "text": q if full else clip_msg(q, USER_MSG_MAX, True)}
                         if relay_from:
                             me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
                         rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
@@ -306,7 +319,7 @@ def run_claude(sid):
                     for x in c
                 )
                 if a and (sr != "tool_use" or has_prompt_tool):
-                    ai["text"].append(clip_msg(a, AI_MSG_MAX))
+                    ai["text"].append(a if full else clip_msg(a, AI_MSG_MAX))
                     last_mid = ""
                 elif a:
                     last_mid = a
@@ -322,16 +335,16 @@ def run_claude(sid):
                             panel.tool(x, e.get("timestamp"))
                             last_tool = x.get("name", "")
                             last_doing = doing_of(last_tool, x.get("input") or {})
-            if len(rounds) > 80:
+            if not full and len(rounds) > 80:
                 rounds = rounds[-30:]
     msgs = []
-    for me, ai in rounds[-30:]:
+    for me, ai in (rounds if full else rounds[-30:]):
         if me:
             msgs.append(me)
         if ai["text"] or ai["tools"]:
             ai["text"] = "\n\n".join(ai["text"])
             msgs.append(ai)
-    native = native_progress(sid)
+    native = None if full else native_progress(sid)
     if native:
         panel.accept(native, 0)
         panel.plan["native"] = True
@@ -547,7 +560,7 @@ def _agy_prompt_fallback(tcs, artifacts):
                 parts.append(msg.strip())
     return "\n\n".join(p for p in parts if p)
 
-def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
+def run_agy(pid, cwd, created_ms=0, title_only=False, sid="", full=False):
     # 进程开着的会话优先（agy 里 /new 换了对话也跟得上），找不到再用启动参数 / 侧栏记下的会话号
     cid = find_agy_cid(pid, cwd, created_ms, guess=not sid) or sid
     if not cid:
@@ -586,6 +599,8 @@ def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
                 boot = is_boot_persona(raw_q) or bool(re.search(r"你现在的固定身份是", raw_q[:600]))
                 q, relay_from = clean_user(raw_q)
                 media = e.get("media") or []
+                if full and media:
+                    raise SwitchMedia()
                 if media:
                     q = (q + f"\n[附带 {len(media)} 张图片]").strip()
                 if not q and not boot:
@@ -595,7 +610,7 @@ def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
                 ts = to_ts(e.get("created_at", ""))
                 me = None
                 if q:
-                    me = {"who": "me", "t": hm(e.get("created_at", "")), "ts": ts, "text": clip_msg(q, USER_MSG_MAX, True)}
+                    me = {"who": "me", "t": hm(e.get("created_at", "")), "ts": ts, "text": q if full else clip_msg(q, USER_MSG_MAX, True)}
                     if relay_from:
                         me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
                 rounds.append([
@@ -620,8 +635,8 @@ def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
                 # 只把最终回复（或同轮调提问/拍板工具时附带的说明）展示到聊天框，滤掉调普通工具前的中间碎碎念。
                 has_prompt_tool = any(isinstance(tc, dict) and (tc.get("name") or "") in USER_PROMPT_TOOLS for tc in tcs)
                 if c and (not tcs or has_prompt_tool):
-                    ai["text"].append(clip_msg(c, AI_MSG_MAX))
-                elif has_prompt_tool and not ai["text"]:
+                    ai["text"].append(c if full else clip_msg(c, AI_MSG_MAX))
+                elif not full and has_prompt_tool and not ai["text"]:
                     fb = _agy_prompt_fallback(tcs, round_artifacts)
                     if fb:
                         ai["text"].append(clip_msg(fb, AI_MSG_MAX))
@@ -633,10 +648,10 @@ def run_agy(pid, cwd, created_ms=0, title_only=False, sid=""):
                 ai["tools"] += len(tcs)
                 if tcs:
                     last_tool = tcs[-1].get("name", "")
-            if len(rounds) > 80:
+            if not full and len(rounds) > 80:
                 rounds = rounds[-30:]
     msgs = []
-    for me, ai in rounds[-30:]:
+    for me, ai in (rounds if full else rounds[-30:]):
         if me:
             msgs.append(me)
         if ai["text"] or ai["tools"]:
@@ -686,21 +701,39 @@ def _codex_read(path):
     except Exception:
         return None
 
-def _codex_meta(path):
-    """只读会话文件第一行（session_meta），拿到 cwd 和时间。"""
-    if path.endswith(".jsonl"):
-        try:
-            with open(path, encoding="utf-8") as stream:
-                return json.loads(stream.readline()).get("payload") or {}
-        except (OSError, ValueError):
-            return {}
-    raw = _codex_read(path)
-    if not raw:
-        return {}
+def _codex_header(path):
+    """即使是压缩文件也只取首行，不调用读取正文的 _codex_read。"""
+    limit = 2 * 1024 * 1024
+    if not path.endswith(".zst"):
+        with open(path, "rb") as stream:
+            return stream.readline(limit)
     try:
-        return json.loads(raw.split("\n", 1)[0]).get("payload") or {}
+        from compression import zstd
+    except ImportError:
+        try:
+            import zstandard as zstd
+        except ImportError:
+            cmd = shutil.which("zstd") or "/opt/homebrew/bin/zstd"
+            with subprocess.Popen([cmd, "-dc", "--", path], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL) as proc:
+                try:
+                    return proc.stdout.readline(limit)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+    with zstd.open(path, "rb") as stream:
+        return stream.readline(limit)
+
+
+def _codex_meta(path):
+    try:
+        event = json.loads(_codex_header(path))
+        meta = event.get("payload")
+        if event.get("type") == "session_meta" and isinstance(meta, dict):
+            return meta
     except Exception:
-        return {}
+        pass
+    return {}
 
 def find_codex_file(cwd, created_ms=0):
     """按「开终端的时间 + 工作目录」找这次对话对应的会话文件。"""
@@ -962,7 +995,7 @@ def codex_display_answer(text):
     return _CODEX_MEMORY_FOOTER.sub("", text).strip()
 
 
-def run_codex(pid, cwd, created_ms=0, sid="", *, exact_file=None, card_only=False):
+def run_codex(pid, cwd, created_ms=0, sid="", *, exact_file=None, card_only=False, full=False):
     records = [] if exact_file else codex_open_records(pid)
     f = exact_file or codex_file_of(pid, cwd, created_ms, sid, records)
     if not f:
@@ -1011,6 +1044,8 @@ def run_codex(pid, cwd, created_ms=0, sid="", *, exact_file=None, card_only=Fals
         p = e.get("payload") or {}
         t = p.get("type")
         ts_raw = e.get("timestamp", "")
+        if full and t == "message" and p.get("role") in ("user","assistant"):
+            check_switch_media(p.get("content"))
         if t == "message" and p.get("role") == "user":
             c = "\n".join(x.get("text", "") for x in (p.get("content") or []) if x.get("type") == "input_text")
             q, relay_from = clean_codex_user(c)
@@ -1023,7 +1058,7 @@ def run_codex(pid, cwd, created_ms=0, sid="", *, exact_file=None, card_only=Fals
             ts = to_ts(ts_raw)
             me = None
             if q:
-                me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": clip_msg(q, USER_MSG_MAX, True)}
+                me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": q if full else clip_msg(q, USER_MSG_MAX, True)}
                 if relay_from:
                     me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
             rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
@@ -1034,7 +1069,7 @@ def run_codex(pid, cwd, created_ms=0, sid="", *, exact_file=None, card_only=Fals
             a = panel.text(a, ts_raw)
             if a:
                 field = "progress" if p.get("phase") == "commentary" else "text"
-                ai.setdefault(field, []).append(clip_msg(a, AI_MSG_MAX))
+                ai.setdefault(field, []).append(a if full else clip_msg(a, AI_MSG_MAX))
             if not ai["t"]:
                 ai["t"] = hm(ts_raw)
                 t_ai = to_ts(ts_raw)
@@ -1050,27 +1085,27 @@ def run_codex(pid, cwd, created_ms=0, sid="", *, exact_file=None, card_only=Fals
                 if card and isinstance(card["id"], str) and card["id"] not in seen_questions:
                     seen_questions.add(card["id"])
                     question = card
-                    if not card_only:
+                    if not card_only and not full:
                         # 底栏只保留待答题。把紧邻提问的说明和选项留在原轮次，答完也能回看。
                         if ai.get("progress"):
                             ai["text"].append(ai["progress"].pop())
                         for item in card.get("questions", [card]):
                             options = "\n".join(f"{i}. {opt}" for i, opt in enumerate(item["options"], 1))
                             ai["text"].append(f'**拍板**　{item["title"]}\n\n{options}')
-        if len(rounds) > 80:
+        if not full and len(rounds) > 80:
             rounds = rounds[-30:]
     msgs = []
     if card_only:
         return {"question": question, "resolvedQuestion": resolved_question}
     if agents and rounds:
         rounds[-1][1]["codexAgents"] = list(agents.values())
-    for me, ai in rounds[-30:]:
+    for me, ai in (rounds if full else rounds[-30:]):
         if me:
             msgs.append(me)
         progress = ai.pop("progress", [])
         if progress and ai["text"]:
             ai["progress"] = "\n\n".join(progress)
-        elif progress:
+        elif progress and not full:
             ai["text"] = progress
         if ai["text"] or ai["tools"] or ai.get("codexAgents"):
             ai["text"] = "\n\n".join(ai["text"])
@@ -1121,7 +1156,7 @@ def find_pi_file(cwd, created_ms=0, exclude=()):
     # 有开终端时间：取开终端之后最早建的那份（同目录下更晚的是别的 Pi 对话）；没有就取最新的
     return cands[0][1] if start else cands[-1][1]
 
-def run_pi(pid, cwd, created_ms=0, sid=""):
+def run_pi(pid, cwd, created_ms=0, sid="", full=False):
     f = pi_file_of(pid, cwd, created_ms, sid)
     if not f:
         return {"stamp": "", "msgs": [], "activity": ""}
@@ -1151,6 +1186,8 @@ def run_pi(pid, cwd, created_ms=0, sid=""):
             parts = [{"type": "text", "text": content}]
         else:
             parts = content or []
+        if full and role in ("user","assistant"):
+            check_switch_media(parts)
         if role == "user":
             c = "\n".join(x.get("text", "") for x in parts if x.get("type") == "text")
             q, relay_from = clean_user(c)
@@ -1161,7 +1198,7 @@ def run_pi(pid, cwd, created_ms=0, sid=""):
             ts = to_ts(ts_raw)
             me = None
             if q:
-                me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": clip_msg(q, USER_MSG_MAX, True)}
+                me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": q if full else clip_msg(q, USER_MSG_MAX, True)}
                 if relay_from:
                     me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
             rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
@@ -1170,7 +1207,7 @@ def run_pi(pid, cwd, created_ms=0, sid=""):
             a = "\n".join(x.get("text", "") for x in parts if x.get("type") == "text").strip()
             a = panel.text(a, ts_raw)
             if a:
-                ai["text"].append(clip_msg(a, AI_MSG_MAX))
+                ai["text"].append(a if full else clip_msg(a, AI_MSG_MAX))
             for x in parts:
                 if x.get("type") == "toolCall":
                     panel.tool(x, ts_raw)
@@ -1181,10 +1218,10 @@ def run_pi(pid, cwd, created_ms=0, sid=""):
                 t_ai = to_ts(ts_raw)
                 if t_ai:
                     ai["ts"] = t_ai
-        if len(rounds) > 80:
+        if not full and len(rounds) > 80:
             rounds = rounds[-30:]
     msgs = []
-    for me, ai in rounds[-30:]:
+    for me, ai in (rounds if full else rounds[-30:]):
         if me:
             msgs.append(me)
         if ai["text"] or ai["tools"]:
@@ -1253,8 +1290,8 @@ def codebuddy_file_of(pid, cwd, created_ms=0, sid=""):
         return fs[0]
     return find_codebuddy_file(cwd, pid_start_ms(pid) or created_ms)
 
-def run_codebuddy(pid, cwd, created_ms=0, sid=""):
-    f = codebuddy_file_of(pid, cwd, created_ms, sid)
+def run_codebuddy(pid, cwd, created_ms=0, sid="", full=False):
+    f = codebuddy_file_by_id(sid) if full else codebuddy_file_of(pid, cwd, created_ms, sid)
     if not f:
         return {"stamp": "", "msgs": [], "activity": ""}
     panel = TaskPanel()
@@ -1278,6 +1315,8 @@ def run_codebuddy(pid, cwd, created_ms=0, sid=""):
             role = e.get("role")
             content = e.get("content")
             parts = [{"type": "text", "text": content}] if isinstance(content, str) else (content or [])
+            if full and role in ("user","assistant"):
+                check_switch_media(parts)
             if role == "user":
                 c = "\n".join(str(x.get("text", "")) for x in parts if isinstance(x, dict) and x.get("type") in ("input_text", "text"))
                 c = re.sub(r"<system-reminder\b[^>]*>[\s\S]*?(?:</system-reminder>|$)", "", c).strip()
@@ -1289,7 +1328,7 @@ def run_codebuddy(pid, cwd, created_ms=0, sid=""):
                 ts = to_ts(ts_raw)
                 me = None
                 if q:
-                    me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": clip_msg(q, USER_MSG_MAX, True)}
+                    me = {"who": "me", "t": hm(ts_raw), "ts": ts, "text": q if full else clip_msg(q, USER_MSG_MAX, True)}
                     if relay_from:
                         me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
                 rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
@@ -1298,7 +1337,7 @@ def run_codebuddy(pid, cwd, created_ms=0, sid=""):
                 a = "\n".join(str(x.get("text", "")) for x in parts if isinstance(x, dict) and x.get("type") in ("output_text", "text")).strip()
                 a = panel.text(a, ts_raw)
                 if a:
-                    ai["text"].append(clip_msg(a, AI_MSG_MAX))
+                    ai["text"].append(a if full else clip_msg(a, AI_MSG_MAX))
                 for x in parts:
                     if isinstance(x, dict) and x.get("type") in ("tool_use", "toolCall", "function_call"):
                         ai["tools"] += 1
@@ -1324,10 +1363,10 @@ def run_codebuddy(pid, cwd, created_ms=0, sid=""):
             ai["tools"] += 1
             panel.tool(e, ts_raw)
             last_tool = e.get("name", "") or last_tool
-        if len(rounds) > 80:
+        if not full and len(rounds) > 80:
             rounds = rounds[-30:]
     msgs = []
-    for me, ai in rounds[-30:]:
+    for me, ai in (rounds if full else rounds[-30:]):
         if me:
             msgs.append(me)
         if ai["text"] or ai["tools"]:
@@ -1447,7 +1486,7 @@ def find_doubao_session(cwd, created_ms=0, exclude=()):
     cands.sort(reverse=True)
     return cands[0][1], cands[0][2]
 
-def run_doubao(pid, cwd, created_ms=0, sid=""):
+def run_doubao(pid, cwd, created_ms=0, sid="", full=False):
     b = _doubao_bin()
     if not b:
         return {"stamp": "", "msgs": [], "activity": ""}
@@ -1477,7 +1516,7 @@ def run_doubao(pid, cwd, created_ms=0, sid=""):
             msgs.append({"who": "ai", "t": "", "ts": ts, "text": a, "tools": 0})
     import hashlib
     stamp = hashlib.md5(json.dumps(msgs, ensure_ascii=False).encode("utf-8")).hexdigest()[:16] if msgs else ""
-    out = {"stamp": stamp, "msgs": attach_media(msgs[-60:]), "activity": "", **panel.fields()}
+    out = {"stamp": stamp, "msgs": attach_media(msgs if full else msgs[-60:]), "activity": "", **panel.fields()}
     if title:
         out["title"] = title
     return out
@@ -1497,12 +1536,18 @@ def pid_start_ms(pid):
     except Exception:
         return 0
 
-def _open_files(pid, needle):
+def _open_files(pid, needle, *, strict=False):
     if not (pid and str(pid).isdigit()):
+        if strict:
+            raise ValueError("无效进程号")
         return []
     try:
         out = subprocess.check_output(["lsof", "-Fn", "-p", str(pid)], stderr=subprocess.DEVNULL, text=True, timeout=3)
+        if strict and "p"+str(pid) not in out.splitlines():
+            raise ValueError("未核实进程")
     except Exception:
+        if strict:
+            raise
         return []
     return [l[1:] for l in out.splitlines() if l.startswith("n") and needle in l]
 
@@ -1510,13 +1555,20 @@ def _codex_side(meta):
     return bool(meta.get("attached_thread")) or meta.get("thread_source") == "tui_side_chat"
 
 
-def codex_open_records(pid):
-    paths = [p for p in _open_files(pid, "/.codex/sessions/") if "rollout-" in os.path.basename(p)]
+def _codex_subagent(meta):
+    source = meta.get("source")
+    return (meta.get("thread_source") == "subagent" or source == "subagent"
+            or (isinstance(source, dict) and "subagent" in source))
+
+
+def codex_open_records(pid, *, strict=False):
+    # 发送核验要区分“根本没有打开记录”和“只打开了子代理记录”。
+    files = _open_files(pid, "/.codex/sessions/", strict=True) if strict else _open_files(pid, "/.codex/sessions/")
+    paths = [p for p in files if "rollout-" in os.path.basename(p)]
     records = []
     for path in dict.fromkeys(paths):
         meta = _codex_meta(path)
-        source = meta.get("source")
-        if (isinstance(source, dict) and "subagent" in source) or meta.get("thread_source") == "subagent":
+        if not strict and _codex_subagent(meta):
             continue
         records.append((path, meta))
     return records
@@ -1525,7 +1577,7 @@ def codex_open_records(pid):
 def codex_primary_files(pid, records=None):
     if records is None:
         records = codex_open_records(pid)
-    return [p for p, m in records if m and not _codex_side(m) and not (isinstance(m.get("source"), dict) and "subagent" in m["source"])]
+    return [p for p, m in records if m and not _codex_side(m) and not _codex_subagent(m)]
 
 
 def codex_card(pid):
@@ -1538,16 +1590,44 @@ def codex_card(pid):
     return {key: data.get(key) for key in ("question", "resolvedQuestion")}
 
 
-def codex_target(pid, include_question=False):
-    """仅进程能证明目标。旁问打开或主线不唯一时，不能把回答发过去。"""
-    records = codex_open_records(pid)
+def _idle_codex_target(pid, sid, tagged_pid):
+    """闲置时 Codex 会关闭文件。只认同一进程贴的会话号，不按目录、时间或最近修改猜。"""
+    denied = {"ready": False, "sideOpen": False, "empty": False}
+    if not UUID_RE.fullmatch(sid or "") or str(pid) != str(tagged_pid):
+        return denied
+    root = codex_sessions_root()
+    files = [p for p in glob.glob(os.path.join(root, "*", "*", "*", f"rollout-*{sid}.jsonl*"))
+             if p.endswith((f"-{sid}.jsonl", f"-{sid}.jsonl.zst"))]
+    if len(files) != 1 or not os.path.isfile(files[0]) or os.path.islink(files[0]):
+        return denied
+    if not os.path.realpath(files[0]).startswith(os.path.realpath(root) + os.sep):
+        return denied
+    meta = _codex_meta(files[0])
+    if _codex_side(meta):
+        return {**denied, "sideOpen": True}
+    if meta.get("id") != sid or _codex_subagent(meta):
+        return denied
+    return {"ready": True, "sideOpen": False, "fromLabel": True}
+
+
+def codex_target(pid, include_question=False, sid="", tagged_pid=""):
+    """普通消息仅在确认没有打开的 rollout 时允许标签核验。回答卡片仍必须命中打开的主线。"""
+    try:
+        opened = codex_open_records(pid, strict=not include_question)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None if include_question else {"ready": False, "sideOpen": False, "empty": False}
+    if not include_question and not opened and (sid or tagged_pid):
+        return _idle_codex_target(pid, sid, tagged_pid)
+    records = [(p,m) for p,m in opened if not _codex_subagent(m) or _codex_side(m)]
     primary = codex_primary_files(pid, records)
     if len(primary) != 1 or len(records) != 1:
         if include_question:
             return None
-        return {"ready": False, "sideOpen": any(_codex_side(m) for _, m in records), "empty": not records}
+        return {"ready": False, "sideOpen": any(_codex_side(m) for _, m in records), "empty": not opened}
     if include_question:
         return run_codex(pid, "", exact_file=primary[0], card_only=True).get("question")
+    if (sid or tagged_pid) and (str(pid) != str(tagged_pid) or records[0][1].get("id") != sid):
+        return {"ready": False, "sideOpen": False, "empty": False}
     return {"ready": True, "sideOpen": False}
 
 
@@ -1653,7 +1733,7 @@ def codex_file_by_id(sid):
     return max(fs, key=os.path.getmtime) if fs else ""
 
 def codex_file_of(pid, cwd, created_ms=0, sid="", records=None):
-    # Codex 开着时一直占着自己的记录文件：按进程号找最准；其次会话号；最后按目录 + 时间猜
+    # 显示记录优先看进程打开的文件，闲置时再看会话号。目录和时间推测不能用于发送核验。
     files = codex_primary_files(pid, records)
     if files:
         return files[0]
@@ -1970,7 +2050,7 @@ def run_group(members_json):
     merged = deduped
     return {"stamp": "|".join(stamps), "msgs": merged[-60:], "hostPlan": host_plan, "hostCodex": host_codex}
 
-def run_local_dsh(sid):
+def run_local_dsh(sid, full=False):
     """Use only the session explicitly labelled by this terminal, never the latest project session."""
     blank = {"stamp": "", "msgs": []}
     if not re.fullmatch(r"[0-9a-f-]{36}", sid):
@@ -2009,6 +2089,8 @@ def run_local_dsh(sid):
             d = d.get("message") or {}
         else:
             continue
+        if full:
+            check_switch_media(d.get("content"))
         body = "\n".join(b.get("text","") for b in d.get("content",[]) if isinstance(b,dict) and b.get("type") == "text")
         if who == "ai":
             body = panel.text(body, e["time"] / 1000)
@@ -2016,7 +2098,97 @@ def run_local_dsh(sid):
             continue
         ts = e["time"] / 1000
         msgs.append({"who":who, "text":body, "t":datetime.fromtimestamp(ts).strftime("%H:%M"), "ts":ts, "tools":tools})
-    return {"stamp":sid+":"+str(os.stat(file).st_mtime_ns), "msgs":msgs[-60:], **panel.fields()}
+    return {"stamp":sid+":"+str(os.stat(file).st_mtime_ns), "msgs":msgs if full else msgs[-60:], **panel.fields()}
+
+
+def switch_text(msgs, limit=50000):
+    """只交接用户原话和回答。先检查全文，再按 Unicode 字符数留首尾。"""
+    rows = []
+    relay = False
+    for msg in msgs:
+        who = msg.get("who")
+        if who == "me":
+            relay = bool(msg.get("relay"))
+        if relay or who not in ("me", "ai"):
+            continue
+        text = str(msg.get("text") or "").strip()
+        if msg.get("media") or re.search(r"直接看视频|听音频", text):
+            return {"blocked": "media"}
+        if re.search(r"token|cookie|api[\s_.-]*key|\bsk-|password|passwd|bearer\s+|密钥|密码|验证码|银行卡|身份证", text, re.I):
+            return {"blocked": "credentials"}
+        if re.search(r"[\x00-\x08\x1b]", text):
+            return {"blocked": "controls"}
+        if text:
+            rows.append({"who":who, "text":text})
+    total = sum(len(m["text"]) for m in rows)
+    if total <= limit:
+        return {"msgs":rows}
+
+    # 留开头三轮（最长占三成），余量全部给最近的对话。单条很长时也保留两端。
+    head = 0
+    questions = 0
+    for row in rows:
+        questions += row["who"] == "me"
+        if questions > 3:
+            break
+        head = min(head + len(row["text"]), limit * 3 // 10)
+    def take(items, budget, tail=False):
+        result = []
+        for row in items:
+            if budget <= 0:
+                break
+            text = row["text"][-budget:] if tail else row["text"][:budget]
+            result.append({"who":row["who"], "text":text})
+            budget -= len(text)
+        return result
+    omitted = {"who":"omitted", "text":f"中间省略 {total-limit} 字"}
+    return {"msgs":take(rows,head) + [omitted] + take(reversed(rows),limit-head,True)[::-1]}
+
+
+def switch_export(kind, sid):
+    # 不沿用聊天窗的最近 30 轮和单条折叠上限，也不按目录猜另一条会话。
+    if not (DOUBAO_SID_RE if kind=="doubao" else UUID_RE).fullmatch(sid):
+        return {"noread":True}
+    try:
+        if kind == "codex":
+            f = codex_file_by_id(sid)
+            if not f:
+                return {"noread":True}
+            data = run_codex("", "", exact_file=f, full=True)
+        elif kind in ("claude","ollama"):
+            data = (run_claude if kind=="claude" else run_local_dsh)(sid, full=True)
+        else:
+            run = {"agy":run_agy,"pi":run_pi,"codebuddy":run_codebuddy,"doubao":run_doubao}[kind]
+            data = run("", "", sid=sid, full=True)
+        if data.get("noread"):
+            return {"noread":True}
+        return switch_text(data["msgs"])
+    except SwitchMedia:
+        return {"blocked":"media"}
+
+
+def clean_switch_context(name=""):
+    """仅限本功能创建的私有文件。无指定文件时只清理超过七天的文件。"""
+    import stat, time
+    folder = os.path.join(HQ_DATA, "model-switch-handover", "context")
+    if os.path.islink(os.path.dirname(folder)) or os.path.islink(folder):
+        raise ValueError("交接目录异常")
+    if not os.path.isdir(folder):
+        return {"removed":0}
+    cutoff = time.time()-7*86400
+    removed = 0
+    for item in ([name] if name else os.listdir(folder)):
+        if not re.fullmatch(r"turns-[a-zA-Z0-9_-]+\.json", item):
+            continue
+        path = os.path.join(folder,item)
+        try:
+            info = os.lstat(path)
+            if stat.S_ISREG(info.st_mode) and (name or info.st_mtime < cutoff):
+                os.unlink(path)
+                removed += 1
+        except FileNotFoundError:
+            pass
+    return {"removed":removed}
 
 
 def main():
@@ -2038,14 +2210,18 @@ def main():
         hint = a[4] if len(a) > 4 and (UUID_RE.fullmatch(a[4] or "") or DOUBAO_SID_RE.fullmatch(a[4] or "")) else ""
         return pid, cwd, cms, argv if isinstance(argv, list) else [], hint
 
-    if mode == "terminal-panel":
+    if mode == "switch-export":
+        res = switch_export(*args[1:3])
+    elif mode == "switch-clean":
+        res = clean_switch_context(*args[1:2])
+    elif mode == "terminal-panel":
         res = terminal_panel(args[1])
     elif mode == "btw-codex":
         res = btw_codex(*args[1:4])
     elif mode == "codex-card":
         res = codex_card(args[1])
     elif mode in ("codex-question", "codex-target"):
-        res = codex_target(args[1], mode == "codex-question")
+        res = codex_target(args[1], mode == "codex-question", *args[2:4])
     elif mode == "ollama":
         res = run_local_dsh(args[-1])
     elif mode == "claude":

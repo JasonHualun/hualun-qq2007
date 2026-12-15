@@ -1,4 +1,5 @@
 import json,sys,unittest
+import shutil,subprocess,tempfile
 from unittest.mock import patch
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'mods/hualun-chat/bin'))
@@ -168,6 +169,92 @@ class CodexChat(unittest.TestCase):
                             ("示例"+footer+"下文","示例"+footer+"下文")]:
             events[2]["payload"] = msg("final_answer", body)
             self.assertEqual(result("test"), shown)
+
+class IdleCodexTarget(unittest.TestCase):
+    sid = "01234567-89ab-cdef-0123-123456789abc"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)/".codex/sessions"
+        folder = self.root/"2026/12/15"
+        folder.mkdir(parents=True)
+        self.path = folder/f"rollout-2026-12-15T12-00-00-{self.sid}.jsonl"
+        for target in (patch.object(talk,"codex_sessions_root",return_value=str(self.root)),
+                       patch.object(talk,"_codex_read",side_effect=AssertionError("不能读取会话正文")),
+                       patch.object(talk,"find_codex_file",side_effect=AssertionError("不能猜目录或时间"))):
+            target.start()
+            self.addCleanup(target.stop)
+
+    def write(self, **fields):
+        meta = {"type":"session_meta","payload":{"id":self.sid,"source":"cli",**fields}}
+        self.path.write_bytes((json.dumps(meta)+"\n").encode()+b"\xff\xfe\n")
+
+    def check(self, *opened, pid="42", sid=None):
+        files = "p42\nn/tmp/other\n"+"".join(f"n{p}\n" for p in opened)
+        with patch.object(talk.subprocess, "check_output", return_value=files):
+            return talk.codex_target("42",False,self.sid if sid is None else sid,pid)
+
+    def test_idle_unique_main_and_fresh_untagged(self):
+        self.write()
+        self.assertEqual(self.check(),{"ready":True,"sideOpen":False,"fromLabel":True})
+        self.assertTrue(self.check(sid="",pid="")["empty"])
+        with patch.object(talk, "_open_files", return_value=[]):
+            self.assertIsNone(talk.codex_target("42",True,self.sid,"42"))
+
+    def test_zstd_only_first_line(self):
+        self.write()
+        payload=self.path.read_bytes()
+        try:
+            from compression import zstd
+            compressed=zstd.compress(payload)
+        except ImportError:
+            if not shutil.which("zstd"):
+                self.skipTest("zstd unavailable")
+            compressed=subprocess.check_output(["zstd","-c"],input=payload)
+        self.path.unlink()
+        self.path.with_suffix(".jsonl.zst").write_bytes(compressed)
+        self.assertTrue(self.check()["ready"])
+
+    def test_mismatch_duplicate_missing_or_wrong_header(self):
+        self.assertFalse(self.check()["ready"])
+        self.write()
+        for labels in (dict(pid="43"),dict(pid=""),dict(sid=""),dict(sid="*")):
+            self.assertFalse(self.check(**labels)["ready"])
+            self.assertFalse(self.check(**labels)["empty"])
+        duplicate=self.path.with_suffix(".jsonl.zst")
+        duplicate.touch()
+        self.assertFalse(self.check()["ready"])
+        duplicate.unlink()
+        self.write(id="other")
+        self.assertFalse(self.check()["ready"])
+        for bad in ("bad",json.dumps({"type":"response_item","payload":{"id":self.sid}})):
+            self.path.write_text(bad)
+            self.assertFalse(self.check()["ready"])
+
+    def test_attached_side_subagent_and_live_conflicts(self):
+        for fields in (dict(thread_source="tui_side_chat"),dict(attached_thread=True),
+                       dict(source={"subagent":{}}),dict(thread_source="subagent")):
+            self.write(**fields)
+            self.assertFalse(self.check()["ready"])
+        self.write()
+        other=self.path.with_name("rollout-other.jsonl")
+        for fields in ({"thread_source":"tui_side_chat"},{"source":{"subagent":{}}},{"id":"other"}):
+            other.write_text(json.dumps(dict(type="session_meta",payload=fields)))
+            result=self.check(other)
+            self.assertFalse(result["ready"])
+            self.assertFalse(result["empty"])
+            if "source" not in fields:
+                self.assertFalse(self.check(self.path,other)["ready"])
+        self.assertTrue(self.check(self.path)["ready"])
+
+    def test_failed_lsof_is_not_a_verified_empty_list(self):
+        self.write()
+        for result in ({"side_effect":OSError()},{"return_value":"p43\n"},{"return_value":""}):
+            with patch.object(talk.subprocess,"check_output",**result):
+                r=talk.codex_target("42",False,self.sid,"42")
+                self.assertFalse(r["ready"] or r["empty"])
+
 
 if __name__=='__main__':
     unittest.main()

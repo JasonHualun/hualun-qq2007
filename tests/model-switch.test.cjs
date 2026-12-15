@@ -22,34 +22,25 @@ test("Bot keeps its preference and destination uses its own options",()=>{
  for(const id of ["f_health_01","f_inbox_01","demo"])assert.equal(ctx.switchedFriend({...f,id,private:true},cfg).model,"codex");
  assert.throws(()=>ctx.switchedFriend({...f,requiresMedia:true},cfg));
 });
-test("native model switching keeps the terminal and transfers the last turn only",async()=>{
- const sent=[],archive=[],warn=[];
- const shell={address:"t9",state:"live",pid:9,foreground:{name:"zsh"},labels:{"qq.bot":"demo","revive.agent":"claude","revive.session":"fake"}};
- let started=false;
- const env={...ctx,switchRoutes:()=>routes,switchSource:x=>x,SHELLS:["zsh"],TALK:()=>"/fake",notify:x=>warn.push(x),run:()=>{},
-   cliKindOf:()=> "codex",sendWhenReady:async(_,addr,text)=>{sent.push({addr,text});return true},
-   exec:async(cmd,args)=>{
-     if(cmd==="python3")return {stdout:JSON.stringify({msgs:[{who:"me",text:"old"},{who:"me",text:"杏"},{who:"ai",text:"第4页"}]})};
-     if(args[0]==="get")return {code:0,stdout:JSON.stringify(started?{...shell,status:"idle",foreground:{argv:["codex"]}}:shell)};
-     if(args[0]==="send"){assert.equal(args[1],"t9");assert(!args[2].includes("杏"));started=true}
-     return {code:0};
-   }};
- const instance=vm.runInNewContext(part("const archiveKey =","function mergeArchive")+part("const CLI_KINDS =","// 启动前先把人设")+
-   'new (class { '+part("  async switchWake","  wake(z, cx)")+' })()', {...env,home:()=>"/mock",dread:async()=>JSON.stringify({friends:[{id:"demo"}]})});
- const z={address:"t9",agent:"claude",session:"fake"};
- Object.assign(instance,{modelsCfg:cfg,archiveReady:true,archive:x=>archive.push(x),confirmSaved:async()=>{},saveSleep:()=>{},sleeping:[z]});
- const cx={timer:{after:(_,f)=>f()},notify:()=>{}};
- await instance.switchWake(z,"codex",cx);
- assert.deepEqual(warn,[]);
- assert.equal(archive.length,1);assert.equal(sent.length,1);assert.equal(sent[0].addr,"t9");
- assert(sent[0].text.includes("第4页")&&!sent[0].text.includes("old"));
- await instance.switchWake({...z,readOnly:true},"codex",cx);
- assert.equal(sent.length,1);assert.equal(warn.length,1);
+test("原地接班只发文件路径，正文和旧启动参数不进入命令",async()=>{
+ const {a,state,events,cx,warnings}=restart();
+ state.msgs=[{who:"me",text:"old"},{who:"me",text:"杏"},{who:"ai",text:"第4页"}];
+ await a.reviveLost();
+ const z=a.sleeping[0];
+ await a.wake(z,cx);await state.pending;
+ assert.deepEqual(warnings,[]);
+ assert.equal(a.archived.length,1);
+ const sent=events.filter(e=>e[0]==="prompt");
+ assert.equal(sent.length,1);assert.equal(sent[0][1],"t7");
+ assert(!JSON.stringify(events).includes("杏"));assert.match(sent[0][2],/turns-test.json/);
+ assert(state.context.includes("第4页")&&!state.context.includes("old"));
+ await a.switchWake({...z,readOnly:true},"codex",cx);
+ assert.equal(events.filter(e=>e[0]==="prompt").length,1);assert.equal(warnings.length,1);
 });
 
 function restart(){
  const session="01234567-89ab-cdef-0123-123456789abc",events=[],runs=[],warnings=[];
- const shell={address:"t7",pid:42,state:"live",cwd:"/project",foreground:{name:"zsh",cwd:"/project"},
+ const shell={address:"t7",created_ms:100,pid:42,state:"live",cwd:"/project",foreground:{name:"zsh",cwd:"/project"},
    labels:{"qq.bot":"demo","herdr.tab":"old","qq.agent":"agy","qq.session":session,"qq.at":Date.now()-60000}};
  const state={terms:[shell],route:{gemini:"codex"},answer:"第4页",disk:[]};
  const cx={notify(){},timer:{after:(ms,f)=>{if(ms===500)f()}},spawn:f=>{state.pending=f(cx)}};
@@ -58,7 +49,12 @@ function restart(){
    switchRoutes:()=>state.route,switchSource:k=>k==="agy"?"gemini":k,notify:w=>warnings.push(w),
    dread:async()=>state.badRoster?"bad":JSON.stringify(a.friendsData),
    run:(action,args)=>{runs.push([action,args]);if(state.failTab)throw Error("tab failed")},
-   sendWhenReady:async(_,addr,text)=>{events.push(["prompt",addr,text]);return true},
+   checking:()=>false,readTextFile:async()=>state.context,writeTextFile:async(_,text)=>{state.context=text},
+   sendWhenReady:async(_,addr,text,who,guard)=>{
+     if(state.defer) return false;
+     assert(guard.matches(shell));await guard.before(shell);
+     events.push(["prompt",addr,text]);return !state.unknown;
+   },
    exec:async(cmd,args)=>{
      if(cmd==="ps")return {stdout:"00:02"};
      if(cmd==="/bin/ps"){
@@ -67,26 +63,37 @@ function restart(){
        return state.ps;
      }
      if(cmd==="/bin/sh")return {code:0};
+     if(cmd==="/bin/chmod")return {code:0};
+     if(cmd==="python3"&&args[0]==="-c")return {code:0,stdout:"turns-test.json"};
      if(cmd==="python3"){state.read=true;return {stdout:JSON.stringify({msgs:state.msgs||[{who:"me",text:"读到哪"},{who:"ai",text:state.answer}]})}}
      assert.equal(cmd,"hc");
      events.push([...args]);
+     if(args[0]==="read")return {code:0,stdout:state.screen || ""};
      if(args[0]==="get"){
        if(state.error)return {code:1,stderr:JSON.stringify({error:{kind:state.error}})};
        return {code:0,stdout:JSON.stringify(shell)};
      }
-     if(args[0]==="send" && args.at(-1)==="/exit"){
+     if(args[0]==="label")for(const op of args.slice(2)){
+       const [key,value]=op.split("=");if(value)shell.labels[key]=value;else delete shell.labels[key];
+     }
+     if(args[0]==="send" && ["/exit","/quit"].includes(args.at(-1))){
        if(state.refuse)return {code:1};
        shell.foreground={name:"zsh",cwd:"/project"};shell.status=null;
        state.afterExit?.();
-     }else if(args[0]==="send"){shell.foreground={name:"codex",argv:["codex"]};shell.status="idle"}
+     }else if(args[0]==="send"){
+       if(args.at(-1).includes("--resume"))shell.foreground={name:"agy",pid:53,argv:["agy","--resume",session]};
+       else shell.foreground={name:"codex",pid:52,argv:["codex"]};
+       shell.status="idle";state.onStart?.();
+     }
      return {code:0};
    }};
  const a=vm.runInNewContext(part("const archiveKey =","function mergeArchive")+part("const CLI_KINDS =","// 启动前先把人设")+
-   part("function tabNameOf","// The sidebar")+"new (class {"+part("  rememberBotTab(","  // 检测新对话")+part("  sleepLost(k,","  async confirmSaved")+
+   part("async function claudeUpdatePrompt","// 每次重试前重新核对终端")+part("function tabNameOf","// The sidebar")+"new (class {"+part("  rememberBotTab(","  // 检测新对话")+part("  sleepLost(k,","  async confirmSaved")+
    part("  async switchWake","  // 休眠对话的最后一来一回")+"})()",env);
  Object.assign(a,{friendsData:{friends:[{id:"demo",name:"演示"}]},cx0:cx,bornAt:Date.now(),modelsCfg:cfg,sleepReady:true,sleeping:[],archiveReady:true,archived:[],
-   saveSleep(){state.disk=JSON.parse(JSON.stringify(this.sleeping))},archive(z){this.archived.push(z)},
-   async confirmSaved(key){events.push([key]);if(state.failSave===key)throw Error("save failed")},
+   saveSleep(){state.disk=JSON.parse(JSON.stringify(this.sleeping))},archive(z){this.archived.unshift(z);this.saveArchive();return z},
+   inRecycle:()=>false,saveArchive(){state.archive=JSON.parse(JSON.stringify(this.archived))},
+   async confirmSaved(key,path,addr,id,h){if(!h || (h.phase==="pending" && !events.some(e=>e[0]==="archive")))events.push([key]);if(state.failSave===key)throw Error("save failed")},
    expectNew(){},archiveWaking:()=>false});
  return {a,state,shell,events,runs,warnings,cx};
 }
@@ -117,7 +124,7 @@ test("重启遇暂停模型只休眠，点开后才交接，旧标记也能恢�
    assert.deepEqual(events.filter(e=>e[0]!=="get").map(e=>e[0]),["sleep","archive","label","send","prompt"]);
    assert(!events.flat().some(x=>x.startsWith("qq.resumed=")));
    assert.match(events.find(e=>e[0]==="send")[2],/codex/);
-   assert.match(events.at(-1)[2],/第4页/);
+   assert.match(state.context,/第4页/);
    assert.equal(state.disk.length,0);assert.equal(a.archived.length,1);
  }
 });
@@ -152,7 +159,7 @@ test("私密岗位与无 Bot ID 对话均可点击交接，允许路径和普通
    if(reason==="closed"){state.terms=[];state.error="not_found"}
    await a.wake(a.sleeping[0],cx);await state.pending;
    assert.deepEqual(warnings,[],reason);assert.equal(state.disk.length,0);
-   const task=reason==="closed"?runs[0][1].task:events.find(e=>e[0]==="prompt")[2];
+   const task=state.context;
    assert(task.includes("~/example.txt") && task.includes("/Users/example/demo.txt"),reason);
  }
 });
@@ -190,7 +197,7 @@ test("暂停后交接失败可点休眠重试，原窗口不存在时在原项�
    assert.equal(runs.length,1);
    const [[action,tab]]=runs;
    assert.equal(action,"tab.new");assert.equal(tab.space,"space");assert.equal(tab.name,"演示");
-   assert.equal(tab.folder,"/project");assert.equal(tab.argv[0],"codex");assert.match(tab.task,/第4页/);
+   assert.equal(tab.folder,"/project");assert.equal(tab.argv[2],"codex");assert.match(tab.argv[1],/^HUALUN_HANDOFF=/);assert.match(state.context,/第4页/);
    assert(!events.some(e=>["label","send","prompt"].includes(e[0])));
    assert.equal(state.disk.length,0);assert.equal(a.archived[0].session,z.session);
  }
@@ -412,7 +419,7 @@ test("超过两分钟点击先查原前台进程，仍在或无法核实时不�
    state.ps={code:1,stdout:"",stderr:""};
    await Promise.all([a.wake(z,cx),a.wake(z,cx)]);await state.pending;
    assert.equal(runs.length,1);assert.equal(runs[0][0],"tab.new");
-   assert.equal(runs[0][1].argv[0],mode==="resume"?"agy":"codex");
+   assert.equal(runs[0][1].argv[mode==="resume"?0:2],mode==="resume"?"agy":"codex");
    assert.equal(state.disk.length,0);
    assert(!events.some(e=>["send","prompt","label"].includes(e[0])));
  }
@@ -431,7 +438,7 @@ test("旧地址已复用时点开只建新标签，不向旧窗口发送",async(
    assert.equal(z.exitCheckPid,undefined);
    await a.wake(z,cx);await state.pending;
    assert.equal(runs.length,1,reason);assert.equal(runs[0][0],"tab.new");
-   assert.match(runs[0][1].task,/第4页/);
+   assert.match(state.context,/第4页/);
    assert(!events.some(e=>["label","send","prompt"].includes(e[0])));
    assert.equal(state.disk.length,0);
  }
@@ -529,7 +536,7 @@ test("报错的置顶父窗口、当前聊天和登录阻塞原地自动接班�
    const prompts=events.filter(e=>e[0]==="prompt");
    assert.equal(prompts.length,1);assert.equal(prompts[0][1],"t7");
    if(mode==="parent"){
-     assert.match(prompts[0][2],/还剩两页.*尚未答复/);
+     assert.match(state.context,/还剩两页[\s\S]*尚未答复/);
      assert.equal(a.archived[0].pinned,true);
    }
  }
@@ -556,7 +563,7 @@ test("不在侧栏主列表的子对话和群成员只在原地址切，保留�
    const start=events.filter(e=>e[0]==="send").at(-1);
    assert.equal(start[1],"t7");
    assert.equal(start[2].includes("'--sandbox' 'read-only' '--ask-for-approval' 'never'"),["read","sandbox"].includes(mode));
-   assert.match(events.find(e=>e[0]==="prompt")[2],/t5/);
+   assert.match(state.context,/t5/);
  }
 });
 test("无底层 shell、只读目标不支持、原地址失效或权限变化时不冒名重开",async()=>{
@@ -625,4 +632,187 @@ test("管家先发布路由，交接失败只提醒一次，不影响暂停和�
    assert.match(notes[0].body,op==="pause"?/定时任务清点失败/:/未确认/);
    assert(!JSON.stringify(notes).includes("SECRET"));
  }
+});
+
+test("私有文件保留最近五轮，长轮截短，检查范围覆盖较早轮次与截断部分", async()=>{
+ const {a,state}=restart();
+ state.msgs=Array.from({length:7},(_,i)=>[{who:"me",text:"问题"+i},{who:"ai",text:"回答"+i}]).flat();
+ const z={agent:"agy",session:"fixture"};
+ const turns=JSON.parse(await a.switchContext(z)).最近对话;
+ assert.equal(turns.length,5);assert.equal(turns[0].提问,"问题2");assert.equal(turns[4].答复,"回答6");
+ state.msgs[4].media=[{}];await assert.rejects(a.switchContext(z),/附件/);delete state.msgs[4].media;
+ state.msgs[4].text="凭据密码";await assert.rejects(a.switchContext(z),/凭据/);
+ state.msgs[4].text="问题2";
+ state.msgs.at(-1).text="首"+"长".repeat(15000)+"尾";
+ const long=JSON.parse(await a.switchContext(z)).最近对话.at(-1).答复;
+ assert(long.length<12100 && long.startsWith("首") && long.endsWith("尾"));
+ state.msgs.at(-1).text="长".repeat(7500)+"Bearer "+"长".repeat(7500);
+ await assert.rejects(a.switchContext(z),/凭据/);
+});
+test("交接文件真实权限为 0600，正文不经过任何子进程参数",async t=>{
+ const home=fs.mkdtempSync(path.join(require("node:os").tmpdir(),"handoff-perm-"));
+ t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+ const text="测试正文";
+ const a=vm.runInNewContext("new (class {"+part("  async saveSwitchContext(","  async persistSwitch(")+"})()",{
+   DATA:home,exec:async(cmd,args)=>{
+     assert(!args.join(" ").includes(text));
+     return {code:0,stdout:execFileSync(cmd,args,{encoding:"utf8"})};
+   },writeTextFile:async(f,s)=>fs.writeFileSync(f,s),readTextFile:async f=>fs.readFileSync(f,"utf8")
+ });
+ const file=await a.saveSwitchContext(text),p=path.join(home,"model-switch-handover/context",file);
+ assert.equal(fs.statSync(p).mode&0o777,0o600);
+ assert.equal(fs.statSync(path.dirname(p)).mode&0o777,0o700);
+ assert.equal(fs.readFileSync(p,"utf8"),text);
+});
+test("启动前已存待送，模拟重载接着送；收据须命中同一交接文件",async()=>{
+ const {a,state,shell,events,cx}=restart();
+ await a.reviveLost();
+ let saved;
+ state.onStart=()=>{saved=structuredClone(state.archive)};
+ state.defer=true;
+ await a.wake(a.sleeping[0],cx);await state.pending;
+ assert.equal(saved[0].handoff.phase,"pending");assert(!JSON.stringify(saved).includes("第4页"));
+ a.archived=saved;state.defer=false;
+ a.continueHandoffs(cx);await state.pending;
+ assert.equal(events.filter(e=>e[0]==="prompt").length,1);
+ assert.equal(state.archive[0].handoff.phase,"checking");
+ shell.labels["qq.agent"]="codex";shell.labels["qq.session"]="01234567-89ab-cdef-0123-000000001111";
+ state.msgs=[{who:"me",text:"其他输入"}];
+ a.continueHandoffs(cx);await state.pending;
+ assert.equal(state.archive[0].handoff.phase,"checking");
+ state.msgs=[{who:"me",text:events.find(e=>e[0]==="prompt")[2]}];
+ a.continueHandoffs(cx);await state.pending;
+ assert.equal(state.archive[0].handoff.phase,"sent");
+ assert.equal(events.filter(e=>e[0]==="prompt").length,1);
+});
+test("发送结果不明重载后不盲发，显式确认才重试；地址被复用时不重试",async()=>{
+ for(const reused of [false,true]){
+   const {a,state,shell,events,cx}=restart();
+   state.unknown=true;await a.reviveLost();await a.wake(a.sleeping[0],cx);await state.pending;
+   a.archived=structuredClone(state.archive);const z=a.archived[0];
+   assert.equal(z.handoff.phase,"sending");
+   if(reused)shell.pid++;
+   a.continueHandoffs(cx);await state.pending;
+   a.switchAction(z,"retry",cx);await state.pending;
+   assert.equal(events.filter(e=>e[0]==="prompt").length,1);
+   state.unknown=false;
+   a.switchAction(z,"retry",cx);await state.pending;
+   assert.equal(events.filter(e=>e[0]==="prompt").length,reused?1:2);
+ }
+});
+function legacySwitch(){
+ const fixture=restart(),{a,state,shell}=fixture;
+ const z={address:shell.address,session:shell.labels["qq.session"],agent:"agy",botId:"demo",cwd:"/project",
+   created:100,shellPid:42,interrupted:true,link:"[null,null,null,null,null]",flags:["--model","demo"]};
+ a.archived=[z];state.route={};
+ shell.argv=["zsh","agy"];shell.labels={"qq.bot":"demo","revive.agent":"claude","revive.session":"01234567-89ab-cdef-0123-000000001111"};
+ shell.foreground={name:"claude-real",pid:70,argv:["/mock/claude-real"],cwd:"/project"};
+ shell.status={state:"idle",app:"claude-code",msg:"✔ Update installed · Restart to update"};shell.turn=0;
+ state.msgs=[];
+ state.terms.push(...Array.from({length:4},(_,i)=>({address:"tchild"+i,parent:shell.address,state:"live",argv:["agy"]})));
+ return {...fixture,z};
+}
+test("旧版中断父窗空白或少量文字一次退回 Gemini，四个子窗口不动",async()=>{
+ for(const small of [false,true]){
+   const {a,state,shell,cx,events,runs,warnings,z}=legacySwitch();
+   if(small){shell.turn=1;state.msgs=[{who:"me",text:"你好"},{who:"ai",text:"已收到"}]}
+   assert.equal(a.switchRecord("t7"),z);
+   a.switchAction(z,"back",cx);await state.pending;
+   assert.equal(warnings.at(-1).title,"已退回原模型");
+   const sends=events.filter(e=>e[0]==="send");
+   assert.equal(sends.length,2);assert.equal(sends[0].at(-1),"/exit");
+   assert(sends.every(e=>e.at(-2)==="t7"));assert.match(sends[1].at(-1),/'agy'.*'--resume'/);
+   assert(sends[1].at(-1).includes(z.session));assert.equal(runs.length,0);
+   assert.equal(z.handoff.phase,"returned");assert(!a.switchRecord("t7"));
+   assert.equal(a.archived[0].agent,"claude");
+ }
+});
+test("有内容先确认，工作中、地址复用、同号已运行、退出未核实均不启动原模型",async()=>{
+ for(const mode of ["confirm","working","reused","duplicate","exit","changed"]){
+   const {a,state,shell,cx,events,z}=legacySwitch();
+   state.msgs=[{who:"me",text:"数据".repeat(200)}];shell.turn=7;
+   if(mode==="working")shell.status.state="working";
+   if(mode==="reused")shell.created_ms++;
+   if(mode==="duplicate")state.terms.push({state:"live",address:"tOther",labels:{"qq.agent":"agy","qq.session":z.session}});
+   if(mode==="exit")state.refuse=true;
+   a.switchAction(z,"back",cx);await state.pending;
+   assert(!events.some(e=>e[0]==="send"),mode);
+   if(mode==="changed")shell.turn++;
+   a.switchAction(z,"back",cx);await state.pending;
+   assert.equal(events.some(e=>e[0]==="send"&&e.at(-1).includes("--resume")),mode==="confirm",mode);
+ }
+});
+test("重启后的同一标签与交接标记可续送，标记或 Bot 变化时拒绝",async()=>{
+ for(const reason of ["ok","marker","bot","tab"]){
+   const {a,state,shell,cx,events}=restart();
+   await a.reviveLost();state.defer=true;
+   let saved;
+   state.onStart=()=>{saved=structuredClone(state.archive)};
+   await a.wake(a.sleeping[0],cx);await state.pending;
+   a.archived=saved;shell.pid++;state.defer=false;
+   if(reason==="marker")delete shell.labels["qq.handoff"];
+   if(reason==="bot")shell.labels["qq.bot"]="other";
+   if(reason==="tab")shell.labels["herdr.tab"]="new";
+   a.continueHandoffs(cx);await state.pending;
+   assert.equal(events.filter(e=>e[0]==="prompt").length,reason==="ok"?1:0,reason);
+ }
+});
+test("新标签按唯一交接标记找回，不向同名窗口误发",async()=>{
+ const {a,state,shell,cx,events,runs}=restart();
+ await a.reviveLost();state.terms=[];state.error="not_found";
+ await a.wake(a.sleeping[0],cx);await state.pending;
+ const argv=runs[0][1].argv;
+ Object.assign(shell,{address:"t8",argv,foreground:{name:"codex",argv:["codex"],pid:53},status:"idle"});
+ shell.labels={"qq.bot":"demo"};state.error="";
+ state.terms=[shell,{...shell,address:"t10"}];a.continueHandoffs(cx);await state.pending;
+ assert(!events.some(e=>e[0]==="prompt"));
+ state.terms.pop();a.continueHandoffs(cx);await state.pending;
+ assert.equal(events.find(e=>e[0]==="prompt")[1],"t8");
+ assert.equal(a.archived[0].handoff.addr,"t8");
+});
+test("旧窗口更新横幅可以退回，出现授权问题则保留接班模型",async()=>{
+ for(const confirm of [false,true]){
+   const {a,state,shell,z,cx,events}=legacySwitch();
+   shell.status.state="blocked";
+   state.screen="❯ \n✔ Update installed · Restart to update"+(confirm?"\nDo you allow?":"");
+   a.switchAction(z,"back",cx);await state.pending;
+   assert.equal(events.some(e=>e[0]==="send"&&e.at(-1).includes("--resume")),!confirm);
+ }
+});
+test("侧栏展示退回和未送达重试，确认送达后隐藏重试",()=>{
+ const labels=[],clicks={},calls=[];
+ const el=()=>new Proxy({}, {get:(o,k)=>function(...args){
+   if(k==="id")o.id=args[0];if(k==="on_click")clicks[o.id]=args[0];
+   if(k==="child"&&typeof args[0]==="string")labels.push(args[0]);
+   if(k==="when"&&args[0])args[1](this);
+   return this;
+ }});
+ const inst=vm.runInNewContext("new (class {"+part("  switchBar(z,t)","  wake(z, cx)")+"})()",{
+   h_flex:el,div:el,skc:x=>x,switchRoutes:()=>({}),switchSource:k=>k,archiveKey:z=>z.session});
+ inst.switchAction=(_,act)=>calls.push(act);
+ const z={agent:"agy",session:"demo",address:"t7",handoff:{file:"turns-test.json",addr:"t7",phase:"unknown"}};
+ inst.switchBar(z,{});assert(labels.includes("已恢复 · 退回原模型"));assert(labels.includes("交接未确认 · 重试"));
+ for(const action of ["retry","back"])clicks["switch-"+action+"-t7"](null,{stop_propagation(){}});
+ assert.deepEqual(calls,["retry","back"]);
+ labels.length=0;z.handoff.phase="sent";inst.switchBar(z,{});assert.deepEqual(labels,["已恢复 · 退回原模型"]);
+});
+test("新标签延迟出现，手动重试只恢复身份绑定，不另开第二个窗口",async()=>{
+ const {a,state,shell,cx,events,runs}=restart();
+ await a.reviveLost();state.terms=[];state.error="not_found";
+ await a.wake(a.sleeping[0],cx);await state.pending;
+ const z=a.archived[0];z.handoff.started=1;
+ a.continueHandoffs(cx);await state.pending;
+ assert.equal(z.handoff.phase,"retry");
+ a.switchAction(z,"retry",cx);await state.pending;
+ Object.assign(shell,{address:"t8",argv:runs[0][1].argv,foreground:{name:"codex",argv:["codex"],pid:53},status:"idle",labels:{}});
+ state.error="";state.terms=[shell];a.continueHandoffs(cx);await state.pending;
+ assert.equal(shell.labels["qq.bot"],"demo");
+ assert.equal(runs.length,1);assert.equal(events.find(e=>e[0]==="prompt")[1],"t8");
+});
+test("归档里的老会话号不能冒充新一轮待送记录",async()=>{
+ const saved={address:"t1",session:"id",handoff:{phase:"sent",file:"old.json"}};
+ const a=vm.runInNewContext("new (class {"+part("  async confirmSaved(","  async switchWake")+"})()",{
+   archiveText:async()=>JSON.stringify([saved])});
+ await assert.rejects(a.confirmSaved("archive","mock","t1","id",{phase:"pending",file:"new.json"}),/未确认/);
+ await a.confirmSaved("archive","mock","t1","id",saved.handoff);
 });

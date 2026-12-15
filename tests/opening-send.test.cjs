@@ -94,3 +94,21 @@ test("新单聊 Codex 启动带一次开场，接回不重复，Gemini 保留队
      ["codex","--no-daemon","--model","test","-c",'model_reasoning_effort="medium"',"resume","demo"]);
  }
 });
+test("Claude 更新横幅不挡交接，仍拦截审批、忙碌、未知进程和空 shell",async()=>{
+ for(const mode of ["idle","banner","approval","busy","shell","other","no prompt"]){
+   const sends=[];
+   const g={state:"live",address:"t1",status:{state:mode==="idle"?"idle":mode==="busy"?"working":"blocked"},
+     foreground:{name:mode==="shell"?"zsh":"claude-real"}};
+   const send=vm.runInNewContext(code+"\nsendWhenReady",{
+     notify(){},exec:async(_,args)=>{
+       if(args[0]==="get")return {code:0,stdout:JSON.stringify(g)};
+       if(args[0]==="read")return {code:0,stdout:(mode==="no prompt"?"":"❯ \n")+"✔ Update installed · Restart to update"+(mode==="approval"?"\nAllow? Enter to confirm":"")};
+       sends.push(args);return {code:0};
+     }
+   });
+   const hook={target:"claude",matches:()=>mode!=="other",before:async()=>{}};
+   await send({timer:{after:(_,cb)=>cb()}},"t1","FILE","",hook);
+   assert.equal(sends.length,["idle","banner"].includes(mode)?1:0,mode);
+   if(sends.length)assert.equal(sends[0].includes("--force"),mode==="banner");
+ }
+});

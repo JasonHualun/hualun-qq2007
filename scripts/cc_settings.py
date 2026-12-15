@@ -4,7 +4,7 @@
 - statusLine：设成 herdr-statusline（底部额度栏、上下文占比、今日花费的数据来源）。
   你已经有自己的 statusLine 就不覆盖，只打印怎么把两个合起来。
 - hooks：SessionStart / SessionEnd 加 herdr-session-label（聊天窗读 Claude 聊天记录、休眠、归档要靠它）。
-  已经装了 Revive 插件（hooks 里有 revive.mjs）就不加，Revive 会贴同样的标签。
+  已有标准 Revive 钩子时，只为原命令加前台进程核验，不再接第二套标签写入。
 
 - env.CLAUDE_CODE_PLUGIN_DIRS：用 --plugin-dir 时加上自带的 plan-progress 插件目录（已有这一项就用 : 接在后面）。
   已经接过别的 plan-progress（这一项里已有 …/plan-progress，或 enabledPlugins 里有 plan-progress@…）就不加。
@@ -41,12 +41,20 @@ def save(path, data):
     os.replace(tmp, path)
 
 
-def hook_cmds(d):
+def hook_actions(d):
     for ev, groups in (d.get("hooks") or {}).items():
         for g in groups if isinstance(groups, list) else []:
             for h in (g.get("hooks") or []) if isinstance(g, dict) else []:
                 if isinstance(h, dict):
-                    yield ev, str(h.get("command") or "")
+                    yield ev, h
+
+
+def standard_revive(command):
+    # Revive 原版的可移植路径和本机绝对路径。自定义脚本、管道、额外参数不改。
+    suffix = "/.config/herdr-app/mods/revive/revive.mjs"
+    paths = ['"$HOME' + suffix + '"', "'" + os.path.expanduser("~") + suffix + "'"]
+    return any(command == "node " + path + " hook" + option
+               for path in paths for option in ("", " --agent claude"))
 
 
 def install(sp, rp, status_cmd, hook_cmd, agy=False, plugin_dir=None):
@@ -92,12 +100,21 @@ def install(sp, rp, status_cmd, hook_cmd, agy=False, plugin_dir=None):
         print("      input=$(cat); printf '%s' \"$input\" | ~/.local/bin/herdr-statusline --quiet")
         print("    然后照常用 \"$input\" 往下走（详见 docs/INSTALL.md「底部额度栏」）。")
 
-    cmds = list(hook_cmds(d))
+    actions = list(hook_actions(d))
+    cmds = [(ev, str(h.get("command") or "")) for ev, h in actions]
     if agy or hook_cmd == "-":
         pass
     elif any("revive.mjs" in c for _ev, c in cmds):
-        rec.pop("hooks", None)
-        print("  会话钩子：你装了 Revive 插件，它会给终端贴会话号，不用再加")
+        for ev, h in actions:
+            cmd = h.get("command")
+            if (ev in ("SessionStart", "SessionEnd") and h.get("type") == "command"
+                    and "herdr-session-label.cmd" not in hook_cmd and standard_revive(cmd)):
+                wrapped = f"if {hook_cmd} --check-owner; then {cmd}; fi"
+                rec.setdefault("revive_guards", {})[wrapped] = cmd
+                h["command"] = wrapped
+                changed = True
+        print("  会话钩子：保留 Revive 写标签，已加前台进程核验" if rec.get("revive_guards")
+              else "  会话钩子：保留已有 Revive 命令，未改自定义配置")
     else:
         hooks = d.setdefault("hooks", {})
         if not isinstance(hooks, dict):
@@ -158,6 +175,12 @@ def uninstall(sp, rp):
             print(f"⚠️  {sp} 不是合法的 JSON，没撤回状态栏和会话钩子（记录留着，修好后再卸一次）。", file=sys.stderr)
             sys.exit(1)
         if isinstance(d, dict):
+            guards = rec.get("revive_guards", {})
+            if guards:
+                for ev, h in hook_actions(d):
+                    cmd = h.get("command")
+                    if ev in ("SessionStart", "SessionEnd") and isinstance(cmd, str) and cmd in guards:
+                        h["command"] = guards[cmd]
             sl = d.get("statusLine")
             if rec.get("statusline") and isinstance(sl, dict) and sl.get("command") == rec["statusline"]:
                 d.pop("statusLine")

@@ -1374,7 +1374,7 @@ if [ "$USES_CC" = 1 ]; then
   say ""
   say "== 接上 Claude Code / Gemini =="
   WANT_HOOKS=0; WANT_PLUGIN=0; WANT_RC=0
-  a="$(ask "要把 Agent 接上 Herdr QQ 吗？底部额度栏、上下文占比、聊天窗读 Claude 聊天记录、休眠接着聊要用；会在 Claude Code（${CC_DIR}/settings.json）里加状态栏命令和两个会话钩子，在 agy 的设置里加状态栏命令。你已有的状态栏不覆盖，卸载时撤回。[Y/n]" y)"
+  a="$(ask "要把 Agent 接上 Herdr QQ 吗？底部额度栏、上下文占比、聊天窗读 Claude 聊天记录、休眠接着聊要用。会在 Claude Code（${CC_DIR}/settings.json）里加状态栏命令和两个会话钩子，已有标准 Revive 钩子时给原命令加前台进程核验。在 agy 的设置里加状态栏命令。已有的状态栏不覆盖，卸载时撤回。[Y/n]" y)"
   case "$a" in y|Y|yes) WANT_HOOKS=1 ;; *) say "  跳过。底部额度栏没有 Claude 的数据，聊天窗看不到 Claude 的聊天记录（终端视图照常）。之后想接就重新运行本脚本。" ;; esac
   if [ "$HAS_CLAUDE" = 1 ] && [ -d "$PLUGIN_SRC" ]; then
     if { [ -e "$PLUGIN_DST" ] || [ -L "$PLUGIN_DST" ]; } && ! grep -Fxq -- "$PLUGIN_DST" "$MANIFEST" 2>/dev/null; then

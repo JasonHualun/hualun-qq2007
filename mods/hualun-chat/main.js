@@ -2,7 +2,7 @@
 // 和终端是同一个对话：对话框右上角「对话 | 终端」切换（layout 里 main-stack 栈的 chat / main）。
 // 同时支持 Claude（~/.claude/projects/*/<会话号>.jsonl）与 Antigravity（~/.gemini/antigravity-cli/brain/<会话号>/.../transcript.jsonl）。
 import * as win from "./windows.js";
-const { isWin, readWindowsTranscript, winClaudeSession } = win;
+const { isWin, readWindowsTranscript, claudeSessionForPid } = win;
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { exec, home, focused, panes, spaces, terminals, run, notify, shared, setShared, readTextFile, openOverlay, closeOverlay } from "herdr";
@@ -693,7 +693,8 @@ export default class Chat extends View {
           const cms = String(g.created_ms ?? 0);
           r = await readTranscript(script, "doubao", pid, cwd, cms, ...sessArgs("doubao"));
         } else {
-          const sid = g.labels?.["revive.session"] || await winClaudeSession(g);
+          const label = g.labels?.["revive.session"];
+          const sid = label || await claudeSessionForPid(g);
           if (myReq !== this.reqId) return;
           if (!sid && !isWin() && (isOllamaOf(app, g) || (g.status?.app && !asleepOf(g)))) {
             const fallback = await readTranscript(script, "terminal-panel", addr);
@@ -709,6 +710,12 @@ export default class Chat extends View {
           if (!sid) { this.setTaskPanel(addr, null); this.agentLabel = nextLabel; this.title = nextTitle; this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "还没有可读取的会话记录。点「聊天记录 / 终端」看看 Claude 是否在等你登录或确认信任目录。"; this.publishFiles(addr, []); return; }
           const readClaude = (id) => readTranscript(script, "claude", id);
           r = await readClaude(sid);
+          // talk.py 只有找不到文件时才返回空 stamp。已有的空会话也有时间戳，不串到别的记录。
+          if (label && r.code === 0 && JSON.parse(r.stdout || "{}").stamp === "") {
+            const live = await claudeSessionForPid(g);
+            if (myReq !== this.reqId) return;
+            if (live && live !== label) r = await readClaude(live);
+          }
           // 复制老记录开的对话（--resume 老会话 --fork-session）：发第一句之前新记录文件还没写出来，先显示老的那份
           const argv = g.argv ?? [];
           const ri = argv.indexOf("--resume");

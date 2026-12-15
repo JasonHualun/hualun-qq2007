@@ -3,7 +3,7 @@
 
 Herdr QQ 的聊天窗（读聊天记录）、休眠后点一下接着聊、归档，都要靠终端上的这几个标签认出对话：
     revive.agent=claude  revive.session=<会话号>  revive.cwd=<文件夹>  revive.flags=<要带上的启动参数>
-标签名和 Revive 插件一样：装了 Revive 的，安装脚本不接本钩子（Revive 会贴同样的标签，还能开机自动接回）。
+已有 Revive 时只用 --check-owner 核对进程，由原插件贴标签。
 
 规矩（照 Revive 的做法）：
 - 不在 Herdr 终端里（没有 HC_TERMINAL_ID）、claude -p 这种一问一答的、或者是别的程序顺手调起来的 claude，都不贴。
@@ -44,45 +44,51 @@ def core_up():
 def hc(*args):
     # 不把 Claude Code 自己的环境变量带给 hc（万一它要起 core，core 会把它们传给以后所有终端）
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC_"))}
-    r = subprocess.run([HC, *args], capture_output=True, text=True, timeout=8, env=env)
+    r = subprocess.run([HC, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8, env=env)
     return r.stdout if r.returncode == 0 else None
 
 
-def ps_table():
-    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5).stdout
-    table = {}
-    for line in out.splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-            table[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) > 2 else "")
-    return table
+def process(pid):
+    # 只查调用链的父进程号和程序名，不取整机的命令参数。
+    out = subprocess.check_output(["ps", "-p", str(pid), "-o", "ppid=", "-o", "comm="],
+                                  stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, timeout=2)
+    parent, name = out.strip().split(None, 1)
+    return int(parent), os.path.basename(name).lstrip("-")
 
 
-def is_claude(cmd):
-    # 原生安装的是 claude 程序；npm 装的是 node …/@anthropic-ai/claude-code/cli.js
-    words = cmd.split()[:2]
-    return any(os.path.basename(w) == "claude" or "claude-code/cli" in w for w in words)
+def interactive(argv):
+    if not argv:
+        return False
+    exe = os.path.basename(argv[0])
+    native = exe in ("claude", "claude-real")
+    npm = exe in ("node", "nodejs") and len(argv) > 1 and argv[1].endswith("/claude-code/cli.js")
+    return (native or npm) and not any(w.split("=", 1)[0] in ("-p", "--print") for w in argv[1:])
 
 
-def owned_by(target):
-    """钩子是不是终端前台那个 claude 发的：从本进程往上找，先碰到 claude，再一路到前台进程，中间不能隔着别的 claude。"""
-    table = ps_table()
-    pid, seen_agent, left_agent = os.getppid(), False, False
-    for _ in range(64):
-        if pid <= 1 or pid not in table:
-            return False
-        ppid, cmd = table[pid]
-        agent = is_claude(cmd)
-        if agent and left_agent:
-            return False
-        if agent:
-            seen_agent = True
-        elif seen_agent:
-            left_agent = True
+def owner():
+    """前台 Claude 必须直接启动钩子（允许执行钩子命令的 shell），不能只是某个祖先进程。"""
+    addr = os.environ.get("HC_TERMINAL_ID")
+    if not addr or not core_up():
+        return None
+    term = json.loads(hc("get", addr, "--json") or "{}")
+    fg = term.get("foreground") or {}
+    target = fg.get("pid")
+    if (term.get("address") != addr or term.get("state") != "live" or not target
+            or not interactive(fg.get("argv"))):
+        return None
+    pid = os.getppid()
+    for _ in range(8):
         if pid == target:
-            return seen_agent
-        pid = ppid
-    return False
+            # 子进程即使临时占了前台，也不能替启动它的 Claude 写标签。
+            if target != term.get("pid") and (interactive(term.get("argv")) or process(target)[0] != term.get("pid")):
+                return None
+            return term
+        if pid <= 1:
+            return None
+        pid, name = process(pid)
+        if name not in ("sh", "bash", "zsh", "dash", "fish", "env"):
+            return None
+    return None
 
 
 def carried(argv):
@@ -112,29 +118,19 @@ def main():
     event = str(p.get("hook_event_name") or "")
     if not t or not re.fullmatch(r"[A-Za-z0-9-]{1,80}", sid) or event not in ("SessionStart", "SessionEnd"):
         return
-    if not core_up():
+    term = owner()
+    if not term:
         return
-    raw = hc("get", t, "--json")
-    if not raw:
-        return
-    term = json.loads(raw)
-    fg = term.get("foreground") or {}
-    target = fg.get("pid") or term.get("pid")
-    if not target or not owned_by(int(target)):
-        return
+    fg = term["foreground"]
     labels = term.get("labels") or {}
 
     if event == "SessionStart":
-        argv = fg.get("argv") or term.get("argv") or []
-        if not any(is_claude(str(w)) for w in argv[:2]):
-            argv = ["claude"]
-        if any(str(w) in ("-p", "--print") for w in argv):
-            return
+        argv = fg["argv"]
         at = labels.get("revive.at") if labels.get("revive.session") == sid else None
         vals = {
             "agent": "claude",
             "session": sid,
-            "cwd": p.get("cwd") or fg.get("cwd") or term.get("cwd") or "",
+            "cwd": fg.get("cwd") or p.get("cwd") or term.get("cwd") or "",
             "flags": json.dumps(carried(argv), ensure_ascii=False),
             "at": at or str(int(time.time() * 1000)),
             "failed": "",
@@ -155,6 +151,12 @@ def main():
 
 
 if __name__ == "__main__":
+    # 供安装器在原 Revive 命令前作条件判断。不能消耗后面钩子需要的标准输入。
+    if sys.argv[1:] == ["--check-owner"]:
+        try:
+            sys.exit(0 if owner() else 1)
+        except Exception:
+            sys.exit(1)
     try:
         main()
     except Exception:

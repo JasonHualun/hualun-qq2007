@@ -8,20 +8,26 @@ export async function readWindowsTranscript(script, args) {
   return result && result.code !== 9009 ? result : exec("py", ["-3", ...argv]);
 }
 
-// Windows 的 SessionStart 钩子有时没贴 revive.session。只认当前前台 Claude
-// 自己登记的 PID + 工作目录，不按「最近一份记录」猜（同目录可同时开多个好友）。
-export async function winClaudeSession(g) {
+// 两个平台共用 Claude 的进程登记。标签缺失或指向不存在的文件时，不能按目录里最新的记录猜。
+export async function claudeSessionForPid(g) {
   const fg = g.foreground;
-  if (!isWin() || !/^claude(?:\.exe)?$/i.test(fg?.name || "") || !Number.isSafeInteger(fg.pid) || fg.pid <= 0) return "";
-  const norm = (p) => String(p || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  if (!Number.isSafeInteger(fg?.pid) || fg.pid <= 0) return "";
+  const binary = String(fg.argv?.[0] || "").split(/[\\/]/).pop();
+  if (![fg.name, binary].some(s => /^claude(?:-real)?(?:\.exe)?$/i.test(s || "")) &&
+      !/[/\\]claude-code[/\\]cli\.js$/.test(fg.argv?.[1] || "")) return "";
+  const win = isWin();
+  const norm = p => (win ? String(p || "").replace(/\\/g, "/").toLowerCase() : String(p || "")).replace(/\/+$/, "");
   const cwd = norm(fg.cwd || g.cwd);
+  const matches = new Set();
   for (const dir of [".claude", ".claude-deepseek"]) {
     try {
       const meta = JSON.parse(await readTextFile(`${home()}/${dir}/sessions/${fg.pid}.json`));
-      if (meta.pid === fg.pid && cwd && norm(meta.cwd) === cwd && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(meta.sessionId)) return meta.sessionId;
+      if (meta.startedAt > 1e12 && meta.startedAt < g.created_ms) continue;
+      if (meta.pid === fg.pid && cwd && norm(meta.cwd) === cwd && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(meta.sessionId))
+        matches.add(meta.sessionId);
     } catch {}
   }
-  return "";
+  return matches.size === 1 ? [...matches][0] : "";
 }
 
 const psQuote = (s) => `'${String(s).replace(/['\u2018-\u201b]/g, "'$&")}'`;

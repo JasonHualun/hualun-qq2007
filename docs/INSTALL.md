@@ -227,7 +227,7 @@ QQ 布局最底下一条是额度栏（插件 `hualun-quota`）：Claude 订阅 
   # 下面照常用 "$input"，比如 printf '%s' "$input" | jq ...
   ```
 - **会话钩子 `herdr-session-label`**：聊天窗读 Claude 的聊天记录、休眠后点一下接着聊、归档，都要先知道这个终端里跑的是哪个 Claude 会话。安装脚本在 `~/.claude/settings.json` 的 `hooks` 里加 `SessionStart`、`SessionEnd` 两个钩子，Claude Code 开始或结束一个会话时，它把会话号、文件夹和要带上的启动参数贴到 Herdr 终端的标签上（`revive.session` 等）。不接的话，聊天窗看不到 Claude 的聊天记录（终端视图照常），也不能休眠接着聊。
-  - 已经装了 Herdr 的 **Revive** 插件（`hooks` 里有 `revive.mjs`）就不加：Revive 贴的是同样的标签，重启后自动接回也由它做。
+  - 在 macOS 上，已有 **Revive** 标准钩子时，同意接入后，安装器用 `herdr-session-label --check-owner` 检查调用者，再运行原命令。只有终端前台的交互式 Claude 能改标签，嵌套调用和 `claude -p` 会跳过。重启接回仍由 Revive 负责。自定义命令保持原样，卸载时只还原安装器加过且未被改写的命令。
 - **DeepSeek（deepseek-code）**：它用单独的配置目录 `~/.claude-deepseek`，安装脚本对那里的 `settings.json` 做同样的接法。
 - **撤回**：卸载时只撤安装脚本加的那几项；撤完和安装前一样，就把安装前的原文件逐字放回（安装前的那份抄在 `数据文件夹/.herdr-qq-cc-settings.json.orig`，权限 600，卸载后删掉）。
 - **不想接 / 以后再接**：安装时选 n；想接了重新运行 `./install.sh`。手动接的话，照上面把 `statusLine.command` 设成 `"$HOME/.local/bin/herdr-statusline"`，`hooks.SessionStart` 和 `hooks.SessionEnd` 各加一个 `{"type": "command", "command": "\"$HOME/.local/bin/herdr-session-label\"", "timeout": 10}`。

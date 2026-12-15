@@ -105,9 +105,11 @@ def update(root, args):
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(f.name, root/"model-switch.json")
-            # 在同一次加锁中记下恢复前的接班模型。面板发布路由后再执行慢操作。
+            # 面板发布路由后才执行交接。刚恢复又暂停时，上一轮的清理可能尚未执行。
             if op == "pause" or previous:
                 handover = ["handover", op, src, routes.get(src, previous)]
+                if op == "pause" and not previous:
+                    handover.append("--fresh")
         except Exception:
             for call,addr,previous in reversed(undo):
                 try:call("label",addr,*previous)
@@ -140,10 +142,13 @@ def main(args):
     root = data_dir()
     if args[:1] == ["handover"]:
         import runpy
+        fresh = args[1:2] == ["pause"] and args[-1] == "--fresh"
+        if fresh:
+            args = args[:-1]
         if len(args)!=4 or args[1] not in ("pause","resume") or any(k not in BINS for k in args[2:]) or args[2]==args[3]:
             raise ValueError("交接参数有误")
         handover = runpy.run_path(str(Path(__file__).resolve().with_name("herdr_model_handover.py")))["handover"]
-        print(json.dumps(handover(root, *args[1:], read_routes), ensure_ascii=False))
+        print(json.dumps(handover(root, *args[1:], read_routes, fresh=fresh), ensure_ascii=False))
         return
     if args[:1] == ["resolve"] and len(args) == 2:
         print(routed(root, args[1]))

@@ -60,8 +60,9 @@ class Handover(unittest.TestCase):
         elif tool=="herdr-new-chat":
             if self.failure=="open":
                 return SimpleNamespace(returncode=1,stdout='{"ok":false,"error":"SECRET"}')
-            self.live[self.addr]="codex"
-            out = dict(ok=True,address=self.addr,tab_id="tab",provider="codex",prompt_sent=self.failure!="prompt")
+            provider = args[args.index("--model")+1]
+            self.live[self.addr]=provider
+            out = dict(ok=True,address=self.addr,tab_id="tab",provider=provider,prompt_sent=self.failure!="prompt")
         elif tool=="hc" and args[0]=="get":
             if self.failure=="get":
                 raise OSError()
@@ -79,7 +80,7 @@ class Handover(unittest.TestCase):
         args = [op,"gemini"]+([dst] if op=="pause" else [])
         state = self.update(self.data,args)
         self.assertEqual(self.read(self.data),{"gemini":dst} if op=="pause" else {})
-        return self.job(self.data,*state["handover"][1:],self.read)
+        return self.job(self.data,*state["handover"][1:4],self.read,fresh="--fresh" in state["handover"])
 
     def starts(self):
         return [c for c in self.calls if c[0]=="herdr-new-chat"]
@@ -109,7 +110,7 @@ class Handover(unittest.TestCase):
         for value in (str(self.file),"长期改动","同意","不读其他 Agent","原值","程序没有覆盖"):
             self.assertIn(value,launch[-1])
 
-    def test_repeat_preserves_ledger_and_resume_reuses_live_agent(self):
+    def test_repeat_reuses_agent_but_resume_uses_original_model(self):
         self.assertTrue(self.switch()["ok"])
         with self.file.open("a") as f:
             f.write("人工记录：原值 abc\n")
@@ -117,23 +118,35 @@ class Handover(unittest.TestCase):
         self.assertTrue(self.switch(dst="claude")["ok"])
         self.assertIn("人工记录",self.file.read_text())
         self.assertIn("`t3`",self.file.read_text())
-        self.assertTrue(self.switch("resume")["ok"])
         self.assertEqual(len(self.starts()),1)
-        self.assertEqual(len(self.sends()),2)
+        self.assertEqual(len(self.sends()),1)
         self.assertEqual(self.sends()[0][2:-1],("--if","idle","t9"))
-        self.assertIn("已恢复",self.sends()[1][-1])
-        self.assertIn("逐项改回原样",self.sends()[1][-1])
         self.assertEqual(self.calls[-2][:3],("hc","get","t9"))
+        self.calls.clear()
+        self.addr="t10"
+        self.assertTrue(self.switch("resume")["ok"])
+        launch, = self.calls  # 不查询、发送或关闭旧接班窗口
+        self.assertEqual(launch[:-1],("herdr-new-chat","--project","项目总控","--model","gemini","--title","还原·gemini","--prompt"))
+        for text in (str(self.file),"逐项改回原样","只还原有记录","长期改动（含还原）","明确同意","不读其他 Agent"):
+            self.assertIn(text,launch[-1])
+        self.assertEqual(self.live["t9"],"codex")
+        self.assertFalse(self.file.with_suffix(".json").exists())
+        self.assertIn("人工记录",self.file.read_text())
         self.assertNotIn("handover",self.update(self.data,["resume","gemini"]))
         self.assertNotIn("handover",self.update(self.data,["status"]))
+        self.addr="t11"
+        self.assertTrue(self.switch()["ok"])
+        self.assertEqual(self.starts()[-1][4:7],("codex","--title","接班·gemini"))
+        self.assertEqual(json.loads(self.file.with_suffix(".json").read_text())["address"],"t11")
+        self.assertFalse(self.sends())
 
-    def test_restore_reopens_with_previous_target(self):
+    def test_restore_uses_original_model_if_substitute_closed(self):
         self.assertTrue(self.switch()["ok"])
         del self.live["t9"]
         self.addr="t10"
         self.assertTrue(self.switch("resume")["ok"])
         self.assertEqual(len(self.starts()),2)
-        self.assertEqual(self.starts()[-1][4],"codex")
+        self.assertEqual(self.starts()[-1][4],"gemini")
         self.assertIn("已恢复",self.starts()[-1][-1])
         self.assertFalse(self.sends())
 
@@ -141,7 +154,7 @@ class Handover(unittest.TestCase):
         self.switch()
         self.live["t9"]="zsh"
         self.addr="t10"
-        self.assertTrue(self.switch("resume")["ok"])
+        self.assertTrue(self.switch()["ok"])
         self.assertFalse(self.sends())
         self.assertEqual(len(self.starts()),2)
 
@@ -160,9 +173,29 @@ class Handover(unittest.TestCase):
         self.assertIn("未能核实",self.file.read_text())
         self.assertEqual(len(self.starts()),1)
         self.failure="send"
-        self.assertIn("未重发",self.switch("resume")["warning"])
+        self.assertIn("未重发",self.switch()["warning"])
         self.assertEqual(len(self.sends()),1)
-        self.assertEqual(self.read(self.data),{})
+        self.assertEqual(self.read(self.data),{"gemini":"codex"})
+
+    def test_restore_failure_still_retires_old_address_and_keeps_route_restored(self):
+        for i,failure in enumerate(("open","prompt","missing")):
+            with self.subTest(failure=failure):
+                self.failure=""
+                self.addr=f"t{20+i}"
+                self.assertTrue(self.switch()["ok"])
+                self.calls.clear()
+                self.failure=failure
+                if failure=="missing":
+                    self.file.unlink()
+                self.addr=f"t{30+i}"
+                result=self.switch("resume")
+                self.assertFalse(result["ok"])
+                self.assertIn("还原",result["warning"])
+                self.assertNotIn("SECRET",str(result))
+                self.assertEqual(self.read(self.data),{})
+                self.assertFalse(self.file.with_suffix(".json").exists())
+                self.assertEqual(len(self.calls),0 if failure=="missing" else 1)
+                self.assertFalse(self.sends())
 
     def test_open_failure_and_ambiguous_identity(self):
         self.failure="open"
@@ -180,6 +213,16 @@ class Handover(unittest.TestCase):
         self.assertTrue(self.job(self.data,"pause","gemini","codex",self.read)["stale"])
         self.assertFalse(self.calls)
 
+    def test_repause_before_restore_worker_runs_does_not_reuse_previous_address(self):
+        self.assertTrue(self.switch()["ok"])
+        pending = self.update(self.data,["resume","gemini"])["handover"]
+        self.addr="t10"
+        self.assertTrue(self.switch()["ok"])
+        self.assertTrue(self.job(self.data,*pending[1:],self.read)["stale"])
+        self.assertEqual(len(self.starts()),2)
+        self.assertFalse(self.sends())
+        self.assertEqual(json.loads(self.file.with_suffix(".json").read_text())["address"],"t10")
+
     def test_schedule_extraction(self):
         refs=self.job.__globals__["BG"]["model_refs"]
         self.assertEqual(refs("sh /path/agy --foo && codex exec"),["codex","gemini"])
@@ -196,7 +239,12 @@ class Handover(unittest.TestCase):
         for name, script in {
             "codex":"exit 99",
             "herdr-bg":"""echo '{"schedules":[]}'""",
-            "herdr-new-chat":"""touch "$HOME/opened"
+            "herdr-new-chat":"""if test "$4" = gemini && test "$6" = 还原·gemini; then
+  echo "$8" > "$HOME/restored"
+  echo '{"ok":true,"prompt_sent":true,"address":"t10","provider":"gemini","tab_id":"restore"}'
+  exit 0
+fi
+touch "$HOME/opened"
 echo '{"ok":true,"prompt_sent":true,"address":"t9","provider":"codex","tab_id":"tab"}'""",
             "hc":"""case "$1" in
 ls) if test -f "$HOME/opened"; then
@@ -217,7 +265,8 @@ esac""",
             result = cli(*args)
             self.assertTrue(cli(*result["handover"])["ok"])
         self.assertIn("已恢复",self.file.read_text())
-        self.assertIn("逐项改回原样",(self.home/"sent").read_text())
+        self.assertIn("逐项改回原样",(self.home/"restored").read_text())
+        self.assertFalse((self.home/"sent").exists())
 
 
 if __name__=="__main__":

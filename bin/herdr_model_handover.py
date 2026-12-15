@@ -157,6 +157,17 @@ def identity(addr, provider, tab):
     return dict(address=addr, provider=provider, tab=tab, created=t["created_ms"], pid=fg["pid"]), current
 
 
+def start_restore(src, message):
+    # 恢复时接班模型可能已耗尽额度。还原窗口独立启动，不登记为下次暂停的接班人。
+    result = call("herdr-new-chat","--project","项目总控","--model",src,
+                  "--title","还原·"+src,"--prompt",message,timeout=65)
+    reply = json.loads(result.stdout)
+    if (result.returncode or not reply.get("ok") or reply.get("provider")!=src
+            or not ADDRESS.fullmatch(reply.get("address","")) or not reply.get("prompt_sent")):
+        return "还原窗口或首条消息未确认，请核对项目总控"
+    return ""
+
+
 def deliver(state, live, dst, src, message):
     if state.exists():
         saved = json.loads(state.read_text())
@@ -197,7 +208,7 @@ def deliver(state, live, dst, src, message):
     return ""
 
 
-def handover(root, op, src, dst, read_routes):
+def handover(root, op, src, dst, read_routes, *, fresh=False):
     errors = []
     folder = root/"model-switch-handover"
     path = folder/(src+".md")
@@ -213,19 +224,23 @@ def handover(root, op, src, dst, read_routes):
             fcntl.flock(lock,fcntl.LOCK_EX)
             if read_routes(root).get(src)!=expected:
                 return {"ok":True,"stale":True}
-            try:
-                rows = query("hc","ls","--json")["terminals"]
-                live = {t["address"]:t for t in rows if t["state"]=="live" and ADDRESS.fullmatch(t["address"])}
-            except Exception:
-                live = None
+            # 只清本轮保存的身份，不操作旧窗口。还原失败或上轮清理尚未执行都不能复用旧地址。
+            if op=="resume" or fresh:
+                step = "清除旧接班人地址"
+                state.unlink(missing_ok=True)
             stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
             if op=="pause":
                 step = "清点"
+                try:
+                    rows = query("hc","ls","--json")["terminals"]
+                    live = {t["address"]:t for t in rows if t["state"]=="live" and ADDRESS.fullmatch(t["address"])}
+                except Exception:
+                    live = None
                 body = inventory(root,src,live,errors)
                 entry = f"{src} 暂停 → {dst}\n\n{body}\n\n### 变更与还原记录"
-            elif not path.is_file():
-                return {"ok":False,"warning":"交接文件不存在，无法核对还原清单"}
             else:
+                if not path.is_file():
+                    return {"ok":False,"warning":"交接文件不存在，无法核对还原清单"}
                 entry = f"{src} 已恢复，待核对本次暂停期间的改动"
             if read_routes(root).get(src)!=expected:
                 return {"ok":True,"stale":True}
@@ -233,8 +248,13 @@ def handover(root, op, src, dst, read_routes):
             # 只追加，保留接班人此前记下的原值、授权和还原记录。
             with open(path,"a",encoding="utf-8",opener=lambda p,flags:os.open(p,flags|os.O_NOFOLLOW,0o600)) as f:
                 f.write(f"\n## {stamp} 北京时间 · {entry}\n\n")
-            step = "核实或通知接班人" if state.exists() else "开启接班人"
-            warning = deliver(state,live,dst,src,prompt(path,op,src))
+            message = prompt(path,op,src)
+            if op=="resume":
+                step = "开启还原对话"
+                warning = start_restore(src,message)
+            else:
+                step = "核实或通知接班人" if state.exists() else "开启接班人"
+                warning = deliver(state,live,dst,src,message)
             if warning:
                 errors.append(warning)
     except Exception:

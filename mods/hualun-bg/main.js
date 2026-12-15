@@ -212,7 +212,8 @@ export default class HualunBg extends View {
         const report = JSON.parse(r.stdout);
         if (r.code !== 0 || (!report.ok && !report.warning)) throw Error();
         if (report.stale) return;
-        notify(report.warning ? {title,body:report.warning,level:"warning"} : {title,body:"已通知接班人"});
+        notify(report.warning ? {title,body:report.warning,level:"warning"} :
+          {title,body:args[0] === "resume" ? "已由原模型开启还原对话" : "已通知接班人"});
       } catch {
         notify({title,body:"交接结果未确认，请核对接班窗口",level:"warning"});
       }

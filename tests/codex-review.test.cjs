@@ -70,35 +70,117 @@ test("默认档位不可用时按型号回退",()=>{
 
 function fixture() {
   const sends=[],tasks=[],memory=new Map();
-  const env={state:"done",side:false,checks:[]};
+  const env={state:"done",side:false,checks:[],store:{},history:[],term:{address:"one",state:"live",created_ms:7}};
   const storage={getItem:k=>memory.get(k),setItem:(k,v)=>memory.set(k,v),removeItem:k=>memory.delete(k)};
   const exec=async(cmd,args)=>{
     if(cmd==="python3"){
       env.checks.push(args.slice(1));env.onCheck?.();
       return {code:0,stdout:JSON.stringify(env.result || {ready:!env.side,sideOpen:env.side})};
     }
-    if(args[0]==="get")return {code:0,stdout:JSON.stringify({address:args[1],state:"live",turn:env.turn,
-      labels:env.labels,status:{app:"codex",state:env.state},foreground:{pid:42}})};
+    if(args[0]==="get")return {code:0,stdout:JSON.stringify({...env.term,address:args[1],turn:env.turn,
+      labels:env.labels,status:env.shell?null:{app:env.app||"codex",state:env.state},foreground:env.shell?{name:"zsh",pid:9}:{pid:42,name:env.app||"codex"}})};
     assert.equal(args[0],"send");sends.push(args.at(-1));return {code:0};
   };
-  const Chat=Function("exec","sessionStorage",cut("const normMsg =", "// 48 个")+ `
-    const isWin=()=>false,home=()=>"",shared=()=>null,nowHM=()=>"test",asleepOf=()=>false,isFalseAgyBlocked=()=>false,
-      stateOf=g=>g.status.state,busyOf=()=>false,retryable=()=>false,erroredOf=()=>false,hcErr=x=>x,notify=()=>{};
+  const Chat=Function("exec","sessionStorage","env",cut("const normMsg =", "// 48 个")+ `
+    const isWin=()=>false,home=()=>"",shared=k=>env.store[k],setShared=(k,v)=>env.store[k]=v,
+      terminals=()=>[env.term],nowHM=()=>"test",notify=()=>{},
+      readTranscript=async()=>({code:0,stdout:JSON.stringify({msgs:env.history,sideOpen:false})});
+    ${cut("const bgOnly =", "// 先 hc get 确认在干活")}
     return class Chat {
       constructor(){
         this.cache=new Map();this.addr=this.shown="one";this.working=true;this.isCodex=true;this.msgs=[];this.pics=[];
+        this.reqId=0;this.draftAddr=this.addr;
         ${cut("    this.pendingByAddr = new Map", "    this.compactingByAddr =")}
       }
-      pinBottom(){} load(){}
+      pinBottom(){} target(){return this.addr} botNameOf(){} syncCodexQuestion(){}
+      isNearBottom(){return true} publishFiles(){} autoOpenDoc(){}
+      ${method(chat,"  load(cx, force)")}
       ${cut("  saveCodexOutbox()","  restoreToInput(")}
       ${method(chat,"  pauseCodexQueue(")}
       ${cut("  expireStaleQueued(", "  recallSent(")}
       ${cut("  snapshotBase(addr", "  compact(cx, focus")}
       ${method(chat,"  send(cx, raw)")}
-    }`)(exec,storage);
+    }`)(exec,storage,env);
   const cx={notify(){},spawn:f=>tasks.push(f(cx)),timer:{after(){}}};
   return {Chat,env,sends,cx,settle:async()=>{while(tasks.length) await Promise.all(tasks.splice(0));}};
 }
+
+test("唤醒时不向 shell 或未确认的 Codex 发消息，切走后自动逐条发",async()=>{
+  const {Chat,cx,settle,sends,env}=fixture(),c=new Chat();
+  env.store["hualun.waking"]={one:{at:1,agent:"codex",session:"old",created:7}};
+  c.asleep=true;c.working=false;c.codexTarget={addr:"one",pid:9};
+  c.send(cx,"甲");c.send(cx,"乙");
+  const q=c.pendingByAddr.get("one");
+  assert.deepEqual(q.map(p=>[p.status,p.codexPid]),[["waiting",null],["waiting",null]]);
+  env.shell=true;c.pollWakes(cx);c.flushWaiting(cx,"one");await settle();
+  assert.equal(sends.length,0);assert.equal(env.checks.length,0);
+  c.shown="two";env.shell=false;env.result={ready:false,empty:true};env.turn=0;
+  c.pollWakes(cx);c.pollWakes(cx);c.flushWaitingBg(cx);await settle();
+  assert.equal(env.checks.length,1);assert.equal(q[0].status,"waiting");assert.equal(sends.length,0);
+  env.result={ready:true};env.labels={"qq.session":"other"};
+  c.pollWakes(cx);await settle();assert.equal(sends.length,0);
+  env.labels={"qq.session":"old","qq.pid":"42","qq.agent":"codex"};
+  c.pollWakes(cx);await settle();
+  assert.equal(env.store["hualun.waking"],null);assert.deepEqual(sends,["甲"]);
+  assert.equal(q[0].codexPid,42);
+  c.reconcilePending("one",[{who:"me",text:"甲"}]);c.flushWaitingBg(cx);await settle();
+  assert.deepEqual(sends,["甲","乙"]);
+});
+
+test("前台唤醒先读回历史，同文旧消息不能提前放行第二条",async()=>{
+  const {Chat,cx,settle,sends,env}=fixture(),c=new Chat();
+  env.store["hualun.waking"]={one:{at:1,agent:"codex",session:"old",created:7}};
+  env.history=[{who:"me",t:"10:00",text:"继续"}];
+  c.asleep=true;
+  c.send(cx,"继续");c.send(cx,"下一步");c.pollWakes(cx);await settle();
+  assert.deepEqual(sends,["继续"]);
+  c.load(cx,true);await settle();assert.deepEqual(sends,["继续"]);
+  env.history.push({who:"me",t:"10:03",text:"继续"});
+  c.load(cx,true);await settle();assert.deepEqual(sends,["继续","下一步"]);
+});
+
+test("非 Codex 唤醒等待前台可用，不误用旧 PID，不放行忙碌或待拍板的对话",async()=>{
+  const {Chat,cx,settle,sends,env}=fixture(),c=new Chat();
+  env.store["hualun.waking"]={one:{at:1,agent:"claude",created:7}};
+  env.app="claude-code";c.working=false;c.asleep=true;c.send(cx,"继续");
+  for(const st of ["working","blocked"]){
+    env.state=st;c.pollWakes(cx);await settle();assert.equal(sends.length,0);
+  }
+  env.state="idle";c.pollWakes(cx);await settle();
+  assert.equal(c.asleep,false);assert.equal(c.isCodex,false);
+  assert.deepEqual(sends,["继续"]);assert.equal(env.checks.length,0);
+});
+
+test("慢核验不清掉新一轮唤醒，地址复用时不投递旧消息",async()=>{
+  const {Chat,cx,settle,sends,env}=fixture(),c=new Chat();
+  env.store["hualun.waking"]={one:{at:1,agent:"codex",created:7}};
+  env.onCheck=()=>env.store["hualun.waking"].one.at++;
+  c.send(cx,"旧消息");c.pollWakes(cx);await settle();
+  assert.equal(env.store["hualun.waking"].one.at,2);
+  env.term.created_ms++;c.pollWakes(cx);await settle();
+  assert.equal(c.pendingByAddr.get("one")[0].status,"failed");assert.deepEqual(sends,[]);
+});
+
+test("侧栏与聊天窗按已过秒数显示，30 秒后点击打开对应终端",()=>{
+  for(const [src,name] of [[agents,"wakeRow"],[chat,"wakeBanner"]]){
+    const clicks=[],labels=[];
+    let click;
+    const el=new Proxy({}, {get:(_,key)=>(arg,fn)=>{
+      if(key==="child")labels.push(arg);
+      if(key==="when" && arg)fn(el);
+      if(key==="on_click")click=arg;
+      return el;
+    }});
+    const ui=Function("div","v_flex","Date","run","return ({"+method(src,"  "+name+"(")+","+method(agents,"  peek(")+"})")(
+      ()=>el,()=>el,{now:()=>31000},(...args)=>clicks.push(args));
+    for(const seconds of [0,1,29,30,45]){
+      ui[name]("one",{at:31000-seconds*1000},false);
+      if(seconds<30)assert(labels.at(-1).includes("已等 "+seconds+" 秒"));
+      else assert.match(labels.at(-1),/卡住/);
+    }
+    click();assert.deepEqual(clicks,[["terminal.peek",{terminal:"one"}]]);
+  }
+});
 
 test("无 PID 时仍能暂停、重载；长消息不误消，未确认时禁止后发先至",async()=>{
   const {Chat,cx,settle,sends}=fixture();

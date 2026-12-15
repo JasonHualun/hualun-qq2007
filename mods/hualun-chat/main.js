@@ -120,7 +120,8 @@ const busyOf = (g) => String(g?.status?.state ?? g?.status ?? "").toLowerCase() 
 const bgCount = (g) => Number(/(\d+)\s+shells? still running/i.exec(String(g?.status?.msg ?? ""))?.[1] ?? 1);
 const stateOf = (g) => String(g?.status?.state ?? g?.status ?? "").toLowerCase();
 // 对方前台退回成裸 shell（休眠 /exit 了、或 AI 退出了）：这时再 hc send 会把字打进 zsh 当命令执行。
-const asleepOf = (g) => ["zsh", "bash", "fish", "sh"].includes(String(g?.foreground?.name ?? "").toLowerCase()) && g?.status == null;
+const shellOf = (g) => ["zsh", "bash", "fish", "sh"].includes(String(g?.foreground?.name ?? "").toLowerCase());
+const asleepOf = (g) => shellOf(g) && g?.status == null;
 // 报错后停回输入框、发消息就等于重试的两种情况，统一放行并带 --force：
 // 1. Claude 报订阅/扣费错：Herdr 标 blocked（kind=auth），但它没弹卡片；不带 --force 会被 hc 拦下。
 // 2. 任何 CLI 自报 error（Gemini 撞配额「Individual quota reached」、执行出错等）：前台还是它自己、停在输入框（2026-12 实测 agy 1.5.21）。
@@ -301,6 +302,7 @@ const parseBtwAgy = (screen, q) => {
 };
 const normMsg = (s) => String(s || "").replace(/\r\n/g, "\n").trim();
 const codexItem = (item) => Boolean(item.codexPid || item.isCodexTarget);
+const wakeOf = addr => shared("hualun.waking")?.[addr];
 const meSig = (m) => `${m?.t || ""}\u0000${normMsg(m?.text)}`;
 const findNewStart = (realMe, baseMeCount, baseTail) => {
   if (!baseTail || !baseTail.length) return 0;
@@ -417,6 +419,7 @@ export default class Chat extends View {
     clean();
     cx.timer.every(6 * 3600e3, () => clean());
     this.load(cx, true);
+    cx.timer.every(1000, (cx) => this.pollWakes(cx));
     cx.timer.every(3000, (cx) => { this.load(cx); this.flushWaitingBg(cx); });
   }
 
@@ -585,6 +588,7 @@ export default class Chat extends View {
         const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
         const st = String(g.status?.state ?? g.status ?? "").toLowerCase() || noOscState(addr);
         this.working = busyOf(g) || noOscState(addr) === "working";
+        this.asleep = asleepOf(g);
         this.bgNote = bgOnly(g) ? `这一轮已经停下等你了，后台还挂着 ${bgCount(g)} 个任务（计时、渲染之类），消息可以直接发；想看它在跑什么，点右下「聊天记录 / 终端」。` : "";
         const isAgy = /antigravity|agy|gemini/.test(app) || (g.argv ?? []).some((x) => x === "agy");
         const isCodex = /codex/.test(app) || (g.argv ?? []).some((x) => x === "codex");
@@ -701,7 +705,6 @@ export default class Chat extends View {
           if (prev[addr] !== data.title) setShared("hualun.chatTitles", { ...prev, [addr]: data.title });
         }
         const reconciled = this.reconcilePending(addr, msgs);
-        this.asleep = asleepOf(g);
         const unchanged = !force && !switched && !reconciled && stamp === this.stamp && addr === this.shown;
         if (!unchanged) {
           const grew = msgs.length !== this.msgs.length || switched || reconciled;
@@ -1387,9 +1390,76 @@ export default class Chat extends View {
     return changed;
   }
 
+  // 只有唤醒中的终端才额外轮询。切去其它聊天也继续；慢查询不重叠。
+  pollWakes(cx) {
+    const wakes = shared("hualun.waking");
+    if (!wakes) return;
+    if (wakes[this.shown]) cx.notify();
+    const live = terminals();
+    this.wakeChecks ??= new Set();
+    for (const [addr, wake] of Object.entries(wakes)) {
+      if (this.wakeChecks.has(addr)) continue;
+      const started = wake.at;
+      this.wakeChecks.add(addr);
+      cx.spawn(async cx => {
+        try {
+          const exists = live.some(t => t.address === addr && t.state === "live" &&
+            (!wake.created || t.created_ms === wake.created));
+          let g;
+          if (exists) {
+            const r = await exec("hc", ["get", addr, "--json"], { timeout: 3000 });
+            if (r.code !== 0) return;
+            g = JSON.parse(r.stdout);
+            if (!await this.wakeReady(addr, wake, g)) return;
+          }
+          // 异步核验期间可能又唤醒了其他终端，或同一地址已换了一次。
+          const current = { ...shared("hualun.waking") };
+          if (current[addr]?.at !== started) return;
+          delete current[addr];
+          setShared("hualun.waking", Object.keys(current).length ? current : null);
+          for (const item of this.pendingByAddr.get(addr) || []) {
+            if (item.status !== "waiting") continue;
+            if (!exists) {
+              item.status = "failed";
+              item.error = "唤醒的终端已关闭，未发送";
+            } else if (wake.agent === "codex" && !item.codexPid) item.codexPid = g.foreground.pid;
+          }
+          if (wake.agent === "codex") this.saveCodexOutbox();
+          cx.notify();
+          if (!exists) return;
+          if (addr === this.shown) {
+            this.asleep = this.working = false;
+            this.codexTarget = wake.agent === "codex" ? { addr, pid: g.foreground.pid } : null;
+            this.isCodex = Boolean(this.codexTarget);
+          }
+          // 当前对话先刷新已恢复的历史，避免把以前发过的同一句误认为本次已送达。
+          const hasHistory = wake.session && (!["claude", "ds"].includes(wake.agent) || g.labels?.["revive.session"]);
+          if (addr === this.shown && hasHistory) this.load(cx, true);
+          else this.flushWaiting(cx, addr);
+        } catch { /* 短暂读不到状态，保留计时和队列。 */ }
+        finally { this.wakeChecks.delete(addr); }
+      });
+    }
+  }
+
+  async wakeReady(addr, wake, g) {
+    if (g.address !== addr || g.state !== "live" || (wake.created && g.created_ms !== wake.created) ||
+        !g.foreground?.pid || shellOf(g) || busyOf(g)) return false;
+    const st = stateOf(g) || noOscState(addr);
+    if (wake.agent === "codex") {
+      if (g.status?.app !== "codex" || !["idle", "done"].includes(st)) return false;
+      if (wake.session && g.labels?.["qq.session"] && g.labels["qq.session"] !== wake.session) return false;
+      return this.checkCodexTarget(addr, g.foreground.pid, !wake.session && g.turn === 0, g);
+    }
+    if (g.status?.app === "codex") return false;
+    if (["idle", "done"].includes(st) || bgOnly(g) || retryable(g)) return true;
+    if (st === "blocked") return isFalseAgyBlocked(addr, g);
+    return !st && wake.agent === "ollama" && isOllamaOf(g.foreground.name, g);
+  }
+
   // 把指定对话本地排队区（waiting）的第一条消息发出去（仅在当前无在途消息时触发）。
   flushWaiting(cx, addr, freshMsgs = null) {
-    if (this.codexSide.has(addr) || this.sideRunning.has(addr)) return;
+    if (wakeOf(addr) || this.codexSide.has(addr) || this.sideRunning.has(addr)) return;
     const q = this.pendingByAddr.get(addr);
     if (!q || !q.length) return;
     if (q.some((p) => p.status === "sending" || p.status === "queued")) return;
@@ -1407,7 +1477,7 @@ export default class Chat extends View {
   flushWaitingBg(cx) {
     const now = Date.now();
     for (const [key, q] of this.pendingByAddr.entries()) {
-      if (key === this.shown || key.startsWith("grp:") || this.sideRunning.has(key)) continue;
+      if (key === this.shown || key.startsWith("grp:") || this.sideRunning.has(key) || wakeOf(key)) continue;
       if (!q.some((p) => p.status === "waiting" && !p.paused)) continue;
       if (q.some((p) => p.status === "sending" || (p.status === "queued" && (!p.queuedAt || now - p.queuedAt <= 15000)))) continue;
       cx.spawn(async (cx) => {
@@ -1454,7 +1524,7 @@ export default class Chat extends View {
   }
 
   dispatchPending(cx, item, isRetry = false) {
-    if (this.codexSide.has(item.addr) || this.sideRunning.has(item.addr)) {
+    if ((item.queueKey === item.addr && wakeOf(item.addr)) || this.codexSide.has(item.addr) || this.sideRunning.has(item.addr)) {
       item.status = "waiting";
       this.saveCodexOutbox();
       cx.notify();
@@ -2067,7 +2137,8 @@ export default class Chat extends View {
       if (!text && !usePics) return notify({ title: "请在 @gemini 后面写要发的内容", level: "warning" });
     }
     // 单聊对象已经睡着（/exit 退回 zsh）：不发，免得字被打进 zsh 当命令；输入框原样保留
-    if (!grp?.parent && to === this.addr && this.asleep && this.shown === this.addr) return notify({ title: ASLEEP, level: "warning" });
+    const wake = !grp?.parent && to === this.addr && wakeOf(to);
+    if (!wake && !grp?.parent && to === this.addr && this.asleep && this.shown === this.addr) return notify({ title: ASLEEP, level: "warning" });
     const displayText = text;
     const sentPics = usePics ? this.pics.map((p) => ({ file: p.file, thumb: p.thumb, kind: p.kind })) : [];
     if (usePics) {
@@ -2079,9 +2150,10 @@ export default class Chat extends View {
     const queueKey = grp?.parent ? `grp:${grp.parent}` : to;
     const queue = this.pendingByAddr.get(queueKey) || [];
     const hasBusyPending = queue.some((p) => p.status !== "failed" || codexItem(p));
-    const codexPid = !grp?.parent && to === this.codexTarget?.addr ? this.codexTarget.pid : null;
-    const isCodexTarget = Boolean(codexPid || (!grp?.parent && to === this.addr && (this.isCodex || queue.some(codexItem))));
-    const shouldWait = !grp?.parent && to === this.addr && (this.working || this.codexSide.has(to) || hasBusyPending);
+    // 唤醒前的缓存可能还是旧进程，不能把新消息绑定到旧 PID 或 shell。
+    const codexPid = !wake && !grp?.parent && to === this.codexTarget?.addr ? this.codexTarget.pid : null;
+    const isCodexTarget = wake ? wake.agent === "codex" : Boolean(codexPid || (!grp?.parent && to === this.addr && (this.isCodex || queue.some(codexItem))));
+    const shouldWait = !grp?.parent && to === this.addr && (wake || this.working || this.codexSide.has(to) || hasBusyPending);
     const { baseMeCount, baseTail } = this.snapshotBase(queueKey);
     const item = {
       id: ++this.pendingSeq,
@@ -2099,7 +2171,7 @@ export default class Chat extends View {
       paused: Boolean(isCodexTarget && queue.some((p) => p.status === "waiting" && p.paused)),
       status: shouldWait ? "waiting" : "sending",
       error: "",
-      isAgyTarget,
+      isAgyTarget: wake ? wake.agent === "agy" : isAgyTarget,
     };
     queue.push(item);
     this.pendingByAddr.set(queueKey, queue);
@@ -2169,6 +2241,15 @@ export default class Chat extends View {
         }))));
   }
 
+  wakeBanner(addr, wake) {
+    const seconds = Math.max(0, Math.floor((Date.now() - wake.at) / 1000));
+    const stalled = seconds >= 30;
+    return div().id("chat-wake").mx(8).mt(4).px(10).py(5).rounded(4).flex_none()
+      .bg("#fff3c4").text_color("#7a3d00").text_size(13).font_semibold()
+      .when(stalled, el => el.cursor_pointer().on_click(() => run("terminal.peek", { terminal: addr })))
+      .child(stalled ? "⚠ 唤醒好像卡住了，点这里查看终端" : `⏳ 正在唤醒… 已等 ${seconds} 秒`);
+  }
+
   render(cx) {
     const grp = shared("hualun.group");
     const wantKey = grp?.parent ? `grp:${grp.parent}` : this.target();
@@ -2187,6 +2268,7 @@ export default class Chat extends View {
       if (this.msgs[k]?.who === "me") { lastMeIdx = k; break; }
     }
     const curAddr = this.shown || this.addr;
+    const wake = !grp?.parent && wakeOf(curAddr);
     const fq = this.findQ();
     const fHits = fq ? this.findHits() : [];
     const pending = this.pendingByAddr.get(curAddr) || [];
@@ -2370,6 +2452,7 @@ export default class Chat extends View {
           ? "发送失败"
           : isWaiting && pm.paused ? "已暂停"
           : isWaiting && codexItem(pm) && pending.some((p) => p.id < pm.id && p.status === "failed") ? "请先核对前一条"
+          : isWaiting && wake ? "等它醒来后自动发"
           : isWaiting && this.codexSide.has(pm.addr) ? "排队中（等旁问关闭）"
           : cardWait
             ? "⚡ 先完成上面的拍板卡，拍完自动发"
@@ -2383,7 +2466,7 @@ export default class Chat extends View {
             .child(div().text_size(12.5).font_semibold().text_color(isFailed ? "#c9382e" : pal.meColor).child(`${CALL} ${pm.t}`))
             .child(div().text_size(11).text_color(isFailed ? "#c9382e" : cardWait ? "#b45309" : "#7d93a8").when(cardWait, (e) => e.font_semibold()).child(statusLabel))
             .when(pm === firstPaused, (el) => el.child(tbtn("codex-resume-queue", "继续排队", (cx) => this.pauseCodexQueue(cx, curAddr, false))))
-            .when(isWaiting && !cardWait && !this.codexSide.has(pm.addr), (el) => el.child(div().id(`pm-rush-${pm.id}`).px(6).h(17).flex().items_center().rounded(3).cursor_pointer()
+            .when(isWaiting && !wake && !cardWait && !this.codexSide.has(pm.addr), (el) => el.child(div().id(`pm-rush-${pm.id}`).px(6).h(17).flex().items_center().rounded(3).cursor_pointer()
               .border_1().border_color(skc("#4b8bc5")).bg(skc("#f3f9ff")).text_size(10.5).text_color(skc("#175599"))
               .hover((s) => s.bg(skc("#2475c9")).text_color("#ffffff"))
               .tooltip("不等当前任务完成，立刻发给 AI 插话")
@@ -2500,6 +2583,7 @@ export default class Chat extends View {
       .on_drop((e, cx) => this.dropFiles(cx, e.paths))
       .on_key_down((e, cx) => { if (e.keystroke === "cmd-f") { cx.stop_propagation(); this.toggleFind(cx, true); } })
       .child(head)
+      .when(Boolean(wake), el => el.child(this.wakeBanner(curAddr, wake)))
       .when(Boolean(planBar), (el) => el.child(planBar))
       .when(Boolean(groupBar), (el) => el.child(groupBar))
       .when(this.findOpen, (el) => el.child(h_flex().id("chat-find").mx(8).mt(4).px(6).h(28).gap(4).items_center().rounded(3)

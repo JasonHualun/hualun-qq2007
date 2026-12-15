@@ -6,7 +6,8 @@ const vm=require("node:vm");
 const source=fs.readFileSync(process.env.ARCHIVE_SOURCE || __dirname+"/../mods/hualun-agents/main.js","utf8");
 const part=(a,b)=>{const i=source.indexOf(a),j=source.indexOf(b,i+1); assert(i>=0 && j>i,a);return source.slice(i,j)};
 const helpers=part("const archiveKey =", "// 只共享界面所需");
-const code=helpers+part("const CLI_KINDS =","// 启动前先把人设")+ "\nnew (class {"+
+const code=helpers+part("const CLI_KINDS =","// 启动前先把人设")+part("function tabNameOf","// The sidebar")+ "\nnew (class {"+
+  part("  rememberBotTab(","  // 检测新对话")+
   part("  queueSave(key", "  // Gemini / Codex / Pi：查出会话号")+
   part("  sleepIdle(cx, switching=false)", "  async switchWake")+
   part("  wake(z, cx)", "  // 休眠对话的最后一来一回")+"})()";
@@ -213,6 +214,34 @@ test("外部已修改归档清单时不覆盖，不关闭对话",async()=>{
  disk.history='[{"session":"external"}]';
  await step("archiveAll");assert.equal(runs.length,0);
  assert.equal(JSON.parse(disk.history)[0].session,"external");
+});
+test("原地唤醒在启动命令发出前标记实际终端，保留其他对话的计时",async()=>{
+ const t=term(1,{status:null,foreground:{name:"zsh",pid:9}}),z=rec(1);
+ const {a,cx,shared,env}=setup([t],[z]);
+ shared["hualun.waking"]={t2:{at:10}};
+ const exec=env.exec,events=[];
+ env.exec=async(cmd,args)=>{
+   if(args[0]==="get")return exec(cmd,args);
+   if(args[0]==="send")events.push([args[1],shared["hualun.waking"]?.t1?.agent]);
+   return {code:0};
+ };
+ a.showChat=addr=>events.push(addr);
+ await a.wake(z,cx);
+ assert.deepEqual(events,[["t1","codex"],"t1"]);
+ assert.equal(shared["hualun.waking"].t2.at,10);
+ assert.equal(shared["hualun.waking"].t1.created,t.created_ms);
+ assert.equal(a.sleeping.length,0);
+});
+test("另开标签唤醒只认匹配的新地址，不标记复用的旧地址或同时启动的别家",()=>{
+ const old=term(1),z={...rec(2),address:old.address,newTabOnly:true};
+ const {a,cx,runs,shared}=setup([old],[z]);
+ a.wake(z,cx);
+ assert.equal(shared["hualun.waking"],undefined);
+ const next=term(3,{argv:runs[0][1].argv}),other=term(4,{argv:["claude"]});
+ a.bindBotTabs([old,next,other],new Map([["new",z.title],["other",z.title]]),
+   [{terminal:next.address,tab:"new"},{terminal:other.address,tab:"other"}]);
+ assert.deepEqual(Object.keys(shared["hualun.waking"]),["t3"]);
+ assert.equal(shared["hualun.waking"].t3.session,z.session);
 });
 test("归档恢复仅在同一来源且同一会话上线后移除，重按不重复启动",async()=>{
  const terms=[];

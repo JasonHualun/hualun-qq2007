@@ -1128,7 +1128,9 @@ export default class Agents extends View {
     });
     cx.timer.every(30000, (cx) => cx.notify());
     // 响铃检查不能只靠侧栏刷新：侧栏没在画面上时也要每秒看一眼谁变成「等你 / 做完」。
-    cx.timer.every(1000, (cx) => { try { if (this.alert(this.alertList())) cx.notify(); } catch {} });
+    cx.timer.every(1000, (cx) => {
+      try { if (this.alert(this.alertList()) || this.showingWake || shared("hualun.waking")) cx.notify(); } catch {}
+    });
     // 正在看的对话在等你拍板时，每 2 秒刷新一次拍板条。
     cx.timer.every(2000, (cx) => { if (agents().some((a) => a.status === "blocked") || terminals().some((k) => k.state === "live" && k.status === "blocked")) cx.notify(); });
     // 进度数据
@@ -1278,8 +1280,8 @@ export default class Agents extends View {
       const now = Date.now();
       for (const k of terminals()) {
         if (k.state !== "live" || activeAgents.has(k.address) || sleepAddrs.has(k.address) || this.reaping.has(k.address)) continue;
-        // 刚唤醒 30 秒内不清理，防止唤醒竞态误杀。
-        if (now - (this.waking.get(k.address) ?? 0) < 30000) continue;
+        // 超时后仍要留着终端，让用户能打开检查。
+        if (shared("hualun.waking")?.[k.address] || now - (this.waking.get(k.address) ?? 0) < 30000) continue;
         const p = allPanes.find((x) => x.terminal === k.address);
         if (!p || p.focused) continue;
         // 同一个标签里如果有多个分屏窗格，绝不误杀整个标签。
@@ -1384,20 +1386,22 @@ export default class Agents extends View {
   }
 
   // tab.new 不返回地址。只给启动后唯一匹配原参数和新标签的终端贴身份。
-  rememberBotTab(botId, tab, argv) {
-    if (!botId) return;
-    (this.botStarts ??= []).push({botId,tab,argv,before:new Set(terminals().map(t=>t.address)),at:Date.now()});
+  rememberBotTab(botId, tab, argv, wake = null) {
+    if (!botId && !wake) return;
+    (this.botStarts ??= []).push({botId,tab,argv,wake,before:new Set(terminals().map(t=>t.address)),at:Date.now()});
   }
 
   bindBotTabs(all, tabNames, paneList) {
     this.botStarts = this.botStarts.filter(job=>{
-      if (Date.now()-job.at>30000 || this.botStarts.some(other=>other!==job && other.tab===job.tab)) return false;
+      if (Date.now()-job.at>30000 || this.botStarts.some(other=>other!==job && other.tab===job.tab &&
+        (!job.wake || JSON.stringify(other.argv)===JSON.stringify(job.argv)))) return false;
       const matches=all.filter(t=>t.state==="live" && !t.parent && !job.before.has(t.address)
         && tabNameOf(t.address,tabNames,paneList)===job.tab && t.argv?.length>=job.argv.length
         && job.argv.every((w,i)=>t.argv[t.argv.length-job.argv.length+i]===w));
       if (!matches.length) return true;
       const t=matches[0];
-      if (matches.length===1 && !t.labels?.["qq.bot"] && !t.labels?.["qq.group"])
+      if (matches.length===1 && job.wake) this.startWake(t,job.wake);
+      if (matches.length===1 && job.botId && !t.labels?.["qq.bot"] && !t.labels?.["qq.group"])
         exec("hc",["label",t.address,"qq.bot="+job.botId]).catch(()=>{});
       return false;
     });
@@ -3999,17 +4003,23 @@ export default class Agents extends View {
     }).catch(busy).finally(() => this.wakeChecks.delete(key));
   }
 
+  startWake(t, wake) {
+    this.waking.set(t.address, wake.at);
+    setShared("hualun.waking", { ...shared("hualun.waking"), [t.address]: { ...wake, created: t.created_ms } });
+  }
+
   wakeVerified(z, cx, shell = null) {
     const target = !z.ds && switchRoutes()[switchSource(z.agent || "claude")];
     if (target) { cx.spawn(async cx=>{ await this.switchWake(z,target,cx); }); return; }
-    this.expectNew();
-    this.waking.set(z.address, Date.now());
+    const wake = { at: Date.now(), title: z.title, space: z.space_id, agent: z.agent || "claude", session: z.session };
     // 按原来那家 CLI 接回（见 CLI_KINDS）。DeepSeek 对话要用 deepseek-code 接回，不然会悄悄换成正牌 Claude（会话也在另一套配置目录里，接不上）
     const existing = terminals().find((k) => k.address === z.address && k.state === "live");
     if (z.agent === "codex" && existing?.labels?.["qq.perm"] === "read") z.readOnly = true;
     const argv = resumeArgv(z);
     const newTab = () => {
-      if (z.botId) this.rememberBotTab(z.botId,z.title,argv);
+      // 新标签会分到新地址。等启动命令和标签名匹配后再标记，不能占用旧地址。
+      this.expectNew();
+      this.rememberBotTab(z.botId,z.title,argv,wake);
       run("tab.new", { space: spaces().some((x) => x.id === z.space_id) ? z.space_id : undefined, folder: z.cwd, argv, name: z.title });
     };
     // 归档的旧地址可能已被其他会话复用，不能向那个 shell 输入命令。
@@ -4018,10 +4028,11 @@ export default class Agents extends View {
       // 原地接回前确认它真停在 shell 提示符上：要是那个终端里又跑着别的程序，命令会被当成消息打进去，那就另开一个标签
       const open = (g) => {
         if (g && SHELLS.includes(String(g.foreground?.name ?? "").toLowerCase()) && g.status == null) {
+          this.startWake(live, wake);
           // Gemini / Codex / Pi：先把要接回的会话号贴上（Pi 的进程名看不出 --session，巡检全靠这个标签认）
           if (CLI_KINDS[z.agent]?.vals && z.session) exec("hc", ["label", z.address, `qq.agent=${z.agent}`, `qq.session=${z.session}`, `qq.flags=${JSON.stringify(z.agent === "codex" ? codexResumeFlags(z.flags ?? [], z.readOnly || hasReadSandbox(z.flags)) : z.flags ?? [])}`, `qq.cwd=${z.cwd ?? ""}`, "qq.pid="]).catch(() => {});
           exec("hc", ["send", z.address, argv.map((w) => (/^[\w./=-]+$/.test(w) ? w : `'${w.replace(/'/g, "'\\''")}'`)).join(" ")]);
-          run("pane.focus", { terminal: z.address });
+          this.showChat(z.address);
         } else newTab();
       };
       // 有编号的会话已在 wake 中核对，立即使用同一份结果，避免第二次异步等待。
@@ -4366,6 +4377,16 @@ export default class Agents extends View {
     run("terminal.peek", { terminal: addr });
   }
 
+  wakeRow(addr, wake, standalone) {
+    const seconds = Math.max(0, Math.floor((Date.now() - wake.at) / 1000));
+    const stalled = seconds >= 30;
+    return v_flex().id("wake-"+addr).px(8).py(4).rounded(4).cursor_pointer()
+      .bg("#fff3c4").text_color("#7a3d00").text_size(12)
+      .on_click(() => stalled ? this.peek(addr) : this.showChat(addr))
+      .when(standalone, el => el.child(div().truncate().child(wake.title || addr)))
+      .child(stalled ? "⚠ 唤醒好像卡住了，点这里看看" : `⏳ 正在唤醒… 已等 ${seconds} 秒`);
+  }
+
   // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
   tree(all, addr, lead = []) {
     const kids = all.filter((k) => k.parent === addr && k.state === "live");
@@ -4655,11 +4676,14 @@ export default class Agents extends View {
     const rest = list.filter((a) => !a.pinned);
     setAgentOrder(list.map((a) => a.address));
 
+    const wakes = shared("hualun.waking") || {};
+    this.showingWake = Object.keys(wakes).length > 0; // 最后一个就绪后再刷新一次，撤掉提示。
     const withKids = (a, i) => {
       const subs = collapsed ? [] : this.tree(all, a.address);
       const r = row(a, i, subs);
       const bar = collapsed ? null : this.progress(t, a);
       const head = bar ? [r, bar] : [r];
+      if (!collapsed && wakes[a.address]) head.push(this.wakeRow(a.address, wakes[a.address], false));
       const switched = !collapsed && this.switchRecord(a.address);
       if (switched) head.push(this.switchBar(switched,t));
       if (this.folded.has(a.address)) return head;
@@ -4942,6 +4966,12 @@ export default class Agents extends View {
     const rows = collapsed
       ? list.flatMap(withKids)
       : groups.flatMap((g) => [header(g), ...(this.folded.has(g.id) ? [] : g.members.flatMap(withKids))]);
+    // CLI 上报状态前 agents() 还没有这一行，临时保留可点击的入口。
+    if (!collapsed) for (const [addr, wake] of Object.entries(wakes)) {
+      if (!this.listed.has(addr) && (!this.filter || wake.space === this.filter) &&
+          all.some(t => t.address === addr && t.state === "live"))
+        rows.push(this.wakeRow(addr, wake, true));
+    }
 
     const pal = qqPal();
     const grpList = isQQ() ? this.autoGroups(everyone, all) : [];
@@ -5054,7 +5084,7 @@ export default class Agents extends View {
         ),
       )
       .when(!collapsed && inChatTab, (el) => el.child(this.chips(t, everyone)))
-      .when(list.length === 0 && sleeps.length === 0 && !collapsed && inChatTab, (el) =>
+      .when(rows.length === 0 && sleeps.length === 0 && !collapsed && inChatTab, (el) =>
         el.child(h_flex().px(12).gap(8).items_center()
           .child(div().text_size(12).text_color(t.dim).child(this.filter ? "这个项目里暂时没有对话。" : "还没有对话。"))
           .when(Boolean(this.filter), (el) => el.child(div().id("close-empty-space").px(6).h(20).flex().items_center().rounded(4).cursor_pointer()

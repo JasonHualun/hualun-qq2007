@@ -93,15 +93,40 @@ async function atomicWrite(path, text) {
 }
 // 旧记录没有 agent 字段。跨来源的同号会话不能互相覆盖。
 const archiveKey = (z) => JSON.stringify([z.agent || (z.ds ? "ds" : "claude"), z.session]);
-function mergeArchive(incoming, previous) {
-  const seen = new Set();
-  return [...incoming, ...previous].filter((z) => {
-    if (!z?.session) return true;
+const ARCHIVE_LIMIT = 60;
+// 旧版中断交接没有 handoff，仍能从原 shell 退回。送达或放弃重发不等于已退回。
+const returnArchive = z => z.handoff ? z.handoff.phase !== "returned" :
+  Boolean(z.created && z.shellPid && (z.interrupted || z.link));
+
+function archiveCandidates(incoming, previous) {
+  const seen = new Map(), rows = [];
+  const time = z => Number(z.at) || 0;
+  for (const z of [...incoming,...previous].sort((a,b)=>time(b)-time(a))) {
+    if (!z.session) { rows.push(z); continue; }
     const key = archiveKey(z);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+    if (!seen.has(key)) {
+      seen.set(key,rows.length);
+      rows.push(z);
+      continue;
+    }
+    // 退出监听器可能稍后又送来同号普通记录，不能覆盖退回入口或清除原置顶。
+    const i=seen.get(key), prior=rows[i];
+    if (returnArchive(z) && !prior.handoff && !returnArchive(prior)) rows[i]=z;
+    if (prior.pinned || z.pinned) rows[i].pinned=true;
+  }
+  return rows;
+}
+
+function mergeArchive(incoming, previous, protectedEntry=()=>false) {
+  const rows=archiveCandidates(incoming,previous);
+  let excess=rows.length-ARCHIVE_LIMIT;
+  for (let i=rows.length-1;i>=0 && excess>0;i--) {
+    const z=rows[i];
+    if (z.pinned || returnArchive(z) || protectedEntry(z)) continue;
+    rows.splice(i,1);
+    excess--;
+  }
+  return rows;
 }
 
 // Herdr readTextFile 限制 1 MiB。超限后分块读，避免一次性输出截断。
@@ -1001,7 +1026,10 @@ export default class Agents extends View {
         if (c === "sleep_now") this.sleepIdle(cx);
         if (c === "sleep_idle") this.sleepIdle(cx, false, true);
         if (c === "archive_all") this.archiveAll(cx);
-        if (c === "archive_refresh") this.refreshArchiveMasks(cx);
+        if (c === "archive_refresh") {
+          this.refreshArchiveMasks(cx);
+          if (this.archived?.length>ARCHIVE_LIMIT && !this.archiveBatch) this.saveArchive();
+        }
         if (c === "archive_resume") this.resumeArchived(cx);
         if (c.startsWith("wake_")) { const z = this.sleeping.find((x) => x.address === c.slice(5)); if (z) this.wake(z, cx); }
         if (c === "skin_next") await nextSkin().catch(() => notify({ title: "切皮肤失败", level: "warning" }));
@@ -1115,7 +1143,7 @@ export default class Agents extends View {
     Object.defineProperty(this, "sleepFile", { get: () => `${DATA}/sleep.json` });
     this.sleeping = [];
     // 读坏了（截断、手改坏、超过 1 MiB）：sleepReady 保持 false、sleepBroken = true，休眠和保存都停，原文件不动（另存了 .bad 备份）。
-    DATA_READY.then(() => readListFile(this.sleepFile)).then((v) => {
+    const sleepLoaded = DATA_READY.then(() => readListFile(this.sleepFile)).then((v) => {
       if (v === null) { this.sleepBroken = true; notify({ title: "休眠清单 sleep.json 读不了", body: "已另存一份 .bad 备份；修好或删掉这个文件再重开 Herdr，在那之前不再自动休眠、不改它", level: "warning" }); }
       else { this.sleeping = v; this.sleepReady = true; }
       cx.notify();
@@ -1124,15 +1152,9 @@ export default class Agents extends View {
     Object.defineProperty(this, "archiveFile", { get: () => `${DATA}/sleep-archive.json` });
     this.archived = [];
     this.refreshArchiveMasks(cx);
-    DATA_READY.then(() => readListFile(this.archiveFile, async path => (this.archiveSnapshot = await archiveText(path)))).then((v) => {
+    sleepLoaded.then(() => readListFile(this.archiveFile, async path => (this.archiveSnapshot = await archiveText(path)))).then((v) => {
       if (v === null) { this.archiveBroken = true; notify({ title: "归档清单 sleep-archive.json 读不了", body: "已另存一份 .bad 备份；在修好之前不改它", level: "warning" }); }
-      else {
-        // 读完之前已经归档的（内存里的）合并进来，不丢
-        const early = this.archived;
-        this.archived = mergeArchive(early, v);
-        this.archiveReady = true;
-        if (early.length) this.saveArchive();
-      }
+      else this.loadArchive(v);
       cx.notify();
     });
     // 不管谁关的（侧栏 ×、⌘W、别的程序）：主对话一消失就自动进归档，并在 close-log.jsonl 记一笔「几点、怎么没的」，方便查
@@ -1144,12 +1166,13 @@ export default class Agents extends View {
       if (checking()) return;
       const now = new Map();
       const all = terminals();
+      const pinned = this.archivePinCheck(all);
       for (const k of all) {
         const L = k.labels ?? {};
         const rec = k.state === "live" && !k.parent ? recOfLabels(k) : null;
         if (!rec) continue;
         const tb = spaces().flatMap((x) => x.tabs.map((tb) => ({ tb, sp: x }))).find((x) => x.tb.id === L["herdr.tab"]);
-        now.set(k.address, { address: k.address, tab: L["herdr.tab"], ...rec,
+        now.set(k.address, { address: k.address, tab: L["herdr.tab"], ...rec, pinned:pinned(k.address) || undefined,
           title: (tb?.tb.named ? tb.tb.name : String(k.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "关掉的对话",
           space: tb?.sp.name, space_id: tb?.sp.id, exited: true });
       }
@@ -2852,11 +2875,26 @@ export default class Agents extends View {
     q.chain = q.chain.then(async () => {
       q.queued = false;
       try {
-        const text = JSON.stringify(rows().map(({ ask, reply, peeked, ...z }) => z));
+        const source=rows();
+        let kept=source;
+        // 批量归档先暂存、再关窗，确认失败还会撤回。不能让临时记录挤掉已有归档。
+        if (key==="archive" && source.length>ARCHIVE_LIMIT && !this.archiveBatch?.running &&
+            !this.archiveBatch?.jobs.some(j=>j.closingAt!=null)) {
+          const guards=await this.archiveGuards(source);
+          if (source!==rows()) return; // 排队中的下次保存持有更新的完整清单
+          kept=mergeArchive([],source,this.keepArchive(guards,source));
+        }
+        const text = JSON.stringify(kept.map(({ ask, reply, peeked, ...z }) => z));
         // 大清单不放入 shell 参数，避免撞到系统命令行长度限制。
         if (key === "archive") {
           await writeTextFile(path, text, this.archiveSnapshot);
           this.archiveSnapshot = text;
+          // 原文件核对写入成功后才移除内存里的条目。异步期间新加入的记录交给下一次保存。
+          if (source===rows() && kept.length<source.length) {
+            const held=this.keepArchive(new Set(),source);
+            if (source.some(z=>!kept.includes(z) && held(z))) this.saveArchive();
+            else { this.archived=kept; this.cx0?.notify(); }
+          }
         }
         else await atomicWrite(path, text);
       }
@@ -2870,10 +2908,41 @@ export default class Agents extends View {
 
   saveArchive() { if (this.archiveReady && !this.archiveBroken) this.queueSave("archive", this.archiveFile, () => this.archived); }
 
+  loadArchive(rows) {
+    const early=this.archived;
+    this.archived=archiveCandidates(early,rows);
+    this.archiveReady=true;
+    if (early.length || rows.length>ARCHIVE_LIMIT) this.saveArchive();
+  }
+
+  async archiveGuards(rows) {
+    if (!this.sleepReady) throw Error("无法核实休眠置顶，未缩减归档");
+    const held=new Set();
+    const keys=rows.filter(z=>z.session).map(z=>JSON.parse(archiveKey(z)));
+    // 仅传来源和会话号，避免把正文、人设或整个归档塞进命令行。
+    for (let i=0;i<keys.length;i+=256) {
+      const r=await exec(home()+"/.local/bin/herdr-center",["archive-guards",JSON.stringify(keys.slice(i,i+256))],{timeout:10000});
+      const list=JSON.parse(r.stdout || "{}").protected;
+      if (r.code!==0 || !Array.isArray(list) || !list.every(k=>Array.isArray(k) && k.length===2))
+        throw Error("无法核实重要对话，未缩减归档");
+      for (const k of list) held.add(JSON.stringify(k));
+    }
+    return held;
+  }
+
+  keepArchive(guards,rows) {
+    const pinned=this.archivePinCheck(terminals(),rows);
+    return z=>{
+      const key=archiveKey(z);
+      return guards.has(key) || pinned(z.address) || this.archiveWaking(key) ||
+        this.wakeChecks?.has(key) || (this.switchingAddr && [z.address,z.handoff?.addr].includes(this.switchingAddr));
+    };
+  }
+
   archive(z) {
     if (!z?.session) return;
     const saved = { ...z, at: Date.now() };
-    this.archived = mergeArchive([saved], this.archived);
+    this.archived = archiveCandidates([saved], this.archived);
     this.saveArchive();
     return saved;
   }
@@ -2897,6 +2966,7 @@ export default class Agents extends View {
         this.saveArchive();
       } else if (Date.now() - started > 60000) {
         this.archiveWakes.delete(z);
+        if (this.archived.length>ARCHIVE_LIMIT) this.saveArchive();
         notify({ title: "未确认对话已恢复，原归档仍在", level: "warning" });
       }
     }
@@ -2925,10 +2995,17 @@ export default class Agents extends View {
   }
 
   archivePinned(address, all = terminals()) {
+    return this.archivePinCheck(all)(address);
+  }
+
+  archivePinCheck(all, archived=[]) {
     const parents = new Map();
     const pins = new Set([...this.grpPins, ...(this.archiveBatch?.pins ?? [])]);
     for (const a of agents()) if (a.pinned) pins.add(a.address);
-    for (const z of this.sleeping) if (z.pinned) pins.add(z.address);
+    for (const z of [...this.sleeping,...archived]) {
+      if (z.pinned && z.address) pins.add(z.address);
+      if (z.parent && z.address) parents.set(z.address,z.parent);
+    }
     for (const k of all) {
       if (k.state !== "live") continue;
       if (k.parent) parents.set(k.address, k.parent);
@@ -2943,7 +3020,7 @@ export default class Agents extends View {
       }
       return false;
     };
-    return onPath(address, x => pins.has(x)) || [...pins].some(x => onPath(x, y => y === address));
+    return address=>onPath(address, x => pins.has(x)) || [...pins].some(x => onPath(x, y => y === address));
   }
 
   // 只处理点击时这批地址。会话号、终端或置顶状态改变时不再执行旧请求。
@@ -2992,7 +3069,11 @@ export default class Agents extends View {
         if (body !== b.last) notify({ title: pending.length ? "归档中，等待空闲或确认关闭" : "批量归档结束",
           body: body + (b.failed ? "（无编号、状态变化或未能确认）" : ""), level: b.failed ? "warning" : "info" });
         b.last = body;
-      } finally { b.running = false; cx.notify(); }
+      } finally {
+        b.running = false;
+        if (this.archived.length>ARCHIVE_LIMIT && !b.jobs.some(j=>j.closingAt!=null)) this.saveArchive();
+        cx.notify();
+      }
     });
   }
 
@@ -3073,7 +3154,7 @@ export default class Agents extends View {
     const saved = { ...z, at: Date.now() };
     let committed = false, retainSafetyCopy = false;
     try {
-      this.archived = mergeArchive([saved], this.archived);
+      this.archived = archiveCandidates([saved], this.archived);
       this.saveArchive();
       await this.saveQ.archive.chain;
       const ok = JSON.parse(await archiveText(this.archiveFile)).some(x =>
@@ -3716,9 +3797,8 @@ export default class Agents extends View {
   }
 
   switchRecord(addr) {
-    return this.archived?.find(z=>z.session && (z.handoff
-      ? z.handoff.addr===addr && z.handoff.phase!=="returned"
-      : z.address===addr && z.created && z.shellPid && (z.interrupted || z.link)) && !this.inRecycle(z));
+    return this.archived?.find(z=>z.session && returnArchive(z) &&
+      (z.handoff ? z.handoff.addr : z.address)===addr && !this.inRecycle(z));
   }
 
   switchAction(z,action,cx) {
@@ -4689,11 +4769,12 @@ export default class Agents extends View {
           {
             const tbx = spaces().flatMap((x) => x.tabs).find((x) => x.id === a.tab);
             const sp0 = spaces().find((s) => s.id === a.space);
+            const pinned = this.archivePinned(a.address);
             exec("hc", ["get", a.address, "--json"]).then((gr) => {
               const g = JSON.parse(gr.stdout); const L = g.labels ?? {};
               const rec = recOfLabels(g);
               if (!rec) return;
-              this.archive({ address: a.address, tab: a.tab, ...rec,
+              this.archive({ address: a.address, tab: a.tab, ...rec, pinned:pinned || g.pinned || L["herdr.pinned"] || undefined,
                 title: (tbx?.named ? tbx.name : String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "关掉的对话",
                 space: sp0?.name, space_id: a.space, at: Date.now(), exited: true });
             }).catch(() => {});

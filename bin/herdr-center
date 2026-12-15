@@ -188,18 +188,25 @@ def files():
 def fingerprint(p,st):
     return digest(str(p),st.st_ino,st.st_dev,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
 
-def index_codex():
+def index_codex(*, pins_only=False):
     db=HOME/".codex/state_5.sqlite"
+    if pins_only and os.path.lexists(db) and (not db.is_file() or db.resolve()!=db):
+        raise ValueError("无法核实 Codex 置顶")
     if not db.is_file() or db.resolve()!=db:return {}
     try:
         conn=sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=1)
         try:
             columns={r[1] for r in conn.execute("pragma table_info(threads)")}
+            if pins_only:
+                if "is_pinned" not in columns:return set()
+                return {row[0] for row in conn.execute("SELECT id FROM threads WHERE is_pinned")}
             name="name" if "name" in columns else "NULL"
             return {key:(cwd,updated,pin,archived,label) for key,cwd,updated,pin,archived,label in
                     conn.execute("SELECT id,cwd,updated_at,is_pinned,archived,"+name+" FROM threads")}
         finally:conn.close()
-    except sqlite3.Error:return {}
+    except sqlite3.Error:
+        if pins_only:raise
+        return {}
 
 def index_gemini():
     db=HOME/".gemini/antigravity-cli/conversation_summaries.db"
@@ -276,6 +283,21 @@ def protections():
     if not isinstance(values,list) or not all(isinstance(v,str) and re.fullmatch("[a-f0-9]{64}",v) for v in values):
         raise ValueError("保护清单异常")
     return set(values)
+
+def archive_guards(keys):
+    # 只核对侧栏提交的来源和会话号。沿用重要对话的保护键，不扫描历史或读取正文。
+    if bad_pointer or not isinstance(keys,list) or any(
+            not isinstance(k,list) or len(k)!=2 or not all(isinstance(v,str) and v for v in k)
+            for k in keys):
+        raise ValueError("归档编号异常")
+    saved=protections()
+    pins=index_codex(pins_only=True) if any(k[0]=="codex" for k in keys) else set()
+    held=[]
+    for agent,session in keys:
+        if (digest(agent,session) in saved or (agent=="codex" and session in pins)
+                or (agent=="ollama" and digest("dsh","session-"+session) in saved)):
+            held.append([agent,session])
+    return {"protected":held}
 
 def set_protection(key,enable):
     # 仅在主入口持有回收锁时调用。按来源和会话编号保护，文件更新不解除。
@@ -1668,6 +1690,7 @@ def cleanup_api():
 
 def main(args):
     action=args[0]
+    if action=="archive-guards":return archive_guards(json.loads(args[1]))
     if action=="review-sessions":
         try:return review_batch(json.loads(args[1]))
         except BlockingIOError:return dict(error="已有分析正在运行")

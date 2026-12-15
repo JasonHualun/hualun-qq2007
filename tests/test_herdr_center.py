@@ -390,6 +390,29 @@ class Center(unittest.TestCase):
         self.assertEqual(page(old=False)["rows"][0]["days"],3)
         self.assertEqual(page(term="no matching rows")["total"],0)
 
+    def test_archive_guards_only_look_up_requested_ids_without_scanning_history(self):
+        keys=[["codex",uid(1)],["agy",uid(1)],["claude",uid(2)],["codex",uid(2)],["ollama",uid(3)]]
+        saved=[self.g["digest"]("agy",uid(1)),self.g["digest"]("dsh","session-"+uid(3))]
+        self.file(".claude/herdr-quota/center-protected.json",body=json.dumps(saved).encode())
+        db=self.home/".codex/state_5.sqlite"
+        db.parent.mkdir()
+        conn=sqlite3.connect(db)
+        try:
+            conn.execute("create table threads (id text, is_pinned int)")
+            conn.executemany("insert into threads values (?,?)",[(uid(1),1),(uid(2),0)])
+            conn.commit()
+        finally:
+            conn.close()
+        self.g["history"]=self.g["files"]=lambda: self.fail("不应读取会话记录")
+        out=self.main(["archive-guards",json.dumps(keys)])
+        self.assertEqual(out,{"protected":[keys[0],keys[1],keys[4]]})
+        self.assertFalse(self.calls)
+
+    def test_bad_protection_file_does_not_authorize_eviction(self):
+        self.file(".claude/herdr-quota/center-protected.json",body=b'["bad"]')
+        with self.assertRaises(ValueError):
+            self.main(["archive-guards",json.dumps([["claude",uid(1)]])])
+
     def test_codex_metadata_pin_and_recent_activity(self):
         f = self.file(f".codex/archived_sessions/rollout-2026-01-10T10-20-30-{uid(1)}.jsonl")
         db=self.home/".codex/state_5.sqlite"

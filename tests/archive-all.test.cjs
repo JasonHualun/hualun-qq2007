@@ -18,12 +18,16 @@ function setup(terms=[],sleeping=[]){
   let task;
   const disk={history:"[]",sleep:JSON.stringify(sleeping)},runs=[],notes=[],shared={},gets={};
   const cx={spawn:f=>{task=f(cx)},notify(){}};
-  const env={checking:()=>false,agents:()=>terms.filter(x=>x.state==="live"&&x.status&&!x.hidden),terminals:()=>terms,
+  const env={home:()=>"/mock",protected:[],guardRequests:[],checking:()=>false,agents:()=>terms.filter(x=>x.state==="live"&&x.status&&!x.hidden),terminals:()=>terms,
     panes:()=>terms.filter(x=>x.state==="live"&&!x.hidden).map(x=>({pane:"p"+x.address,tab:x.tab||x.address,terminal:x.address})),
     spaces:()=>[],viewingAddrs:()=>new Set(["t1"]),shared:key=>shared[key],setShared:(k,v)=>shared[k]=v,
     switchRoutes:()=>({}),switchSource:k=>k,notify:n=>notes.push(n),readTextFile:async path=>disk[path],
     atomicWrite:async(p,s)=>{disk[p]=s},writeTextFile:async(p,s,old)=>{assert.equal(old,disk[p]);disk[p]=s},
     exec:async(cmd,args)=>{
+      if(cmd==="/mock/.local/bin/herdr-center"){
+        assert.equal(args[0],"archive-guards");env.guardRequests.push(JSON.parse(args[1]));
+        return {code:0,stdout:JSON.stringify({protected:env.protected})};
+      }
       assert.equal(cmd,"hc");assert.equal(args[0],"get");
       const k=terms.find(x=>x.address===args[1]);gets[k.address]=(gets[k.address]||0)+1;
       return {code:0,stdout:JSON.stringify(k)};
@@ -41,15 +45,19 @@ function setup(terms=[],sleeping=[]){
   const step=async(method="advanceArchive")=>{a[method](cx);await task;await a.saveQ?.archive?.chain};
   return {a,step,disk,notes,runs,env,shared,cx,gets};
 }
-test("超过60条跨来源归档并重新读回，能恢复首尾，不带预览正文",async()=>{
+test("超过60条时保留最新条目和受保护的最老条目，跨来源同号不串，不带预览正文",async()=>{
   const {a,disk,shared,runs,cx,env}=setup();
+  env.protected=[["codex",id(0)]];
   for(let i=0;i<80;i++) a.archive({...rec(i),ask:"private"});
   a.archive({...rec(0),agent:"claude"});
   a.archive(rec(79));
   await a.saveQ.archive.chain;
   assert(!disk.history.includes("private"));
   a.archived=await vm.runInNewContext(helpers+'mergeArchive([],JSON.parse(snapshot))',{snapshot:disk.history});
-  assert.equal(a.archived.length,81);
+  assert.equal(a.archived.length,60);
+  assert.equal(JSON.parse(disk.history).length,60);
+  assert(!a.archived.some(z=>z.session===id(1)));
+  assert(!JSON.stringify(env.guardRequests).includes("private"));
   for(const i of [79,0]){
     shared["hualun.archiveResume"]=rec(i);
     a.resumeArchived(cx);
@@ -58,7 +66,91 @@ test("超过60条跨来源归档并重新读回，能恢复首尾，不带预览
     assert(args.argv.includes(id(i)));
   }
   assert(a.archived.some(z=>z.session===id(0)&&z.agent==="claude"));
-  assert(!source.includes(".slice(0, 60)"));
+  assert(source.includes("arch.slice(page * 12, page * 12 + 12)"));
+});
+test("首次加载乱序77条按归档时间缩至60条，直接更新原索引",async()=>{
+  const {a,env,disk}=setup();
+  const rows=Array.from({length:77},(_,i)=>({...rec(i),at:(i*3)%77+1}));
+  disk.history=a.archiveSnapshot=JSON.stringify(rows);
+  a.archiveReady=false;
+  a.loadArchive(rows);await a.saveQ.archive.chain;
+  assert.equal(a.archived.length,60);
+  assert.deepEqual(JSON.parse(disk.history).map(z=>z.at),Array.from({length:60},(_,i)=>77-i));
+  assert.equal(env.guardRequests.length,1);
+  assert.deepEqual(Object.keys(disk),["history","sleep"]);
+});
+test("重要对话、置顶及父子关联、唤醒中、交接未退回都保留，已退回可移出",async()=>{
+  const terms=[term(2,{pinned:true}),term(3,{parent:"t2"}),term(4),term(5,{parent:"t4",pinned:true})];
+  const {a,disk,env}=setup(terms,[{...rec(6),pinned:true}]);
+  const rows=Array.from({length:77},(_,i)=>({...rec(i),at:i+1}));
+  env.protected=[["codex",id(0)]];
+  rows[1].pinned=true;a.grpPins=["t7"];
+  a.archiveWakes=new Map([[rows[8],Date.now()]]);
+  a.wakeChecks=new Set([JSON.stringify(["codex",id(9)])]);
+  for (const [i,phase] of ["pending","sent","returning","abandoned","returned"].entries())
+    rows[10+i].handoff={phase,addr:rows[10+i].address};
+  Object.assign(rows[15],{created:1,shellPid:1,interrupted:true});
+  Object.assign(rows[16],{created:1,shellPid:1,link:"[]"});
+  a.loadArchive(rows);await a.saveQ.archive.chain;
+  const kept=JSON.parse(disk.history).map(z=>z.session);
+  assert.equal(kept.length,60);
+  for(let i=0;i<17;i++)assert.equal(kept.includes(id(i)),i!==14,String(i));
+  assert(!kept.includes(id(17)));assert(kept.includes(id(76)));
+  assert(a.archived.includes(rows[8]));
+});
+test("保护项超过上限时不挤掉任何保护项，唤醒保护结束后重新整理",async()=>{
+  const {a,disk}=setup();
+  const rows=Array.from({length:63},(_,i)=>({...rec(i),at:i+1,pinned:i<60}));
+  a.archiveWakes=new Map([[rows[60],Date.now()-61000]]);
+  a.loadArchive(rows);await a.saveQ.archive.chain;
+  assert.equal(JSON.parse(disk.history).length,61);
+  a.finishArchiveWake([]);await a.saveQ.archive.chain;
+  assert.equal(a.archived.length,60);assert(a.archived.every(z=>z.pinned));
+});
+test("保护清单无法核实或外部修改归档时不丢记录",async()=>{
+  for(const failure of ["guard","write"]){
+    const {a,env,disk,notes}=setup();
+    const rows=Array.from({length:77},(_,i)=>({...rec(i),at:i+1}));
+    disk.history=a.archiveSnapshot=JSON.stringify(rows);
+    if(failure==="guard")env.exec=async()=>({code:1,stdout:"{}"});
+    else disk.history="external";
+    a.loadArchive(rows);await a.saveQ.archive.chain;
+    assert.equal(a.archived.length,77);assert(notes.length);
+    assert.equal(disk.history,failure==="guard"?JSON.stringify(rows):"external");
+  }
+});
+test("核验期间新来的归档和刚开始唤醒的旧记录都不会被旧快照覆盖",async()=>{
+  const {a,env,disk}=setup();
+  const rows=Array.from({length:77},(_,i)=>({...rec(i),at:i+1}));
+  const exec=env.exec;
+  let first=true;
+  env.exec=async(...args)=>{
+    if(first){
+      first=false;
+      a.archiveWakes=new Map([[rows[0],Date.now()]]);
+      a.archive(rec(100));
+    }
+    return exec(...args);
+  };
+  a.loadArchive(rows);
+  await a.saveQ.archive.chain;
+  await a.saveQ.archive.chain;
+  const kept=JSON.parse(disk.history);
+  assert.equal(kept.length,60);
+  assert.equal(kept[0].session,id(100));
+  assert.equal(kept.at(-1).session,id(0));
+  assert(!kept.some(z=>z.session===id(1)));
+});
+test("归档过程中撤回临时记录不牺牲旧入口",async()=>{
+  const t=term(90);
+  const {a,disk,step,env}=setup([t]);
+  const rows=Array.from({length:60},(_,i)=>({...rec(i),at:i+1}));
+  disk.history=a.archiveSnapshot=JSON.stringify(rows);
+  a.loadArchive(rows);
+  const write=env.writeTextFile;
+  env.writeTextFile=async(...args)=>{t.turn++;return write(...args)};
+  await step("archiveAll");
+  assert.deepEqual(JSON.parse(disk.history).map(z=>z.session).sort(),rows.map(z=>z.session).sort());
 });
 test("休眠、置顶、无编号、运行中、共享标签与新增会话",async()=>{
   const terms=[term(1),term(2,{pinned:true,tab:"pair"}),term(3,{tab:"pair"}),term(4,{status:"working"}),term(5,{labels:{}})];

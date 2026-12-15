@@ -698,9 +698,11 @@ export default class HualunBg extends View {
         if (action) {
           const op=action==="put" && this.query.view==="value"?"put-advised":action;
           const result=await exec(bin,[op,...actionTargets],{timeout:180000});
-          if(action==="put" || action==="restore")run("hualun-agents.archive_refresh");
           const report=JSON.parse(result.stdout);
           if(report.error || result.code!==0)throw Error();
+          if(action==="put" || action==="restore" || action==="unprotect") {
+            try { run("hualun-agents.archive_refresh"); } catch {} // 侧栏未加载也要刷新管家本页
+          }
           notify({title:"完成 "+report.done+" 条，跳过 "+report.skipped+" 条",body:Object.keys(report.reasons||{}).join("、")||(report.skipped?"来源或文件已经变化":""),level:report.skipped?"warning":"info"});
         }
         if(opening && !this.centerData) {

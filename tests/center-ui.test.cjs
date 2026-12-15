@@ -1,20 +1,20 @@
 const {test}=require("node:test"), assert=require("node:assert/strict"),fs=require("node:fs");
 const src=fs.readFileSync(process.env.BG_UI_SOURCE||__dirname+"/../mods/hualun-bg/main.js","utf8");
 function mount(){
- const click={},labels={},calls=[],cx={notify(){}},replies=[],texts=[];
+ const click={},labels={},calls=[],commands=[],cx={notify(){}},replies=[],texts=[];
  const el=()=>new Proxy({},{get:(t,k,o)=>(...args)=>{
    if(k==="when"&&args[0])args[1](o);
    if(k==="child"&&typeof args[0]==="string")texts.push(args[0]);
    return o;
  }});
- const View=Function("div","h_flex","v_flex","Input","notify","home","exec","fmtMem",
+ const View=Function("div","h_flex","v_flex","Input","notify","home","exec","fmtMem","run",
   "return class {"+src.slice(src.indexOf("  async loadCenter("),src.indexOf("  render(cx) {"))+"}")(el,el,el,{new:el},()=>{},()=>"/mock",
-  async (bin,args)=>{calls.push(args);return{code:0,stdout:JSON.stringify(replies.shift())}},String);
+  async (bin,args)=>{calls.push(args);return{code:0,stdout:JSON.stringify(replies.shift())}},String,cmd=>commands.push(cmd));
  const v=new View();
  Object.assign(v,{center:"history",query:{term:"",page:0},selected:new Set(),findCenter:{value:()=>"",set_value(){}},
  renderChip:(p,id,l,on,fn)=>{click[id]=()=>fn(null,cx);labels[id]=l;return el()}});
  const draw=()=>{for(const k in click)delete click[k];for(const k in labels)delete labels[k];texts.length=0;v.renderCenter({});};
- return {v,cx,calls,replies,labels,texts,click,draw,tap:id=>{draw();if(["history","recycle","projects"].includes(id))return v.switchCenter(id,cx);return click["center-"+id]()}};
+ return {v,cx,calls,commands,replies,labels,texts,click,draw,tap:id=>{draw();if(["history","recycle","projects"].includes(id))return v.switchCenter(id,cx);return click["center-"+id]()}};
 }
 test("选择只覆盖当前页允许项，确认之前不发动作",async()=>{
  const {v,calls,replies,tap}=mount();
@@ -33,7 +33,7 @@ test("项目按完整目录筛选，回收站不继承勾选",async()=>{
  assert.equal(v.selected.size,0);assert.equal(v.query.project,"");
 });
 test("自定义天数、保护单条不误用原勾选、解除保护",async()=>{
- const {v,calls,replies,tap}=mount();
+ const {v,calls,commands,replies,tap}=mount();
  v.ageCenter={value:()=>"47",set_value(){}};
  const item={key:"x",guard:"stable",can:true,size:8};
  replies.push({rows:[item]});
@@ -48,6 +48,7 @@ test("自定义天数、保护单条不误用原勾选、解除保护",async()=>
  replies.push({done:1,skipped:0},{rows:[]});
  await tap("guardx");
  assert.deepEqual(calls[3],["unprotect","stable"]);
+ assert.deepEqual(commands,["hualun-agents.archive_refresh"]);
  v.ageCenter.value=()=>"-2";await tap("customDays");assert.equal(calls.length,5);
 });
 test("未改筛选不跳页，回写实际天数，保护后仅保留仍可操作的勾选",async()=>{

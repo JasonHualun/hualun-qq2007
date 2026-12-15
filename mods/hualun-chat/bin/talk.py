@@ -1554,7 +1554,8 @@ def _open_files(pid, needle, *, strict=False):
     return [l[1:] for l in out.splitlines() if l.startswith("n") and needle in l]
 
 def _codex_side(meta):
-    return bool(meta.get("attached_thread")) or meta.get("thread_source") == "tui_side_chat"
+    # 旁问占用输入框，明确标为子代理的附属记录不占用。未知的附属线程仍按旁问拦截。
+    return meta.get("thread_source") == "tui_side_chat" or (bool(meta.get("attached_thread")) and not _codex_subagent(meta))
 
 
 def _codex_subagent(meta):
@@ -1592,8 +1593,8 @@ def codex_card(pid):
     return {key: data.get(key) for key in ("question", "resolvedQuestion")}
 
 
-def _idle_codex_target(pid, sid, tagged_pid):
-    """闲置时 Codex 会关闭文件。只认同一进程贴的会话号，不按目录、时间或最近修改猜。"""
+def _tagged_codex_target(pid, sid, tagged_pid):
+    """闲置或由后台服务持有文件时，前台可能没有打开记录。只认同一进程标记的唯一主线。"""
     denied = {"ready": False, "sideOpen": False, "empty": False}
     if not UUID_RE.fullmatch(sid or "") or str(pid) != str(tagged_pid):
         return denied
@@ -1619,7 +1620,7 @@ def codex_target(pid, include_question=False, sid="", tagged_pid=""):
     except (OSError, ValueError, subprocess.SubprocessError):
         return None if include_question else {"ready": False, "sideOpen": False, "empty": False}
     if not include_question and not opened and (sid or tagged_pid):
-        return _idle_codex_target(pid, sid, tagged_pid)
+        return _tagged_codex_target(pid, sid, tagged_pid)
     records = [(p,m) for p,m in opened if not _codex_subagent(m) or _codex_side(m)]
     primary = codex_primary_files(pid, records)
     if len(primary) != 1 or len(records) != 1:

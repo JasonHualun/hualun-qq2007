@@ -302,6 +302,8 @@ const parseBtwAgy = (screen, q) => {
 };
 const normMsg = (s) => String(s || "").replace(/\r\n/g, "\n").trim();
 const codexItem = (item) => Boolean(item.codexPid || item.isCodexTarget);
+const codexSessionOf = g => g.labels?.["qq.agent"] === "codex" && g.foreground?.pid &&
+  String(g.labels["qq.pid"]) === String(g.foreground.pid) ? g.labels["qq.session"] : null;
 const wakeOf = addr => shared("hualun.waking")?.[addr];
 function trustAgent(g) {
   if (g?.state !== "live" || !g.foreground?.pid || shellOf(g)) return "";
@@ -646,7 +648,7 @@ export default class Chat extends View {
         let nextLabel = isHarness ? "本地模型 · DeepSeek Harness" : isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isPi ? "Pi" : isCodebuddy ? "CodeBuddy" : isDoubao ? "豆包" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
         this.isAgy = isAgy;
         this.isCodex = isCodex;
-        this.codexTarget = isCodex ? { addr, pid: g.foreground?.pid } : null;
+        this.codexTarget = isCodex ? { addr, pid: g.foreground?.pid, session: codexSessionOf(g) } : null;
         this.isHarness = isHarness;
         this.isPi = isPi;
         this.isCodebuddy = isCodebuddy;
@@ -1540,7 +1542,7 @@ export default class Chat extends View {
           if (!exists) return;
           if (addr === this.shown) {
             this.asleep = this.working = false;
-            this.codexTarget = wake.agent === "codex" ? { addr, pid: g.foreground.pid } : null;
+            this.codexTarget = wake.agent === "codex" ? { addr, pid: g.foreground.pid, session: codexSessionOf(g) } : null;
             this.isCodex = Boolean(this.codexTarget);
           }
           // 当前对话先刷新已恢复的历史，避免把以前发过的同一句误认为本次已送达。
@@ -1635,6 +1637,8 @@ export default class Chat extends View {
   }
 
   dispatchPending(cx, item, isRetry = false) {
+    // 新消息和手动「插队发」允许在工作中补充。自动出队时若又忙起来，继续等空闲。
+    const autoFlush = item.status === "waiting" && !isRetry;
     if ((item.queueKey === item.addr && wakeOf(item.addr)) || this.codexSide.has(item.addr) || this.sideRunning.has(item.addr)) {
       item.status = "waiting";
       this.saveCodexOutbox();
@@ -1657,6 +1661,7 @@ export default class Chat extends View {
     item.error = "";
     item.paused = false;
     item.cardWait = false;
+    item.targetWait = false;
     item.trustDenied = false;
     if (codexItem(item)) this.saveCodexOutbox();
     cx.notify();
@@ -1713,15 +1718,19 @@ export default class Chat extends View {
         if (item.attempt !== attempt) return;
         const codex = codexItem(item) || (item.queueKey === item.addr && lastG?.status?.app === "codex");
         if (codex) {
-          if (lastG?.status?.app !== "codex" || !lastG.foreground?.pid ||
-              (item.codexPid && item.codexPid !== lastG.foreground.pid)) throw new Error("Codex 会话已变化，请核对目标");
-          item.codexPid = lastG.foreground.pid;
           const checked = lastG;
-          const ready = await this.checkCodexTarget(item.addr, item.codexPid, lastG.turn === 0, lastG);
+          const app = checked?.status?.app;
+          const pid = app === "codex" && checked.foreground?.pid;
+          const session = checked && codexSessionOf(checked);
+          if ((app && app !== "codex") || (checked?.state && checked.state !== "live") ||
+              (item.codexPid && pid && item.codexPid !== pid) ||
+              (item.codexSession && session && item.codexSession !== session))
+            throw new Error("Codex 会话已变化，请核对目标");
+          if (pid) item.codexPid = pid;
+          if (session) item.codexSession = session;
+          const ready = Boolean(pid && (!item.codexSession || session)) &&
+            await this.checkCodexTarget(item.addr, pid, checked.turn === 0, checked);
           if (item.attempt !== attempt) return;
-          if (!ready && !this.codexSide.has(item.addr) && !this.sideRunning.has(item.addr)) {
-            throw new Error("未确认主对话，未发送");
-          }
           if (ready) {
             const latest = await exec("hc", ["get", item.addr, "--json"]);
             if (latest.code !== 0) throw new Error("Codex 会话已变化，请核对目标");
@@ -1733,8 +1742,9 @@ export default class Chat extends View {
               throw new Error("Codex 会话已变化，请核对目标");
             effSt = stateOf(lastG);
           }
-          if (!ready || this.codexSide.has(item.addr) || this.sideRunning.has(item.addr) || (effSt === "working" && !isRetry)) {
+          if (!ready || this.codexSide.has(item.addr) || this.sideRunning.has(item.addr) || (effSt === "working" && autoFlush)) {
             item.status = "waiting";
+            item.targetWait = !ready && !this.codexSide.has(item.addr) && !this.sideRunning.has(item.addr);
             this.saveCodexOutbox();
             cx.notify();
             return;
@@ -1849,7 +1859,7 @@ export default class Chat extends View {
         }
         item.status = "failed";
         // 报错一律给人话，原文只放进悬停提示，不糊屏幕上
-        item.error = raw === "__asleep__" ? ASLEEP : raw === "未确认主对话，未发送" ? raw : hcErr(raw);
+        item.error = raw === "__asleep__" ? ASLEEP : raw === "Codex 会话已变化，请核对目标" ? raw : hcErr(raw);
         item.errRaw = raw === "__asleep__" ? "" : raw.slice(0, 300);
         if (codexItem(item)) this.saveCodexOutbox();
         notify({ title: "没发出去", body: item.error, level: "warning" });
@@ -1869,8 +1879,9 @@ export default class Chat extends View {
       const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
       const labels = terminal?.labels || {};
       const tagged = !!(labels["qq.session"] || labels["qq.pid"]);
-      const idle = terminal && ["idle","done"].includes(stateOf(terminal)) && !this.codexSide.has(addr);
-      const hint = idle && tagged && labels["qq.agent"] === "codex"
+      const status = stateOf(terminal);
+      // daemon 模式下工作中的 rollout 也可能只在 app-server 打开。沿用空闲时的 PID + 会话号核验。
+      const hint = ["idle","done","working"].includes(status) && !this.codexSide.has(addr) && tagged && labels["qq.agent"] === "codex"
         ? [String(labels["qq.session"] || ""), String(labels["qq.pid"] || "")] : [];
       const r = await exec("python3", [script, "codex-target", String(pid), ...hint], { timeout: 6000 });
       const result = JSON.parse(r.stdout);
@@ -1878,7 +1889,14 @@ export default class Chat extends View {
       if (result.sideOpen) this.codexSide.add(addr);
       else if (result.ready && !result.fromLabel) this.codexSide.delete(addr);
       if (this.codexSide.has(addr) || (result.fromLabel && !hint.length)) return false;
-      return result.ready === true || (firstTurn && !tagged && result.empty === true);
+      if (result.fromLabel) {
+        // 后台服务的文件列表无法说明键盘焦点；只允许向可见的主输入框插话。
+        const rd = await exec("hc", ["read", addr, "--lines", "0"], {timeout:3000});
+        const tail = (rd.stdout || "").trimEnd().split("\n").slice(-10);
+        if (rd.code !== 0 || (status === "working" && !tail.some(l => /^\s*›(?:\s|$)/.test(l))) ||
+            tail.some(l => /Ask a follow-up question|Side from main thread|⌃c to archive|│.*(?:›|\? for shortcuts)/i.test(l))) return false;
+      }
+      return result.ready === true || (firstTurn && status !== "working" && !tagged && result.empty === true);
     } catch { return false; }
   }
 
@@ -2301,7 +2319,8 @@ export default class Chat extends View {
     // 唤醒前的缓存可能还是旧进程，不能把新消息绑定到旧 PID 或 shell。
     const codexPid = !wake && !grp?.parent && to === this.codexTarget?.addr ? this.codexTarget.pid : null;
     const isCodexTarget = wake ? wake.agent === "codex" : Boolean(codexPid || (!grp?.parent && to === this.addr && (this.isCodex || queue.some(codexItem))));
-    const shouldWait = !grp?.parent && to === this.addr && (wake || this.working || this.codexSide.has(to) || hasBusyPending);
+    const shouldWait = !grp?.parent && to === this.addr &&
+      (wake || (this.working && !codexPid) || this.codexSide.has(to) || this.sideRunning.has(to) || hasBusyPending);
     const { baseMeCount, baseTail } = this.snapshotBase(queueKey);
     const item = {
       id: ++this.pendingSeq,
@@ -2315,6 +2334,7 @@ export default class Chat extends View {
       baseMeCount,
       baseTail,
       codexPid,
+      codexSession: codexPid ? this.codexTarget.session : null,
       isCodexTarget,
       paused: Boolean(isCodexTarget && queue.some((p) => p.status === "waiting" && p.paused)),
       status: shouldWait ? "waiting" : "sending",
@@ -2621,6 +2641,7 @@ export default class Chat extends View {
           : isWaiting && wake?.trust && !wake.trust.accepted ? "等你确认信任后自动发"
           : isWaiting && wake ? "等它醒来后自动发"
           : isWaiting && this.codexSide.has(pm.addr) ? "排队中（等旁问关闭）"
+          : isWaiting && pm.targetWait ? "排队中（空闲后核对主对话再发）"
           : cardWait
             ? "⚡ 先完成上面的拍板卡，拍完自动发"
             : isWaiting

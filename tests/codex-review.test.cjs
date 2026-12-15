@@ -365,6 +365,84 @@ test("闲置单聊带上进程和会话标签，核验后标签改变或打开�
   }
 });
 
+function workingCodex() {
+  const f=fixture(), c=new f.Chat(), {env}=f;
+  c.codexTarget={addr:"one",pid:42};
+  env.state="working";env.turn=5;
+  env.labels={"qq.agent":"codex","qq.pid":"42","qq.session":"01234567-89ab-cdef-0123-123456789abc"};
+  env.result={ready:true,fromLabel:true,sideOpen:false};
+  env.screen="Working (esc to interrupt)\n\n› Add a follow-up\n\n← for agents · ? for shortcuts";
+  return {...f,c};
+}
+test("工作中的 Codex 文件由后台服务持有，主输入框和标签已核实就原生插话，不发 Esc",async()=>{
+  const {c,cx,settle,sends,env}=workingCodex();
+  c.send(cx,"补充要求");await settle();
+  assert.deepEqual(env.checks,[["codex-target","42",env.labels["qq.session"],"42"]]);
+  assert.deepEqual(sends,["补充要求"]);assert.deepEqual(env.keys,[]);
+  assert.equal(c.pendingByAddr.get("one")[0].status,"queued");
+  c.send(cx,"下一条");await settle();assert.deepEqual(sends,["补充要求"]);
+  c.reconcilePending("one",[{who:"me",text:"补充要求"}]);
+  c.flushWaiting(cx,"one");await settle();assert.deepEqual(sends,["补充要求"]);
+  env.state="idle";c.flushWaiting(cx,"one");await settle();assert.deepEqual(sends,["补充要求","下一条"]);
+});
+
+test("工作中不确定时保留原消息，前后台空闲后重新核验仅发一次",async()=>{
+  for(const background of [true,false]){
+    const {c,cx,settle,sends,env}=workingCodex();
+    env.result={ready:false,sideOpen:false,empty:true};
+    c.send(cx,"等核对");await settle();
+    const item=c.pendingByAddr.get("one")[0];
+    assert.equal(item.status,"waiting");assert(item.targetWait);assert.equal(item.error,"");
+    assert.deepEqual(sends,[]);
+    if(background)c.shown="two";
+    env.result={ready:true,fromLabel:true};env.state="done";
+    for(let n=0;n<2;n++){
+      if(background)c.flushWaitingBg(cx);else c.load(cx,true);
+      await settle();
+    }
+    assert.deepEqual(sends,["等核对"]);
+  }
+});
+
+test("工作中手动插队也核对主线，旁问、读屏失败及空白未标记首轮都不冒发",async()=>{
+  for(const mode of ["normal","side","split","readFail","first","unknown"]){
+    const {c,cx,settle,sends,env}=workingCodex();
+    c.codexTarget=null;
+    if(mode==="side")env.result={ready:false,sideOpen:true};
+    if(mode==="split")env.screen="›  │› Ask a follow-up question\n    │ ? for shortcuts";
+    if(mode==="readFail")env.readError=true;
+    if(mode==="first"){env.turn=0;env.labels={};env.result={ready:false,empty:true}}
+    if(mode==="unknown")env.result={ready:false,empty:false,sideOpen:false};
+    c.send(cx,"插队");const item=c.pendingByAddr.get("one")[0];
+    assert.equal(item.status,"waiting");
+    c.dispatchPending(cx,item,true);await settle();
+    assert.equal(item.status,mode==="normal"?"queued":"waiting",mode);
+    assert.deepEqual(sends,mode==="normal"?["插队"]:[],mode);
+  }
+});
+
+test("工作中自动排队不能串到同一进程切换后的另一主线",async()=>{
+  const {c,cx,settle,sends,env}=workingCodex();
+  env.result={ready:false};c.send(cx,"原主线");await settle();
+  env.state="idle";env.labels["qq.session"]="new-session";env.result={ready:true};
+  c.flushWaiting(cx,"one");await settle();
+  assert.deepEqual(sends,[]);assert.match(c.pendingByAddr.get("one")[0].error,/会话已变化/);
+});
+
+test("前台直接打开主记录时不依赖标签；后台持有时切到旁问不能因主线空闲误发",async()=>{
+  const {c,cx,settle,sends,env}=workingCodex();
+  env.labels={};env.result={ready:true,sideOpen:false};env.screen="";
+  c.send(cx,"直接插话");await settle();
+  assert.deepEqual(sends,["直接插话"]);
+  const f=workingCodex();
+  f.env.screen="›  │› Ask a follow-up question\n    │ ? for shortcuts";
+  f.c.send(f.cx,"暂存");await f.settle();
+  f.env.state="idle";f.c.load(f.cx,true);await f.settle();
+  assert.deepEqual(f.sends,[]);
+  f.env.screen="› Ask Codex to do anything";f.c.load(f.cx,true);await f.settle();
+  assert.deepEqual(f.sends,["暂存"]);
+});
+
 test("切到后台后，闲置单聊的排队消息也核对相同标签",async()=>{
   const {Chat,cx,settle,sends,env}=fixture(),c=new Chat();
   env.labels={"qq.agent":"codex","qq.session":"01234567-89ab-cdef-0123-123456789abc","qq.pid":"42"};

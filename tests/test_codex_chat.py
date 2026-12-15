@@ -307,6 +307,23 @@ class IdleCodexTarget(unittest.TestCase):
                 self.assertFalse(self.check(self.path,other)["ready"])
         self.assertTrue(self.check(self.path)["ready"])
 
+    def test_main_with_multiple_subagents_but_not_a_side_chat(self):
+        self.write()
+        paths = [self.path]
+        for i, fields in enumerate([{"thread_source":"subagent"}, {"source":{"subagent":{"thread_spawn":{}}}},
+                                    {"source":"subagent","attached_thread":True}]):
+            child = self.path.with_name(f"rollout-child-{i}.jsonl")
+            child.write_text(json.dumps(dict(type="session_meta",payload={"id":str(i),**fields})))
+            paths.append(child)
+        self.assertTrue(self.check(*paths)["ready"])
+        self.assertFalse(self.check(*paths[1:])["ready"])
+        side=self.path.with_name("rollout-side.jsonl")
+        side.write_text(json.dumps(dict(type="session_meta",payload={"id":"s","thread_source":"tui_side_chat",
+                                                                    "forked_from_id":self.sid})))
+        result=self.check(*paths,side)
+        self.assertTrue(result["sideOpen"])
+        self.assertFalse(result["ready"])
+
     def test_failed_lsof_is_not_a_verified_empty_list(self):
         self.write()
         for result in ({"side_effect":OSError()},{"return_value":"p43\n"},{"return_value":""}):

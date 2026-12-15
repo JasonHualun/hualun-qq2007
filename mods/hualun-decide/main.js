@@ -69,7 +69,11 @@ export default class Decide extends View {
     });
     // 多选题「改口 / 自己说」：在卡片上直接打字，点「勾好了，下一题」时一起填进去
     this.say = InputState.new({ placeholder: "在这里写你想说的，写完按回车" });
-    this.say.on("submit", () => (shared("hualun.choice")?.multi ? this.next() : this.sayOne()));
+    this.say.on("submit", () => {
+      if (!this.sayOn) return;
+      if (shared("hualun.choice")?.multi) this.next();
+      else this.sayOne();
+    });
   }
 
   // 拉取拍板来源对话的最后一条 AI 说明，供拍板条内就地阅读（支持全部 6 家引擎）。
@@ -161,6 +165,8 @@ export default class Decide extends View {
     const batch = c?.codex ? JSON.stringify([c.addr, c.codex.pid, c.codex.id]) : "";
     const key = this.syncKey(c);
     if (batch === this.batch && key === this.editorKey && mode === undefined) return;
+    // InputState 比输入框本身活得久，切题、收起或撤卡时不能让隐藏输入框继续接收回车。
+    if (this.sayOn) this.say.blur();
     if (this.batch && this.editorKey != null) {
       const old = this.editors.get(this.editorKey) ?? {};
       old.mode = this.mode;
@@ -212,6 +218,7 @@ export default class Decide extends View {
     }
     if (!c || !text || this.batch || this.editorKey !== this.syncKey(c)) return;
     setShared("hualun.otherText", { addr: c.addr, text });
+    this.say.blur();
     this.sayOn = false;
     this.say.set_value("");
     run("hualun-agents.card_say");
@@ -221,16 +228,29 @@ export default class Decide extends View {
     const c = shared("hualun.choice");
     if (!c?.multi || this.batch || this.editorKey !== this.syncKey(c)) return;
     setShared("hualun.otherText", this.sayOn ? { addr: c.addr, text: this.say.value() } : null);
+    if (this.sayOn) this.say.blur();
     this.sayOn = false;
     this.say.set_value("");
     run("hualun-agents.card_next");
   }
-  render() {
+  render(cx) {
     const t = theme();
     const c = shared("hualun.choice");
     const qq = String(shared("hualun.skin") || "QQ冰蓝").startsWith("QQ");
+    const retry = c?.codex && c.retry && c.retry !== this.retry &&
+      this.editorAddr === c.addr && this.editorKey === c.step && this.sayOn;
+    this.retry = c?.retry;
     this.syncEditor(c);
     if (!c) return div();
+    if (retry && !c.busy && this.sayOn) {
+      const batch = this.batch, mode = this.mode;
+      cx.timer.after(30, () => {
+        const active = shared("hualun.choice");
+        if (this.batch === batch && this.mode === mode && active?.codex?.id === c.codex.id &&
+            active.addr === c.addr && active.codex.pid === c.codex.pid && active.step === c.step && !active.busy)
+          this.say.focus();
+      });
+    }
     // 按按钮文字估算要几排，自动调卡片高度（问题区约 50，每排按钮 32）。
     const est = c.items.map((x) => Math.min(260, 50 + [...(c.codex ? x.label : zhChoice(x.label))].reduce((w, ch) => w + (ch.charCodeAt(0) > 255 ? 12 : 7), 0)));
     let rows = 1, line = 0;
@@ -319,6 +339,7 @@ export default class Decide extends View {
             if (x.n !== otherN) return run(`hualun-agents.card_${x.n}`);
             this.sayOn = !this.sayOn;
             if (this.sayOn) this.say.focus();
+            else this.say.blur();
             cx?.notify?.();
           });
         const label = (color, bold) => [

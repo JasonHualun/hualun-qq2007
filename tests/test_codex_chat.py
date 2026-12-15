@@ -116,7 +116,7 @@ class CodexChat(unittest.TestCase):
     def test_side_archive_checks_selection_before_enter(self):
         calls = []
         meta = {"main":{"id":"parent"}, "child":{"source":{"subagent":{}}},
-                "side":{"thread_source":"tui_side_chat","forked_from_id":"parent"}}
+                "side":{"id":"s","thread_source":"tui_side_chat","forked_from_id":"parent"}}
         def opened(*args):
             paths = ["main", "child"]
             if calls and calls[-1] != "enter":
@@ -153,6 +153,61 @@ class CodexChat(unittest.TestCase):
         self.assertEqual(talk.codex_primary_files(1, [side, primary]), ["main"])
         self.assertEqual(talk.codex_primary_files(1, [side]), [])
 
+    def test_split_side_close_verified_keys(self):
+        main = ("parent", {"id":"p"})
+        side = ("child", {"id":"s","thread_source":"tui_side_chat","forked_from_id":"p"})
+        header = "main │ 解释时间… ×     +  ›\n"
+        focused = header + "      │› Ask a follow-up question\n      │ ← for agents · ? for shortcuts"
+        left = header + "›     │\n? for shortcuts · ⌃/ for side │"
+        dialog = "This will remove it from Side chats. Archive “时间”? Cancel Archive Enter confirm"
+        self.assertEqual(talk.codex_side_screen(left),"main")
+        self.assertEqual(talk.codex_side_screen(focused),"focused")
+        self.assertEqual(talk.codex_side_screen("› Ask a follow-up question\n? for shortcuts"),"")
+        for mode in ("auto","manual","wrong","unfinished","changed","draft","lost","busy","stillOpen","noFocus"):
+            with self.subTest(mode=mode):
+                keys = []
+                def records(*args):
+                    if keys and keys[-1]==["enter"] and mode!="stillOpen":
+                        return [main]
+                    if keys and mode=="changed":
+                        return [main,("other",{**side[1],"id":"new"})]
+                    return [main,side]
+                def hc(argv,**kw):
+                    if argv[1]=="get":
+                        return json.dumps({"state":"live","address":"t1","foreground":{"pid":42},
+                                           "status":{"app":"codex","state":"working" if mode=="busy" else "idle"}})
+                    if argv[1]=="read":
+                        if keys and keys[-1] == ["right"] and mode=="lost":
+                            return "returned to main"
+                        if keys and keys[-1] in (["ctrl+c"],["right"]):
+                            return dialog
+                        if mode=="noFocus" or (mode=="manual" and not keys):
+                            return left
+                        return focused.replace("Ask a follow-up question","draft") if mode=="draft" else focused
+                    self.assertEqual(argv[1],"keys")
+                    keys.append(argv[3:])
+                    return ""
+                with patch.dict("os.environ",{"HC_TERMINAL_ID":""}), patch("time.sleep"), \
+                     patch.object(talk,"codex_open_records",side_effect=records), \
+                     patch.object(talk,"codex_side_answer",return_value="" if mode=="unfinished" else "answer"), \
+                     patch.object(talk.subprocess,"check_output",side_effect=hc):
+                    result=talk.close_codex_side("t1","42","old" if mode=="wrong" else "s",
+                                                 opened=("p","child","s") if mode=="auto" else None)
+                self.assertEqual(result["ok"],mode in ("auto","manual"))
+                expected=[["ctrl+c"],["right"],["enter"]]
+                self.assertEqual(keys,{"auto":expected,"manual":[["ctrl+x","right"],*expected],
+                    "noFocus":[["ctrl+x","right"]],"changed":expected[:1],"lost":expected[:2],
+                    "stillOpen":expected}.get(mode,[]))
+
+    def test_open_side_is_not_a_changed_question(self):
+        main=("m",{"id":"p"})
+        side=("s",{"id":"s","thread_source":"tui_side_chat","forked_from_id":"p"})
+        with patch.object(talk,"codex_open_records",return_value=[main,side]):
+            self.assertEqual(talk.codex_target(1,True),{"sideOpen":True})
+            self.assertFalse(talk.codex_target(1)["ready"])
+        self.assertIsNone(talk.codex_side_pair([main,("s",{**side[1],"forked_from_id":"other"})]))
+        self.assertIsNone(talk.codex_side_pair([main,side,side]))
+
     def test_side_answer_requires_matching_completed_turn(self):
         events = [dict(type="response_item", payload=x) for x in
                   [user, msg("commentary", "working"), msg("final_answer", "answer")]]
@@ -163,6 +218,10 @@ class CodexChat(unittest.TestCase):
         events.append(dict(type="event_msg", payload=dict(type="task_complete")))
         self.assertEqual(result("other"), "")
         self.assertEqual(result("test"), "answer")
+        events.append(dict(type="response_item",payload=user))
+        self.assertEqual(result("test"), "")
+        self.assertEqual(result(None), "")
+        events.pop()
         footer = ("<oai-mem-citation><citation_entries>MEMORY.md:1-2|note=[demo]</citation_entries>"
                   "<rollout_ids>abc</rollout_ids></oai-mem-citation>")
         for body, shown in [("回答"+footer,"回答"), ("回答\n"+footer,"回答"),

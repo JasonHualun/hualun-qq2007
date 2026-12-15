@@ -19,7 +19,7 @@ function fixture(count = 3) {
   const sent = [], asked = [], warnings = [], buttons = {};
   const env = {pid:7, sideOK:true};
   const exec = async (cmd, args, opts) => {
-    if (cmd === "python3" && args[1] === "codex-question") return {code:0,stdout:JSON.stringify(card)};
+    if (cmd === "python3" && args[1] === "codex-question") return {code:0,stdout:JSON.stringify(env.sideOpen ? {sideOpen:true} : card)};
     if (cmd === "python3" && args[1] === "btw-codex") {
       asked.push(args[4]);
       if (env.pauseSide) await env.pauseSide;
@@ -60,7 +60,8 @@ function fixture(count = 3) {
     }});
     return element;
   };
-  const input = {raw:"",value(){return this.raw},set_value(v){this.raw=v},focus(){}};
+  const input = {raw:"",focused:false,value(){return this.raw},set_value(v){this.raw=v},
+    focus(){this.focused=true},blur(){this.focused=false}};
   const Decide = Function("View","shared","setShared","run","div","v_flex","h_flex","Input","TextView","theme",
     decide.slice(decide.indexOf("const SKIN_KEY")).replace("export default class Decide","return class Decide"))(
       class {}, shared,setShared,run,div,div,div,{new:div},{markdown:div},()=>({}));
@@ -74,7 +75,7 @@ function fixture(count = 3) {
   const show = () => {
     const c = render.call(a,shared,[{address:"t1",state:env.lost ? "gone":"live"},{address:"t2",state:"live"}],()=>new Set(["other"]),env);
     setShared("hualun.choice",c);
-    d.render();
+    d.render({timer:{after:(_,f)=>f()}});
     return c;
   };
   const click = id => buttons["dc-"+id]({}, {notify(){}});
@@ -122,12 +123,42 @@ test("单题空白不能提交，旁问失败不回退给主对话，手动自�
   assert.deepEqual(sent,[["send","--if","idle","t1","我的回答：暂不决定"]]);
 });
 
-test("对话进程变化时禁止旁问和发送",async()=>{
+test("对话进程变化时禁止旁问和发送，同一题同一错误只弹一次",async()=>{
   const {show,click,input,sent,env,asked,warnings} = fixture(1);
   env.pid=8;
   show();click("ask");show();click("say");await settle();
   show();click("write");show();input.set_value("甲");click("say");await settle();
-  assert.equal(sent.length+asked.length,0);assert.equal(warnings.length,2);
+  assert.equal(sent.length+asked.length,0);assert.equal(warnings.length,1);
+});
+
+test("第 2/2 题先问清楚，右栏残留时连按只提示一次，关闭后回车提交保留的自填答案",async()=>{
+  const {show,click,input,sent,env,asked,warnings,d}=fixture(2);
+  show();click("2");assert.equal(show().step,1);
+  click("ask");show();input.set_value("哪个时间？");click("say");await settle();
+  assert.match(asked[0],/归档.*哪个时间/);assert.equal(show().explanation,"只归档，保留历史。");
+  env.sideOpen=true;
+  click("write");show();input.set_value("下周再处理");
+  for(let i=0;i<6;i++){
+    input.blur();click("say");await settle();
+    assert.equal(show().busy,false);assert(input.focused);assert.equal(input.value(),"下周再处理");
+  }
+  assert.equal(warnings.length,1);assert.match(warnings[0].title,/关闭旁问/);
+  assert.equal(sent.length,0);assert.equal(asked.length,1);
+  env.sideOpen=false;d.sayOne();await settle();
+  assert.deepEqual(sent,[["send","--if","idle","t1","第1题选第2项：乙\n第2题自填：下周再处理"]]);
+  assert.equal(show(),null);assert.equal(input.focused,false);
+});
+
+test("第二题的追问验证失败后恢复同一输入框，重试可用，切回上一题释放焦点",async()=>{
+  const {show,click,input,env,asked,warnings,d}=fixture(2);
+  show();click("1");show();click("ask");show();input.set_value("说清楚");
+  env.pid=99;
+  for(let i=0;i<5;i++){
+    input.blur();d.sayOne();await settle();show();assert(input.focused);
+  }
+  assert.equal(warnings.length,1);assert.equal(asked.length,0);
+  env.pid=7;d.sayOne();await settle();show();assert.equal(asked.length,1);
+  click("back");assert.equal(show().step,0);assert(!input.focused);
 });
 
 test("收起侧栏再展开、前台同步卡抢占再释放，草稿不串卡不丢失",async()=>{

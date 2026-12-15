@@ -721,6 +721,7 @@ export default class Chat extends View {
         if ("plan" in data || data.stamp) this.setTaskPanel(addr, data.plan, st === "blocked");
         this.codexUsage = isCodex ? { addr, windows: data.windows ?? [] } : null;
         if (isCodex && !this.sideRunning.has(addr) && !data.noread) {
+          this.sideTarget = data.sideId ? {addr, pid:g.foreground?.pid, id:data.sideId} : null;
           if (data.sideOpen) this.codexSide.add(addr);
           else if (data.sideOpen === false) this.codexSide.delete(addr);
         }
@@ -1881,6 +1882,32 @@ export default class Chat extends View {
     } catch { return false; }
   }
 
+  closeCodexSide(cx, target) {
+    const {addr, pid, id} = target;
+    if (addr !== this.shown || !pid || !id || this.sideTarget?.id !== id || this.sideTarget.pid !== pid ||
+        !this.codexSide.has(addr) || this.sideRunning.has(addr)) return;
+    this.sideRunning.add(addr);
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
+        const r = await exec("python3", [script, "close-codex-side", addr, String(pid), id], {timeout:30000});
+        const result = JSON.parse(r.stdout);
+        if (r.code !== 0 || !result.ok) return notify({title:result.error || "未确认旁问已关闭",level:"warning"});
+        this.codexSide.delete(addr);
+        if (this.sideTarget?.id === id) this.sideTarget = null;
+      } catch {
+        notify({title:"未确认旁问已关闭，请查看终端",level:"warning"});
+      } finally {
+        this.sideRunning.delete(addr);
+        // 先重读主线和最新消息，再由原队列重新核对目标、按序发送。
+        if (this.shown === addr) this.load(cx, true);
+        else this.flushWaitingBg(cx);
+        cx.notify();
+      }
+    });
+  }
+
   askBtw(cx, addr, q, kind = "claude") {
     let submitted = false, sidePid = null;
     const item = { q, a: "", t: nowHM(), status: "asking" };
@@ -2717,12 +2744,20 @@ export default class Chat extends View {
     const taskAddr = grp?.parent || this.addr;
     const task = this.panel?.key === wantKey ? this.panel : null;
     const planBar = task ? this.renderTaskPanel(task, taskAddr, pal) : null;
+    const side = this.sideTarget;
+    const choice = shared("hualun.choice");
+    const showSide = !grp?.parent && side?.addr === curAddr && this.codexSide.has(curAddr) &&
+      !this.sideRunning.has(curAddr) && !(choice?.addr === curAddr && choice?.busy);
     const compactAddr = grp?.parent || this.addr;
     const compacting = Boolean(compactAddr && this.compactingByAddr?.has(compactAddr));
     return v_flex().size_full().bg(pal.chatBg).rounded(10).border_1().border_color(pal.border).overflow_hidden()
       .on_drop((e, cx) => this.dropFiles(cx, e.paths))
       .on_key_down((e, cx) => { if (e.keystroke === "cmd-f") { cx.stop_propagation(); this.toggleFind(cx, true); } })
       .child(head)
+      .when(Boolean(showSide), el => el.child(h_flex().mx(8).mt(4).px(9).py(4).gap(8).items_center()
+        .bg("#fff3c4").text_color("#7a3d00").text_size(12).rounded(4)
+        .child(div().flex_1().child("旁问仍在右栏，关闭并归档后会继续发送排队消息"))
+        .child(tbtn("ct-close-side", "关闭旁问", cx => this.closeCodexSide(cx, side)).bg(pal.msgBg))))
       .when(Boolean(wake), el => el.child(this.wakeBanner(curAddr, wake)))
       .when(Boolean(planBar), (el) => el.child(planBar))
       .when(Boolean(groupBar), (el) => el.child(groupBar))

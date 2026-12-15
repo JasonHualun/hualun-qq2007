@@ -74,6 +74,11 @@ function fixture() {
   const storage={getItem:k=>memory.get(k),setItem:(k,v)=>memory.set(k,v),removeItem:k=>memory.delete(k)};
   const exec=async(cmd,args)=>{
     if(cmd==="python3"){
+      if(args[1]==="close-codex-side"){
+        (env.closeCalls??=[]).push(args.slice(2));
+        if(env.closed)env.side=false;
+        return {code:0,stdout:JSON.stringify({ok:env.closed})};
+      }
       env.checks.push(args.slice(1));env.onCheck?.();
       return {code:0,stdout:JSON.stringify(env.result || {ready:!env.side,sideOpen:env.side})};
     }
@@ -86,7 +91,7 @@ function fixture() {
   const Chat=Function("exec","sessionStorage","env",cut("const normMsg =", "// 48 个")+ `
     const isWin=()=>false,home=()=>"",shared=k=>env.store[k],setShared=(k,v)=>env.store[k]=v,
       terminals=()=>[env.term],nowHM=()=>"test",notify=()=>{},
-      readTranscript=async()=>({code:0,stdout:JSON.stringify({msgs:env.history,sideOpen:false})});
+      readTranscript=async()=>({code:0,stdout:JSON.stringify({msgs:env.history,sideOpen:env.side,sideId:env.side?"s":null})});
     ${cut("const bgOnly =", "// 先 hc get 确认在干活")}
     return class Chat {
       constructor(){
@@ -319,6 +324,19 @@ test("无 PID 时仍能暂停、重载；长消息不误消，未确认时禁止
   c.flushWaiting(cx,"one");await settle();assert.equal(sends.length,1);
   c.reconcilePending("one",[{who:"me",text:prefix+"甲"}]);c.flushWaiting(cx,"one");await settle();
   assert.deepEqual(sends,[prefix+"甲","下一条"]);
+});
+
+test("关闭旁问按目标去重，失败不发，确认关闭后刷新主对话再恢复队列",async()=>{
+  const {Chat,cx,settle,sends,env}=fixture(),c=new Chat();
+  env.side=true;c.load(cx,true);await settle();
+  assert(c.codexSide.has("one"));c.send(cx,"排队的消息");
+  c.closeCodexSide(cx,{...c.sideTarget,id:"old"});await settle();assert(!env.closeCalls);
+  c.closeCodexSide(cx,c.sideTarget);c.closeCodexSide(cx,c.sideTarget);await settle();
+  assert.deepEqual(env.closeCalls,[["one","42","s"]]);assert.deepEqual(sends,[]);
+  assert.equal(c.pendingByAddr.get("one")[0].status,"waiting");assert(!c.sideRunning.has("one"));
+  env.closed=true;c.closeCodexSide(cx,c.sideTarget);await settle();
+  assert(!c.codexSide.has("one"));assert.equal(c.sideTarget,null);
+  assert.deepEqual(sends,["排队的消息"]);assert.equal(env.checks.length,1);
 });
 
 test("旁问未提交且切走不会锁死；后台真实旁问关闭后才放行",async()=>{

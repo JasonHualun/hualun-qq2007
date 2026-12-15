@@ -2676,6 +2676,14 @@ export default class Agents extends View {
     (this.sendingCodex ??= new Set()).add(q.id);
     // 点击后异步核验时，收起侧栏或弹出另一张卡并不撤回这次点击。
     drafts.set(q.addr, state);
+    // 发送锁只覆盖一次异步调用。相同故障仍允许重试，但不重复弹出相同的通知。
+    const warn = title => {
+      if (ask || custom) state.retry = (state.retry || 0) + 1;
+      if (state.warning === title && state.warningStep === step) return;
+      state.warning = title;
+      state.warningStep = step;
+      notify({ title, level: "warning" });
+    };
     let attempted = false;
     this.cx0?.notify();
     try {
@@ -2684,14 +2692,17 @@ export default class Agents extends View {
       const target = await exec("hc", ["get", q.addr, "--json"], { timeout: 3000 });
       if (check.code !== 0 || (target.code != null && target.code !== 0)) throw new Error();
       const g = JSON.parse(target.stdout);
+      if (fresh?.sideOpen && g.foreground?.pid === q.pid && g.status?.app === "codex")
+        return warn("旁问还开着，请回原聊天点「关闭旁问」后再提交");
       if (drafts.get(q.addr) !== state || state.step !== step ||
           fresh?.id !== q.id || fresh.title !== q.title ||
           JSON.stringify(fresh.options) !== JSON.stringify(q.options) ||
           JSON.stringify(fresh.questions) !== JSON.stringify(q.questions) ||
           (g.state != null && g.state !== "live") || (g.address != null && g.address !== q.addr) ||
           g.foreground?.pid !== q.pid || g.status?.app !== "codex" || !["working", "idle", "done"].includes(g.status?.state)) {
-        return notify({ title: "问题或对话已变化，未发送。请回原聊天确认", level: "warning" });
+        return warn("问题或对话已变化，未发送。请回原聊天确认");
       }
+      state.warning = "";
       if (ask) {
         // 原生旁问独立处理，绝不能回退为向主对话发送一条用户消息。
         const prompt = ["仅解释这道题和选项的实际影响，不执行任务，不视为授权。", item.title,
@@ -2703,7 +2714,7 @@ export default class Agents extends View {
         if (side.code !== 0 || !result.ok || !result.text) throw new Error();
         // 显示被同步菜单打断时，仍保留原问题下的解释。问题已更换则不覆盖新草稿。
         if (drafts.get(q.addr) === state) state.notes[step] = result.text;
-        if (result.warning) notify({ title: result.warning, level: "warning" });
+        if (result.warning) warn(result.warning);
         return;
       }
       const reply = q.questions
@@ -2721,7 +2732,7 @@ export default class Agents extends View {
     } catch {
       const title = !attempted ? (ask ? "旁问未发送，请检查对话后重试" : "对话核验失败，答案未发送，请重试")
         : ask ? "未确认旁问结果，请核对终端。未提交拍板答案" : "未确认选项送达，请核对原聊天后再决定是否重试";
-      notify({ title, level: "warning" });
+      warn(title);
     } finally {
       this.sendingCodex.delete(q.id);
       this.cx0?.notify();
@@ -4636,7 +4647,7 @@ export default class Agents extends View {
       const item = q.questions ? q.questions[step] : q;
       const title = q.questions ? `第 ${step + 1}/${q.questions.length} 题 · ${item.title}` : item.title;
       this.choice = { addr: q.addr, codex: q, step, summary: title, detail: title,
-        busy: Boolean(this.sendingCodex?.has(q.id)), explanation: draft?.notes[step] ?? "",
+        busy: Boolean(this.sendingCodex?.has(q.id)), explanation: draft?.notes[step] ?? "", retry: draft?.retry || 0,
         cur: draft?.answers[step]?.n ?? 0, rec: 0,
         items: item.options.map((label, i) => ({ n: i + 1, label })) };
     } else if (waiting) this.readChoice(waiting, cx);
@@ -4657,7 +4668,11 @@ export default class Agents extends View {
     if (key !== this.pubKey) {
       this.pubKey = key;
       setShared("hualun.choice", pub);
-      run(pub ? "layout.show" : "layout.hide", { id: "decide" });
+      // 忙碌、解释、重试只更新内容，不反复显示同一面板打断输入焦点。
+      if (this.decideVisible !== Boolean(pub)) {
+        this.decideVisible = Boolean(pub);
+        run(pub ? "layout.show" : "layout.hide", { id: "decide" });
+      }
     }
     // 置顶的对话跨项目常驻：切到哪个项目都留在最上面。
     if (this.filter && !collapsed) list = list.filter((a) => a.pinned || a.space === this.filter);

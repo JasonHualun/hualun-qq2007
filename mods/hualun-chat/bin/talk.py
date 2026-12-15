@@ -1111,10 +1111,12 @@ def run_codex(pid, cwd, created_ms=0, sid="", *, exact_file=None, card_only=Fals
             ai["text"] = "\n\n".join(ai["text"])
             msgs.append(ai)
     # 新显示规则也要刷新已打开的旧对话，即使记录文件的修改时间未变。
+    side = codex_side_pair(records)
     return {"stamp": "codex-v2:" + str(os.path.getmtime(f)), "msgs": attach_media(msgs), "activity": tool_label(last_tool),
             "ctx": ctx, "windows": windows, "question": question,
             **panel.fields(), "resolvedQuestion": resolved_question,
-            "sideOpen": any(_codex_side(m) for _, m in records) if records else None}
+            "sideOpen": any(_codex_side(m) for _, m in records) if records else None,
+            "sideId": side[2] if side else None}
 
 # Pi（pi-coding-agent）的会话记录：~/.pi/agent/sessions/--<工作目录>--/<时间>_<会话号>.jsonl，格式官方写在 docs/session-format.md。
 # 第一行 {"type":"session","cwd":...}；对话是 {"type":"message","message":{"role":"user|assistant|toolResult",...}}。
@@ -1622,7 +1624,7 @@ def codex_target(pid, include_question=False, sid="", tagged_pid=""):
     primary = codex_primary_files(pid, records)
     if len(primary) != 1 or len(records) != 1:
         if include_question:
-            return None
+            return {"sideOpen": True} if any(_codex_side(m) for _, m in records) else None
         return {"ready": False, "sideOpen": any(_codex_side(m) for _, m in records), "empty": not opened}
     if include_question:
         return run_codex(pid, "", exact_file=primary[0], card_only=True).get("question")
@@ -1631,10 +1633,24 @@ def codex_target(pid, include_question=False, sid="", tagged_pid=""):
     return {"ready": True, "sideOpen": False}
 
 
+def codex_side_pair(records):
+    """只认唯一主线和由它派生的一条原生旁问。"""
+    if len(records) != 2:
+        return None
+    mains = [m.get("id") for _, m in records if not _codex_side(m) and not _codex_subagent(m)]
+    if len(mains) != 1 or not mains[0]:
+        return None
+    for path, meta in records:
+        if (meta.get("thread_source") == "tui_side_chat" and meta.get("forked_from_id") == mains[0]
+                and meta.get("id") and meta["id"] != mains[0]):
+            return mains[0], path, meta["id"]
+    return None
+
+
 def codex_side_answer(path, question):
     # 只读本次旁问的最后一轮，不把主线摘要、工具内容或中间进度当作答案。
     answer = ""
-    matched = False
+    matched = complete = False
     for line in (_codex_read(path) or "").splitlines():
         try:
             event = json.loads(line)
@@ -1644,12 +1660,85 @@ def codex_side_answer(path, question):
         if event.get("type") == "response_item" and p.get("type") == "message":
             if p.get("role") == "user":
                 text = "\n".join(x.get("text", "") for x in p.get("content", []) if x.get("type") == "input_text")
-                matched, answer = text.strip() == question.strip(), ""
+                matched, answer, complete = question is None or text.strip() == question.strip(), "", False
             elif matched and p.get("role") == "assistant" and p.get("phase") == "final_answer":
                 answer = "\n".join(x.get("text", "") for x in p.get("content", []) if x.get("type") == "output_text")
         elif event.get("type") == "event_msg" and matched and p.get("type") == "task_complete":
-            return codex_display_answer(answer)
+            complete = True
+        elif event.get("type") == "event_msg" and p.get("type") in ("task_started", "turn_aborted"):
+            complete = False
+    return codex_display_answer(answer) if complete and matched else ""
+
+
+def codex_side_screen(text):
+    """0.177.4 右栏只有在获得焦点时才在右下角显示快捷键。隐藏标签仍占用记录。"""
+    lines = text.splitlines()
+    if all(x in text for x in ("This will remove it from Side chats", "Enter confirm", "Cancel", "Archive")):
+        return "confirm"
+    if all(x in text for x in ("Side from main thread", "⌃c to archive", "Ask a follow-up question")):
+        return "legacy"
+    right = [line.rpartition("│")[2].strip() if "│" in line else "" for line in lines]
+    if not any("×" in line and "+" in line for line in right[:3]):
+        return ""
+    if any(re.fullmatch(r"›\s*Ask a follow-up question", line) for line in right[-10:]) and any(
+            "? for shortcuts" in line for line in right[-3:]):
+        return "focused"
+    if any("⌃/ for side" in line.partition("│")[0] for line in lines[-3:]):
+        return "main"
     return ""
+
+
+def close_codex_side(addr, pid, side_id, *, opened=None):
+    import time
+    failed = {"ok": False, "error": "未确认旁问已关闭，请在终端核对右栏。消息仍在排队"}
+    if os.environ.get("HC_TERMINAL_ID") or not re.fullmatch(r"t[a-z0-9]+", addr):
+        return failed
+    def hc(*args):
+        return subprocess.check_output(["hc", *args], text=True, timeout=3, stderr=subprocess.DEVNULL)
+
+    def current():
+        g = json.loads(hc("get", addr, "--json"))
+        status = g.get("status") or {}
+        return (g.get("address", addr) == addr and g.get("state") == "live"
+                and str((g.get("foreground") or {}).get("pid")) == str(pid)
+                and status.get("app") == "codex" and status.get("state") in ("idle", "done"))
+
+    def screen():
+        if not current() or codex_side_pair(codex_open_records(pid)) != pair:
+            return ""
+        return codex_side_screen(hc("read", addr))
+
+    try:
+        pair = codex_side_pair(codex_open_records(pid))
+        if not pair or pair[2] != side_id or (opened is not None and pair != opened):
+            return failed
+        if opened is None and (not side_id or not codex_side_answer(pair[1], None)):
+            return {"ok": False, "error": "旁问还没答完，未关闭"}
+        mode = screen()
+        # 只在用户点关闭时才从主栏移到右栏。Ctrl+X S 会切换，不能用它保证焦点。
+        if mode == "main" and opened is None:
+            hc("keys", addr, "ctrl+x", "right")
+            time.sleep(0.35)
+            mode = screen()
+        if mode not in ("focused", "legacy"):
+            return failed
+        hc("keys", addr, "ctrl+c")
+        time.sleep(0.5)
+        if screen() != "confirm":
+            return failed
+        hc("keys", addr, "right")
+        time.sleep(0.2)
+        if screen() != "confirm":
+            return failed
+        hc("keys", addr, "enter")
+        for _ in range(5):
+            time.sleep(0.4)
+            remaining = codex_open_records(pid)
+            if len(remaining) == 1 and remaining[0][1].get("id") == pair[0] and current():
+                return {"ok": True}
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        pass
+    return failed
 
 
 def btw_codex(addr, pid, question):
@@ -1663,20 +1752,12 @@ def btw_codex(addr, pid, question):
         return (g.get("state") == "live" and str((g.get("foreground") or {}).get("pid")) == str(pid)
                 and status.get("app") == "codex" and status.get("state") in ("working", "idle", "done"))
 
-    def side_path(parent):
-        records = codex_open_records(pid)
-        sides = [path for path, meta in records if meta.get("thread_source") == "tui_side_chat"
-                 and meta.get("forked_from_id") == parent]
-        if len(records) == 2 and len(sides) == 1 and any(m.get("id") == parent for _, m in records):
-            return sides[0]
-        return None
-
     def fail(reason):
         return {"ok": False, "error": reason, "submitted": submitted}
 
     submitted = False
     answer = ""
-    warning = "请在终端检查旁问并返回主对话"
+    warning = "旁问还开着，请回原聊天点「关闭旁问」后再提交"
     try:
         records = codex_open_records(pid)
         if len(records) != 1 or _codex_side(records[0][1]) or not current():
@@ -1691,34 +1772,16 @@ def btw_codex(addr, pid, question):
             if time.monotonic() >= deadline:
                 break
             time.sleep(1)
-            path = side_path(parent)
-            if not path:
+            pair = codex_side_pair(codex_open_records(pid))
+            if not pair or pair[0] != parent:
                 continue
-            answer = codex_side_answer(path, question)
+            answer = codex_side_answer(pair[1], question)
             if answer:
                 break
         if not answer:
             return fail("未确认旁问结果，" + warning)
-        # 每次按键前重新检查前台、会话归属和终端最后一屏。焦点变化时不再按键。
-        def ready(*markers):
-            if not current() or side_path(parent) != path:
-                return False
-            tail = hc("read", addr).splitlines()[-55:]
-            return all(any(marker in line for line in tail) for marker in markers)
-
-        if ready("Side from main thread", "⌃c to archive", "Ask a follow-up question"):
-            hc("keys", addr, "ctrl+c")
-            time.sleep(0.5)
-            markers = ("This will remove it from Side chats", "Enter confirm", "Cancel", "Archive")
-            if ready(*markers):
-                hc("keys", addr, "right")
-                if not ready(*markers):
-                    return {"ok": True, "text": answer, "warning": warning}
-                hc("keys", addr, "enter")
-                time.sleep(0.8)
-                remaining = codex_open_records(pid)
-                if len(remaining) == 1 and remaining[0][1].get("id") == parent:
-                    return {"ok": True, "text": answer}
+        if close_codex_side(addr, pid, pair[2], opened=pair)["ok"]:
+            return {"ok": True, "text": answer}
     except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
         pass
     if answer:
@@ -2218,6 +2281,8 @@ def main():
         res = terminal_panel(args[1])
     elif mode == "btw-codex":
         res = btw_codex(*args[1:4])
+    elif mode == "close-codex-side":
+        res = close_codex_side(*args[1:4])
     elif mode == "codex-card":
         res = codex_card(args[1])
     elif mode in ("codex-question", "codex-target"):

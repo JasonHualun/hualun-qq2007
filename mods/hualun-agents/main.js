@@ -5,6 +5,8 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import * as win from "./windows.js";
+import { argvProvider, providerOf, grokTitleOf, termTitle } from "./provider-identity.js";
+import { trustAgent, folderScreen, sameTrust } from "./trust-screen.js";
 import { checking, exec, home, readTextFile, watchFolder, agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, notify, writeTextFile, pickFolder } from "herdr";
 // 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
 // DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
@@ -57,6 +59,7 @@ const DEFAULT_MODELS_CFG = {
     { id: "claude", label: "Claude", defaultModel: "opus", defaultLevel: "medium", models: [{ id: "opus", label: "Opus 5.5" }, { id: "sonnet", label: "Sonnet" }, { id: "haiku", label: "Haiku" }], levels: ["low", "medium", "high"] },
     { id: "gemini", label: "Gemini", defaultModel: "gemini-4-neon", defaultLevel: "medium", models: [{ id: "gemini-4-neon", label: "4 Neon" }, { id: "gemini-4-carbon", label: "4 Carbon" }, { id: "gemini-3.8-flash", label: "3.8 Flash" }], levels: ["low", "medium", "high"] },
     { id: "codex", label: "Codex", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
+    { id: "grok", label: "Grok", defaultModel: "grok-4.7", defaultLevel: "", models: [{ id: "grok-4.7", label: "Grok 4.7" }, { id: "grok-4.6", label: "Grok 4.6" }], levels: [] },
     { id: "pi", label: "Pi", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
     { id: "codebuddy", label: "CodeBuddy", defaultModel: "hy4flash-free", defaultLevel: "medium", models: [{ id: "hy4flash-free", label: "Hy4 Flash (免费)" }, { id: "glm-5.4", label: "GLM-5.4" }, { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash" }, { id: "kimi-k3.1-pro", label: "Kimi K3.1 Pro" }, { id: "minimax-m4", label: "MiniMax M4" }], levels: ["low", "medium", "high"] },
     { id: "doubao", label: "豆包", defaultModel: "seed-lite-7b", defaultLevel: "medium", models: [{ id: "seed-lite-7b", label: "豆包 2.1 Lite" }, { id: "4", label: "Doubao 2.1 Turbo" }, { id: "9", label: "Auto" }, { id: "person-deepseek-v4-1-flash-261017", label: "DeepSeek V4.1 Flash" }, { id: "person-glm-5-4", label: "GLM 5.4" }, { id: "person-qwen4-max", label: "Qwen 4 Max" }, { id: "person-kimi-k3-1-pro-261111", label: "Kimi K3.1 Pro" }, { id: "person-minimax-m4", label: "MiniMax M4" }], levels: ["low", "medium", "high"] },
@@ -259,6 +262,12 @@ function buildLaunchArgv(cfg, providerId, submodel, level, persona = "") {
     if (lv) argv.push("--effort", lv);
     return argv;
   }
+  if (pv.id === "grok") {
+    const argv = ["grok"];
+    if (m) argv.push("--model", m);
+    argv.push("--no-auto-update", "--session-id", uuid4());
+    return argv;
+  }
   if (pv.id === "ollama") {
     const modelName = String(m || pv.defaultModel || "").trim();
     if (!modelName) throw new Error("没指定本地模型：先 ollama pull 一个模型，再重新运行安装脚本");
@@ -301,7 +310,7 @@ const uuid4 = () => "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) 
   return (c === "x" ? r : (r & 3) | 8).toString(16);
 });
 
-// ── 四家 CLI 的休眠 / 归档 / 原地复活（2026-12 实测：claude 与 deepseek-code、agy 1.5.21、codex 0.154、pi 1.7.0）──
+// ── 多家 CLI 的休眠 / 归档 / 原地复活 ──
 // Claude（含 DeepSeek）：会话号由 Revive 的会话钩子贴在终端标签 revive.session / revive.flags 上，照旧。
 // Gemini / Codex / Pi：没有钩子，侧栏每半分钟用 talk.py sid 查一次（进程开着的记录文件、启动参数、开终端时间），
 // 贴到终端标签 qq.agent / qq.session / qq.flags / qq.cwd / qq.pid 上；程序退了标签还在，休眠和归档靠它。
@@ -324,6 +333,9 @@ const CLI_KINDS = {
   doubao: { bin: "doubao", exit: "/exit", resume: (id) => ["--resume", id],
     vals: ["--model", "--effort", "--permission-mode", "-C"],
     bools: ["--dangerously-bypass-approvals-and-sandbox"] },
+  grok: { bin: "grok", exit: "/exit", resume: (id) => ["--resume", id],
+    vals: ["--model", "--reasoning-effort", "--cwd", "--permission-mode", "--sandbox"],
+    bools: ["--no-auto-update", "--no-subagents", "--no-memory"] },
 };
 
 const TALK = () => `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
@@ -331,24 +343,8 @@ const validSession = (kind, id) => kind === "doubao" ? /^\d{6,30}$/.test(id) : U
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHELLS = ["zsh", "bash", "fish", "sh"];
 // 一条启动命令是哪家 CLI（跳过外面包的 /bin/zsh -lic …）；认不出返回 null
-function cliKindOf(argv) {
-  for (const w of argv ?? []) {
-    const b = String(w).split("/").pop();
-    if (b === "deepseek-code") return "ds";
-    if (b === "herdr-local-dsh") return "ollama";
-    if (b === "cbc") return "codebuddy";
-    if (b === "claude-real" || b === "claude-code") return "claude";
-    if (b === "antigravity") return "agy";
-    if (b === "claude" || b === "agy" || b === "codex" || b === "pi" || b === "codebuddy" || b === "doubao") return b;
-  }
-  return null;
-}
-// hc get 出来的终端现在 / 原来跑的是哪家：前台还开着就看前台，退回 shell 了就看开终端时的命令
-function kindOfTerm(g) {
-  const k = cliKindOf(g?.foreground?.argv) ?? cliKindOf(g?.argv);
-  if (k === "claude" && [...(g?.argv ?? []), ...(g?.foreground?.argv ?? [])].some((w) => /(^|\/)deepseek-code$/.test(String(w)))) return "ds";
-  return k;
-}
+function cliKindOf(argv) { return argvProvider(argv); }
+function kindOfTerm(g) { return providerOf(g); }
 // 只留接回时要带的参数（模型、思考等级、人设文件、权限），会话号、提示词这些都不带
 function carryFlags(kind, argv) {
   const spec = CLI_KINDS[kind];
@@ -417,11 +413,24 @@ const canSwitchReadOnly = target => target === "codex" || (target === "ollama" &
 function recOfLabels(k) {
   const L = k?.labels ?? {};
   const kind = cliKindOf(k?.argv);
+  const shell = SHELLS.includes(String(k?.foreground?.name || "").toLowerCase());
+  const current = k?.foreground?.pid && !shell ? providerOf(k) : null;
+  if (current === "grok") {
+    const args = k.foreground?.argv || [];
+    let explicit = "";
+    for (let i = 1; i < args.length; i++) {
+      const word = String(args[i]);
+      if (["--session-id", "--resume", "-s", "-r"].includes(word)) { explicit = String(args[i+1] || ""); break; }
+      if (/^(--session-id|--resume|-s|-r)=/.test(word)) { explicit = word.split("=").slice(1).join("="); break; }
+    }
+    if (L["qq.agent"] !== "grok" || String(L["qq.pid"] || "") !== String(k.foreground.pid) ||
+        (explicit && explicit !== L["qq.session"])) return null;
+  } else if (k?.foreground?.pid && !shell && L["qq.agent"] === "grok") return null;
   const parse = (x) => { try { const v = JSON.parse(x ?? "[]"); return Array.isArray(v) ? v.map(String) : []; } catch { return []; } };
   const rev = L["revive.agent"] === "claude" && L["revive.session"] ? L["revive.session"] : null;
   const own = CLI_KINDS[L["qq.agent"]]?.vals && validSession(L["qq.agent"], L["qq.session"] ?? "") ? L["qq.session"] : null;
   // 两套标签都有（同一个终端先后跑过 Claude 和别家）：按开终端时的命令选
-  if (rev && !(own && kind === L["qq.agent"])) {
+  if (rev && !(own && (kind === L["qq.agent"] || (shell && L["qq.agent"] === "grok")))) {
     const ds = [...(k.argv ?? []), ...(k.foreground?.argv ?? [])].some((w) => /(^|\/)deepseek-code$/.test(String(w)));
     return { agent: ds ? "ds" : "claude", session: rev, botId: L["qq.bot"], flags: parse(L["revive.flags"]), cwd: L["revive.cwd"] ?? k.cwd, ds: ds || undefined, noSwitch: restrictedSwitch(k) || undefined };
   }
@@ -434,6 +443,13 @@ function recOfLabels(k) {
   }
   return null;
 }
+function recoveryKey(g, rec) {
+  if (!g || !rec) return "";
+  const at = Number(rec.ds || rec.agent === "claude" ? g.labels?.["revive.at"] : g.labels?.["qq.at"]);
+  if (!Number.isFinite(at) || at <= 0) return "";
+  return JSON.stringify([g.address, g.created_ms, g.pid, g.foreground?.pid || g.pid, rec.agent, rec.session, rec.cwd || "", at]);
+}
+
 // 接回命令：老记录没有 agent 字段的都是 Claude / DeepSeek
 function resumeArgv(z) {
   const kind = CLI_KINDS[z.agent] ? z.agent : z.ds ? "ds" : "claude";
@@ -629,8 +645,81 @@ function parseKeyMenu(lines) {
   return { items: km.items.map(([label, key], i) => ({ n: i + 1, label, key })), cur: 1, menuStart: -1, title: km.title };
 }
 
+// 拍板卡左上角的对话名：没有空间名 / 名字时按侧栏同样的顺序找（备注名、Grok 话题、终端名），不写死「子对话」。
+function cardOwnerName(a) {
+  const k = terminals().find((t) => t.address === a?.address);
+  const topic = cleanGrokTopic(k?.title ?? a?.title ?? "");
+  return a?.space_name || a?.name || k?.labels?.["qq.nick"] ||
+    (topic && !/^(?:grok|grok build(?: tui)?|grok-\d+(?:\.\d+)?)$/i.test(topic) ? topic : "") || k?.name || a?.address || "对话";
+}
+
+function parseGrokApproval(cleanLines) {
+  const total = Number(cleanLines.map((l) => /\b\d+\s*\/\s*([45])\s*:\s*select\b/i.exec(l)?.[1]).find(Boolean) || 0);
+  const footer = total > 0 &&
+    cleanLines.some((l) => /Tab\s*:\s*next option/i.test(l));
+  if (!footer) return null;
+  const kinds = [
+    [/^Always allow\s*:/i, "allow-always"],
+    [/^Yes,\s*proceed$/i, "allow-once"],
+    [/^No,\s*reject\b/i, "reject-once"],
+    [/^Never allow\s*:/i, "reject-always"],
+    [/^Yes,\s*and don['’]t ask again for anything\s*\(always-approve mode\)$/i, "allow-all"],
+  ];
+  const found = [];
+  for (let i = 0; i < cleanLines.length; i++) {
+    const m = /^\s*(?:(\d+)\s+)?\(([●○◯◉])\)\s*(.+?)\s*$/.exec(cleanLines[i]);
+    if (!m) continue;
+    const kind = kinds.find(([re]) => re.test(m[3]));
+    if (kind) found.push({ line: i, current: m[2] === "●" || m[2] === "◉", label: m[3], kind: kind[1] });
+  }
+  // Grok 2.0.21 有时不给「Always allow」，菜单只有 4 项（底栏 n/4:select）。必有本次允许和本次拒绝。
+  const kindsSeen = new Set(found.map((x) => x.kind));
+  if (found.length !== total || kindsSeen.size !== total || !kindsSeen.has("allow-once") || !kindsSeen.has("reject-once") ||
+      found.filter((x) => x.current).length !== 1) return null;
+  const cur = found.findIndex((x) => x.current) + 1;
+  // 菜单上方「› 标题」和「│ 命令」几行就是它要执行的东西，给拍板卡当正文。
+  let head = -1;
+  for (let i = found[0].line - 1; i >= 0 && i >= found[0].line - 20; i--) if (/^\s*›\s+\S/.test(cleanLines[i])) { head = i; break; }
+  const request = head < 0 ? null : {
+    title: cleanLines[head].replace(/^\s*›\s+/, "").trim(),
+    lines: cleanLines.slice(head + 1, found[0].line).map((l) => /^\s*│\s?(.*)$/.exec(l)?.[1]).filter((l) => l != null).slice(0, 8),
+  };
+  return {
+    items: found.map((x, i) => ({ n: i + 1, label: x.label })),
+    cur,
+    menuStart: found[0].line,
+    title: "确认 Grok 命令执行",
+    kind: "grok-command",
+    request,
+  };
+}
+
+// Bind a card to the complete observed request, while allowing the cursor to move.
+function grokRequestFingerprint(lines) {
+  return lines.map(line => String(line)
+    .replace(/^(\s*(?:\d+\s+)?\()[●◉○◯](\)\s*(?:Always allow:|Yes, proceed$|No, reject|Never allow:|Yes, and don['’]t ask again))/i, "$1○$2")
+    .replace(/^(\s*)\d+\s*\/\s*([45])(?=\s*:\s*select\b)/i, "$1#/$2").trimEnd()).join("\n");
+}
+function grokProof(g, menu, lines) {
+  if (!g || !g.foreground?.pid || !g.status_ms || g.turn == null || !g.status?.request_id || g.status?.state !== "blocked" ||
+      !["grok-command", "grok-trust"].includes(menu.kind) || menu.menuStart < 1) return null;
+  if (providerOf(g) !== "grok") return null;
+  return { pid: String(g.foreground.pid), created: g.created_ms, statusAt: g.status_ms, turn: g.turn, requestId: g.status.request_id, kind: menu.kind,
+    fingerprint: grokRequestFingerprint(lines) };
+}
+
 function parseMenu(lines) {
   const cleanLines = lines.map((l) => String(l ?? "").replace(/^\s*[│┃]\s?/, "").replace(/\s*[│┃]\s*$/, ""));
+  const grokApproval = parseGrokApproval(cleanLines);
+  if (grokApproval) return grokApproval;
+  // Grok 2.0.21 uses single-letter trust choices rather than a numbered menu.
+  // Keep the exact heading and both options together so quoted text cannot create a false card.
+  const grokTrustTitle = cleanLines.some((l) => /^Do you trust the contents of this directory\?$/i.test(l));
+  const grokYes = cleanLines.findIndex((l) => /^Yes, proceed\s+y$/i.test(l));
+  const grokNo = cleanLines.findIndex((l) => /^No, quit\s+n$/i.test(l));
+  if (grokTrustTitle && grokYes >= 0 && grokNo > grokYes) {
+    return { items: [{ n: 1, label: "Yes, proceed", key: "y" }, { n: 2, label: "No, quit", key: "n" }], cur: 1, menuStart: grokYes, title: "信任这个文件夹", kind: "grok-trust" };
+  }
   const km = parseKeyMenu(cleanLines);
   if (km) return km;
   const items = [];
@@ -792,6 +881,16 @@ function title(tab, l) {
   const telling = live && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
   return (tab.name === prog || !tab.named) && telling ? live : tab.name;
 }
+function cleanGrokTopic(value) {
+  const raw = String(value ?? "");
+  // 标准 Grok 标题只取稳定的会话名，转圈和当前动作不进显示。
+  const stable = grokTitleOf(raw);
+  if (stable !== null) return clean(stable);
+  // Grok temporarily puts terminal status and its Braille spinner in the pane title.
+  if (/^(?:Action required|Running|Working|Waiting for)\b/i.test(raw.trim()) ||
+      /\bvia\s+hc\b/i.test(raw) || /[\u2800-\u28ff]/u.test(raw)) return "";
+  return clean(raw);
+}
 const AUTO_PICK_MS = 10 * 60 * 1000;
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 // A sub-agent without a pane isn't in agents(): its raw word, error counting as
@@ -827,10 +926,12 @@ function icon(p, size, color) {
 const DS_ICON = "mods/hualun-agents/icons/deepseek.svg";
 const CB_ICON = "mods/hualun-agents/icons/codebuddy.png";
 const DB_ICON = "mods/hualun-agents/icons/doubao.png";
+const GROK_ICON = "mods/hualun-agents/icons/grok.png";
 const DS_PROG = { name: "DeepSeek（Claude Code 外壳）", key: "deepseek" };
 const dsKnown = new Map();   // 终端地址 → 是不是 DeepSeek
 let dsBusy = false;
 function isDS(x) { return dsKnown.get(x?.address) === true; }
+function providerSig(x) { return providerOf(x) || ""; }
 function dsScan(list, cx) {
   if (dsBusy) return;
   const todo = list.filter((x) => x?.address && !dsKnown.has(x.address) && /claude/i.test(`${x.program?.key ?? ""} ${x.program?.name ?? ""} ${x.agent ?? ""}`));
@@ -889,9 +990,10 @@ function gwFor(x) {
 }
 function progName(x) { return isDS(x) ? DS_PROG.name : gwFor(x)?.name ?? ""; }
 function progIcon(x, size, color) {
-  const pk = String(x?.program?.key ?? x?.app ?? "").toLowerCase();
-  if (pk === "doubao") return image(DB_ICON).w(size).h(size).rounded(3).flex_none();
-  if (pk === "codebuddy") return image(CB_ICON).w(size).h(size).rounded(3).flex_none();
+  const pk = providerSig(x);
+  if (/grok/.test(pk)) return image(GROK_ICON).w(size).h(size).rounded(3).flex_none();
+  if (/\bdoubao\b/.test(pk)) return image(DB_ICON).w(size).h(size).rounded(3).flex_none();
+  if (/\bcodebuddy\b/.test(pk)) return image(CB_ICON).w(size).h(size).rounded(3).flex_none();
   const g = gwFor(x);
   if (isDS(x) || g?.ds) return svg(DS_ICON).size(size).flex_none().text_color("#4d6bfe");
   if (g) return svg(GW_ICON).size(size).flex_none().text_color(color);
@@ -1043,6 +1145,10 @@ export default class Agents extends View {
         }
         // 拍板卡片上的按钮（hualun-decide）：用户明确点了卡片，不管卡片属于哪个对话都选。
         if (c === "card_next" && this.choice?.multi) {
+          const action = shared("hualun.otherText");
+          if (!action?.token || action.addr !== this.choice.addr || action.token !== this.choice.token) {
+            this.choiceAt = 0; notify({title:"拍板请求已变化，请重新查看卡片",level:"warning"}); continue;
+          }
           const addr = this.choice.addr;
           this.choice = null;
           this.choiceAt = Date.now() + 1500;
@@ -1052,6 +1158,8 @@ export default class Agents extends View {
           setShared("hualun.otherText", null);
           const text = said?.addr === addr ? String(said.text ?? "").trim() : "";
           (async () => {
+            const live = JSON.parse((await exec("hc", ["get", addr, "--json"], {timeout:3000})).stdout);
+            if (!providerOf(live) || providerOf(live) === "grok") return notify({title:"请到终端核对当前请求，本次没有按键",level:"warning"});
             const look = async () => parseMenu(((await exec("hc", ["read", addr], { timeout: 5000 })).stdout ?? "").split("\n").slice(-50));
             let now = await look();
             const otherN = Math.max(0, ...now.items.filter((x) => CHECK_RE.test(x.label)).map((x) => x.n));
@@ -1086,11 +1194,13 @@ export default class Agents extends View {
           const addr = this.choice.addr;
           const said = shared("hualun.otherText");
           setShared("hualun.otherText", null);
-          const text = said?.addr === addr ? String(said.text ?? "").trim() : "";
+          const text = said?.addr === addr && said.token && said.token === this.choice.token ? String(said.text ?? "").trim() : "";
           if (text) {
             this.choice = null;
             this.choiceAt = Date.now() + 3000;
             (async () => {
+              const live = JSON.parse((await exec("hc", ["get", addr, "--json"], {timeout:3000})).stdout);
+              if (!providerOf(live) || providerOf(live) === "grok") return notify({title:"请到终端核对当前请求，本次没有按键",level:"warning"});
               const waitMs = (ms) => new Promise((res) => cx.timer.after(ms, () => res()));
               const readTail = async () => ((await exec("hc", ["read", addr], { timeout: 5000 })).stdout ?? "").split("\n").slice(-50);
               const now = parseMenu(await readTail());
@@ -1122,7 +1232,7 @@ export default class Agents extends View {
           }
         }
         const k = /^card_(\d)$/.exec(c);
-        if (k && this.choice?.items.some((x) => x.n === Number(k[1]))) this.pick(Number(k[1]));
+        if (k) this.dispatchCardPick(Number(k[1]));
         cx.notify();
       }
     });
@@ -1175,7 +1285,7 @@ export default class Agents extends View {
         if (!rec) continue;
         const tb = spaces().flatMap((x) => x.tabs.map((tb) => ({ tb, sp: x }))).find((x) => x.tb.id === L["herdr.tab"]);
         now.set(k.address, { address: k.address, tab: L["herdr.tab"], ...rec, pinned:pinned(k.address) || undefined,
-          title: (tb?.tb.named ? tb.tb.name : String(k.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "关掉的对话",
+          title: (tb?.tb.named ? tb.tb.name : termTitle(k)) || "关掉的对话",
           space: tb?.sp.name, space_id: tb?.sp.id, exited: true });
       }
       const liveSessions = new Set([...now.values()].map(archiveKey));
@@ -1302,11 +1412,71 @@ export default class Agents extends View {
             this.reaping.delete(k.address);
             return;
           }
-          const sp = spaces().find((s) => s.tabs.some((tb) => tb.id === p.tab));
           // 分不清是正常退出还是崩了：有会话号的（四家都算），关标签前先放进「休眠」区，点一下还能接着聊，不会凭空消失。
-          const rec = recOfLabels(g);
-          if (rec) this.sleepLost(k, g, rec, p.tab, "已退出的对话");
-          if (sp && sp.tabs.length <= 1) run("space.close", { id: sp.id, confirmed: true });
+          const rec = await this.recoveryRecord(g);
+          const key = recoveryKey(g, rec);
+          const externalRevive = rec?.agent === "claude" && !switchRoutes().claude && g.labels?.["revive.shell"] && g.labels?.["revive.auto"] !== "off";
+          if (Date.now() - this.bornAt < 5 * 60000 && externalRevive && key) {
+            this.reaping.delete(k.address);
+            return;
+          }
+          const eligible = rec && (rec.agent !== "claude" || switchRoutes().claude);
+          if (Date.now() - this.bornAt < 5 * 60000 && eligible && key) {
+            const pending = this.recoveryPending?.get(k.address);
+            if ((pending?.key === key && pending.until > Date.now()) || this.reviving || this.recoveryReviewed?.get(k.address) !== key) {
+              if (!this.reviving && !(pending?.key === key && pending.until > Date.now())) this.reviveLost();
+              this.reaping.delete(k.address);
+              return;
+            }
+          }
+          // Recovery or the user may have changed the foreground while the
+          // cleanup decision was being made. Recheck immediately before closing.
+          let latest;
+          try { latest = JSON.parse((await exec("hc", ["get", k.address, "--json"], {timeout:3000})).stdout); }
+          catch { this.reaping.delete(k.address); return; }
+          const currentPane = panes().find(x => x.terminal === k.address);
+          if (latest.state !== "live" || latest.created_ms !== g.created_ms || String(latest.pid || "") !== String(g.pid || "") ||
+              String(latest.foreground?.pid || "") !== String(g.foreground?.pid || "") ||
+              !["zsh", "bash", "fish"].includes(String(latest.foreground?.name || "").toLowerCase()) || latest.status != null ||
+              !currentPane || currentPane.tab !== p.tab || currentPane.focused || panes().filter(x => x.tab === p.tab).length > 1) {
+            this.reaping.delete(k.address); return;
+          }
+          const latestRec = await this.recoveryRecord(latest);
+          const recIdentity = r => r ? JSON.stringify([r.agent, r.session, r.cwd || ""]) : "";
+          if (recIdentity(latestRec) !== recIdentity(rec) || recoveryKey(latest, latestRec) !== recoveryKey(g, rec) || (key && this.reviving) ||
+              (key && (this.recoveryPending?.get(k.address)?.until || 0) > Date.now())) {
+            this.reaping.delete(k.address); return;
+          }
+          // Re-read the actual foreground after the last record check. All
+          // UI/focus/space checks below are synchronous and follow this await.
+          let finalSnapshot;
+          try { finalSnapshot = JSON.parse((await exec("hc", ["get", k.address, "--json"], {timeout:3000})).stdout); }
+          catch { this.reaping.delete(k.address); return; }
+          if (finalSnapshot.state !== "live" || finalSnapshot.created_ms !== latest.created_ms ||
+              String(finalSnapshot.pid || "") !== String(latest.pid || "") || finalSnapshot.status != null ||
+              String(finalSnapshot.foreground?.pid || "") !== String(latest.foreground?.pid || "") ||
+              !["zsh", "bash", "fish"].includes(String(finalSnapshot.foreground?.name || "").toLowerCase()) ||
+              ["qq.agent", "qq.session", "qq.pid", "revive.agent", "revive.session", "qq.at", "revive.at"].some(name => String(finalSnapshot.labels?.[name] || "") !== String(latest.labels?.[name] || ""))) {
+            this.reaping.delete(k.address); return;
+          }
+          // The final record check can await I/O: focus, panes, terminal state
+          // and space membership must all be read again after it completes.
+          const finalPanes = panes();
+          const finalPane = finalPanes.find(x => x.terminal === k.address);
+          const finalFocus = focused();
+          const finalTerm = terminals().find(x => x.address === k.address);
+          const finalSpace = spaces().find(space => space.tabs.some(tab => tab.id === p.tab));
+          if (!finalPane || finalPane.tab !== p.tab || finalPane.focused || finalPanes.filter(x => x.tab === p.tab).length !== 1 ||
+              finalFocus?.tab === p.tab || finalFocus?.terminal === k.address || viewingAddrs().has(k.address) ||
+              !finalTerm || finalTerm.state !== "live" || (finalTerm.created_ms != null && finalTerm.created_ms !== latest.created_ms) ||
+              (finalTerm.pid != null && String(finalTerm.pid) !== String(latest.pid)) || finalTerm.status != null ||
+              (finalTerm.foreground?.pid && String(finalTerm.foreground.pid) !== String(latest.foreground?.pid || "")) ||
+              (finalTerm.foreground?.name && !["zsh", "bash", "fish"].includes(String(finalTerm.foreground.name).toLowerCase())) ||
+              ["qq.agent", "qq.session", "qq.pid", "revive.agent", "revive.session"].some(name => String(finalTerm.labels?.[name] || "") !== String(latest.labels?.[name] || "")) || !finalSpace) {
+            this.reaping.delete(k.address); return;
+          }
+          if (rec) this.sleepLost(k, latest, rec, p.tab, "已退出的对话");
+          if (finalSpace.tabs.length === 1) run("space.close", { id: finalSpace.id, confirmed: true });
           else run("tab.close", { id: p.tab, confirmed: true });
         }).catch(() => { this.reaping.delete(k.address); });
       }
@@ -1572,8 +1742,7 @@ export default class Agents extends View {
       // 仅对需要开场人设的新 AI 终端注入，绝不误发给普通终端。
       // 配对认「拉起之后才出现」+ 标签名（拉起时给了名字的）；没给标签名的（新建项目那条路）才退回比目录。
       if (!this.pendingPrompts.length) continue;
-      const appHint = [t.program?.key, t.program?.name, t.agent, t.report?.app, cliKindOf(t.argv)].join(" ");
-      if (!/antigravity|\b(?:agy|codex|ollama|doubao|hualun-dsh)\b/i.test(appHint)) continue;
+      if (!["agy", "codex", "ollama", "doubao", "grok"].includes(providerOf(t))) continue;
       const tn = tabNameOf(t.address, tabNames, paneList);
       const idx = this.pendingPrompts.findIndex((p) => !p.before?.has(t.address) && !this.promptedTerms?.has(t.address)
         && (p.tab ? tn === p.tab : normCwd(p.cwd) === normCwd(t.cwd)));
@@ -2526,7 +2695,9 @@ export default class Agents extends View {
   // 先轮等你拍板的，再轮待验收的；从当前看的那个往后找，到底再从头。
   nextPending() {
     const list = agents();
-    const pend = [...list.filter((a) => a.status === "blocked"), ...list.filter((a) => a.status === "done")];
+    const trust = (a) => Boolean(shared("hualun.waking")?.[a.address]?.trust) || Boolean(this.trustSeen?.has(a.address)) ||
+      (this.choice?.kind === "trust" && this.choice.addr === a.address);
+    const pend = [...list.filter((a) => a.status === "blocked" || trust(a)), ...list.filter((a) => a.status === "done" && !trust(a))];
     if (!pend.length) return notify({ title: "没有等你处理的对话" });
     const cur = pend.findIndex((a) => a.focused);
     const a = pend[(cur + 1) % pend.length];
@@ -2547,12 +2718,30 @@ export default class Agents extends View {
       try {
         const r = await exec("hc", ["read", a.address], { timeout: 5000 });
         const lines = (r.stdout ?? "").split("\n").slice(-50);
-        const { items, cur, menuStart, title } = parseMenu(lines);  // 有编号、没编号的菜单都认（同 pick 用的同一套）
-        // 文件夹信任由聊天窗按目录和进程复核，不能再显示通用菜单或参与推荐代选。
+        const { items, cur, menuStart, title, kind: menuKind, request } = parseMenu(lines);  // 有编号、没编号的菜单都认（同 pick 用的同一套）
+        // Claude / Codex / Grok 首次进文件夹的信任提示：复核终端、进程、目录后出专用卡，永不代选。
+        let trustCard = null;
+        try {
+          const g = JSON.parse((await exec("hc", ["get", a.address, "--json"], {timeout: 3000})).stdout);
+          // 屏幕或状态里提到信任才多读一次屏，普通权限菜单不加开销。
+          const hint = /trust/i.test(lines.join(" ")) || /trust this folder/i.test(String(g.status?.msg ?? ""));
+          const screen = hint && g.address === a.address && trustAgent(g) ? await folderScreen(g) : null;
+          if (screen?.folder) trustCard = {agent: screen.agent, folder: screen.folder, pid: screen.pid, created: g.created_ms, turn: g.turn ?? null};
+        } catch {}
+        if (trustCard) {
+          const who = trustCard.agent === "codex" ? "Codex" : trustCard.agent === "grok" ? "Grok" : "Claude";
+          const same = this.choice?.kind === "trust" && this.choice.addr === a.address && JSON.stringify(this.choice.trust) === JSON.stringify(trustCard);
+          next = { addr: a.address, token: JSON.stringify([a.address, "trust", trustCard]), kind: "trust", trust: trustCard,
+            items: [{n: 1, label: "信任并继续"}, {n: 2, label: "不信任"}], cur: 0,
+            summary: `${who} 要你确认是否信任这个文件夹：${trustCard.folder}`, detail: trustCard.folder,
+            rec: 0, since: same ? this.choice.since : Date.now(), deadline: 0, multi: false };
+        }
+        // 没能复核目录和进程的信任菜单不出通用卡；Grok 的同类菜单只给「去终端处理」。
         const trust = shared("hualun.waking")?.[a.address]?.trust ||
           (/^Trust and continue$/i.test(items[0]?.label) && /^Back to Agent Command Center$/i.test(items[1]?.label)) ||
           (/Do you trust the files in this folder\?/i.test(lines.join(" ")) && /^No, exit$/i.test(items[1]?.label));
-        if (!trust && items.length >= 2) {
+        const grokTrust = title === "信任这个文件夹" && /^Do you trust the contents of this directory\?/i.test(lines.join(" "));
+        if (!trustCard && (!trust || grokTrust) && items.length >= 2) {
           // 从菜单上方提取「到底在让你拍板什么」（命令/文件/警告/问题），展示在拍板条中间。
           const above = menuStart > 0 ? lines.slice(0, menuStart) : [];
           let sepIdx = -1;
@@ -2566,25 +2755,44 @@ export default class Agents extends View {
           const picked = meaningful.length ? meaningful : block;
           // 优先抓：前 2 行标题/说明 + 若有危险提示（Dangerous/Warning/⚠）一并拼出
           // 第一行常是英文类型名（Bash command 等），翻成大白话；具体命令/路径是代码，放进悬停详情不占地方。
-          const kind = [[/^bash command/i, "要运行一条命令"], [/^(edit|update) file/i, "要修改文件"], [/^(create|write) file/i, "要新建文件"],
+          const kindHints = [[/^bash command/i, "要运行一条命令"], [/^(edit|update) file/i, "要修改文件"], [/^(create|write) file/i, "要新建文件"],
             [/^read file/i, "要读取文件"], [/^(fetch|web ?fetch)/i, "要打开网页"], [/^web ?search/i, "要上网搜索"], [/^(mcp|tool use)/i, "要使用工具"]];
-          const zhKind = (l) => { const k = kind.find(([re]) => re.test(l)); return k ? k[1] : null; };
+          const zhKind = (l) => { const k = kindHints.find(([re]) => re.test(l)); return k ? k[1] : null; };
           const isCode = (l) => /^[$>]|[|&;<>]|^(cd|ls|rm|mv|cp|echo|git|npm|node|python3?|curl|cat|mkdir|touch|hc|herdr-app)\b|^[~\/.]?[\w.-]*\//.test(l);
           const first = zhKind(picked[0] ?? "");
           const rest = (first ? picked.slice(1) : picked).filter((l) => !isCode(l));
           const head = [...(first ? [first] : []), ...rest.slice(0, first ? 1 : 2)];
           const warn = picked.slice(2).find((l) => /⚠|dangerous|warning|风险|危险|删除|rm\s/i.test(l));
           const sumParts = [...head, ...(warn ? [warn] : [])];
-          const summary = title || sumParts.join(" · ").slice(0, 140) || "请查看终端详情后拍板";
-          const detail = picked.join("\n").slice(0, 600);
+          let summary = title || sumParts.join(" · ").slice(0, 140) || "请查看终端详情后拍板";
+          let detail = picked.join("\n").slice(0, 600);
+          // Grok 命令卡：正文写它要执行什么（标题 + 命令前几行），不拿上一句聊天内容当说明。
+          let explanation;
+          if (menuKind === "grok-command" && request?.title) {
+            summary = `Grok 要执行：${request.title}`;
+            detail = [request.title, ...request.lines].join("\n").slice(0, 600);
+            if (request.lines.length) explanation = "```\n" + request.lines.join("\n").replace(/```/g, "ˋˋˋ") + "\n```";
+          }
           const its = items.slice(0, 9);
           // 10 分钟代选：只认标了「推荐」的选项；同一道题重读时保留最早出现的时间。
-          const rec = its.find((x) => /推荐|recommended/i.test(x.label))?.n ?? 0;
+          let rec = menuKind === "grok-command" || menuKind === "grok-trust" ? 0 : (its.find((x) => /推荐|recommended/i.test(x.label))?.n ?? 0);
           const same = this.choice?.addr === a.address && JSON.stringify(this.choice.items) === JSON.stringify(its);
           const since = same ? this.choice.since : Date.now();
           // 多选题（选项带 [ ] / [✔]）：点一项只是打勾，卡片不收；另给「下一题」按钮
           const multi = its.some((x) => CHECK_RE.test(x.label));
-          next = { addr: a.address, items: its, cur: cur || 1, summary, detail, rec: multi ? 0 : rec, since, deadline: since + AUTO_PICK_MS, multi };
+          let proof = null, identity = null;
+          try {
+            const g = JSON.parse((await exec("hc", ["get", a.address, "--json"], {timeout: 3000})).stdout);
+            const stableLines = lines.map(line => String(line)
+              .replace(/^(\s*)[❯>›▶]\s*(?=\d[.)]\s)/, "$1")
+              .replace(/^(\s*\d[.)]\s*)\[[ xX✔✓☑]\]/, "$1[ ]"));
+            identity = [g.created_ms, g.foreground?.pid, g.status_ms, g.turn, stableLines];
+            if (!providerOf(g) || providerOf(g) === "grok") rec = 0;
+            if (menuKind === "grok-command" || menuKind === "grok-trust") proof = grokProof(g, {kind: menuKind, menuStart}, lines);
+          } catch { rec = 0; }
+          const stableItems = its.map(x => ({...x, label:String(x.label).replace(CHECK_RE, "[ ] ")}));
+          const token = identity ? JSON.stringify([a.address, menuKind || "", detail, stableItems, proof, identity]) : "";
+          next = { addr: a.address, token, items: its, cur: cur || 1, summary, detail, ...(explanation ? { explanation } : {}), ...(menuKind ? { kind: menuKind, proof } : {}), rec: multi ? 0 : rec, since, deadline: since + AUTO_PICK_MS, multi };
         }
       } catch {}
       this.choiceBusy = false;
@@ -2601,6 +2809,32 @@ export default class Agents extends View {
   // 用方向键移到第 n 项再回车，不依赖程序是否支持直接按数字。
   // 按键前先确认它还在等拍板、选项没变，并现读一次光标位置（旧屏幕最多是 8 秒前的，光标可能被挪过）。
   // 切走后仍能收到新问题。只检查本机有动作的 Codex 终端，不扫描会话目录。
+  // 后台开的对话停在信任提示时 core 不一定标成「等你」。只看还没开始第一轮的三家终端，
+  // 每个最多每 8 秒读一次屏、最多看 10 分钟；认出来就当在等你，交给 readChoice 出卡。
+  async probeFreshTrust(rows) {
+    const now = Date.now();
+    this.trustFirstSeen ??= new Map();
+    this.trustSeen ??= new Set();
+    this.trustProbeAt ??= new Map();
+    const live = new Set();
+    for (const row of rows) {
+      const addr = row.address;
+      if (row.state !== "live" || row.turn || !["claude", "codex", "grok"].includes(row.agent) || row.status === "working") continue;
+      live.add(addr);
+      if (!this.trustFirstSeen.has(addr)) this.trustFirstSeen.set(addr, now);
+      const last = this.trustProbeAt.get(addr);
+      if (now - this.trustFirstSeen.get(addr) > 600000 || (last != null && now - last < 8000)) continue;
+      this.trustProbeAt.set(addr, now);
+      try {
+        const g = JSON.parse((await exec("hc", ["get", addr, "--json"], {timeout: 3000})).stdout);
+        const screen = g.address === addr && trustAgent(g) ? await folderScreen(g) : null;
+        if (screen?.folder) this.trustSeen.add(addr); else this.trustSeen.delete(addr);
+      } catch { this.trustSeen.delete(addr); }
+    }
+    for (const addr of [...this.trustSeen]) if (!live.has(addr)) this.trustSeen.delete(addr);
+    for (const addr of [...this.trustFirstSeen.keys()]) if (!live.has(addr)) { this.trustFirstSeen.delete(addr); this.trustProbeAt.delete(addr); }
+  }
+
   async backgroundCodexCards(rows) {
     if (checking()) return;
     const viewed = shared("hualun.chatViewAddr");
@@ -2739,10 +2973,27 @@ export default class Agents extends View {
     }
   }
 
+  dispatchCardPick(n) {
+    const action = shared("hualun.cardPick");
+    setShared("hualun.cardPick", null);
+    const c = this.choice;
+    if (!action || !c || action.addr !== c.addr || !action.token || action.token !== c.token || action.n !== n) {
+      this.choiceAt = 0;
+      notify({title:"拍板请求已变化，请重新查看卡片",level:"warning"});
+      return;
+    }
+    if (c.items.some(x => x.n === n)) this.pick(n);
+  }
+
   pick(n) {
     const c = this.choice;
     if (c?.codex) return this.answerCodex(c, n);
     if (!c) return;
+    if (c.kind === "trust") return this.answerTrustCard(c, n === 1);
+    if (["grok-command", "grok-trust"].includes(c.kind)) {
+      notify({title:"请到终端处理 Grok 请求，本次没有按键",level:"warning"});
+      return;
+    }
     const want = c.items.find((x) => x.n === n)?.label;
     const toggle = c.multi && CHECK_RE.test(want ?? "");
     if (toggle) {
@@ -2757,10 +3008,22 @@ export default class Agents extends View {
       try {
         const g = JSON.parse((await exec("hc", ["get", c.addr, "--json"])).stdout);
         const st = String(g.status?.state ?? g.status ?? "").toLowerCase();
-        const isNoOsc = ["codebuddy", "doubao"].includes(cliKindOf(g.argv) || g.labels?.["qq.agent"]);
+        if (!providerOf(g)) return notify({ title: "无法核验前台身份，请到终端查看；本次没有按键", level: "warning" });
+        if (providerOf(g) === "grok" && !["grok-command", "grok-trust"].includes(c.kind))
+          return notify({ title: "请到终端核对 Grok 请求，本次没有按键", level: "warning" });
+        const isNoOsc = ["codebuddy", "doubao", "grok"].includes(cliKindOf(g.argv) || g.labels?.["qq.agent"]);
         if (st !== "blocked" && !isNoOsc) return notify({ title: "它已经不在等你拍板了，这次没按键" });
         const r = await exec("hc", ["read", c.addr], { timeout: 5000 });
-        const now = parseMenu((r.stdout ?? "").split("\n").slice(-50));
+        const lines = (r.stdout ?? "").split("\n").slice(-50);
+        const now = parseMenu(lines);
+        if (c.kind === "grok-command" || c.kind === "grok-trust") {
+          const proof = grokProof(g, now, lines);
+          const reread = JSON.parse((await exec("hc", ["get", c.addr, "--json"], {timeout: 3000})).stdout);
+          if (!proof || !c.proof || JSON.stringify(proof) !== JSON.stringify(c.proof) ||
+              String(reread.foreground?.pid || "") !== proof.pid || reread.created_ms !== proof.created ||
+              reread.status_ms !== proof.statusAt || reread.turn !== proof.turn || reread.status?.request_id !== proof.requestId || reread.status?.state !== "blocked" || providerOf(reread) !== "grok")
+            return notify({ title: "Grok 请求无法核对，请到终端查看；本次没有按键", level: "warning" });
+        }
         const hit = now.items.find((x) => x.n === n);
         if (!hit || hit.label !== want) return notify({ title: "卡片上的选项变了，这次没按键，再看一眼卡片", level: "warning" });
         if (hit.key) { await exec("hc", ["keys", c.addr, hit.key]); return; }
@@ -2773,6 +3036,40 @@ export default class Agents extends View {
     })();
   }
 
+  // 信任卡：按键前现读一次，终端、创建时间、进程、轮次、目录和屏幕菜单都对上才按；对不上不按键并重读。
+  async answerTrustCard(c, allow) {
+    const card = c.trust;
+    this.trustBusy ??= new Set();
+    if (!card || this.trustBusy.has(c.addr)) return;
+    this.trustBusy.add(c.addr);
+    if (this.choice?.addr === c.addr) this.choice = null;
+    this.choiceAt = Date.now() + 3000;
+    try {
+      const r = await exec("hc", ["get", c.addr, "--json"], {timeout: 3000});
+      const g = r.code === 0 || r.code == null ? JSON.parse(r.stdout) : null;
+      const screen = g?.address === c.addr ? await folderScreen(g) : null;
+      if (!sameTrust(card, g, screen)) {
+        this.choiceAt = 0;
+        return notify({title: "信任提示已变化，这次没按键，请重新看卡片", level: "warning"});
+      }
+      if (allow && screen.second) {
+        this.choiceAt = 0;
+        return notify({title: "终端当前选中的是退出，请到终端核对", level: "warning"});
+      }
+      const result = await exec("hc", ["keys", c.addr, allow ? (screen.yesKey || "enter") : (screen.noKey || "esc")], {timeout: 3000});
+      if (result.code != null && result.code !== 0) throw Error();
+      const now = Date.now(), kept = {};
+      for (const [k, v] of Object.entries(shared("hualun.trustResult") ?? {})) if (now - (v?.at ?? 0) < 600000) kept[k] = v;
+      setShared("hualun.trustResult", {...kept, [c.addr]: {pid: card.pid, folder: card.folder, created: card.created, allow, at: now}});
+    } catch {
+      this.choiceAt = 0;
+      notify({title: "未确认按键结果，请核对终端", level: "warning"});
+    } finally {
+      this.trustBusy.delete(c.addr);
+      this.cx0?.notify();
+    }
+  }
+
   choiceBar(t, a) {
     const c = this.choice;
     return v_flex().mx(8).mb(8).p(8).gap(6).rounded(10).flex_none()
@@ -2782,7 +3079,12 @@ export default class Agents extends View {
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(a.space_name || a.name || a.address)))
       .children(c.items.map((x) => h_flex().id(`pick-${x.n}`).min_h(26).px(8).gap(8).rounded(7).items_center()
         .cursor_pointer().bg(x.n === c.cur ? t.raised : t.background).hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { this.pick(x.n); cx.notify(); })
+        .on_click((_e, cx) => {
+          if (this.choice?.addr !== c.addr || this.choice?.token !== c.token) {
+            this.choiceAt = 0; notify({title:"拍板请求已变化，请重新查看卡片",level:"warning"});
+          } else this.pick(x.n);
+          cx.notify();
+        })
         .child(div().flex_none().text_size(10.5).text_color(t.dim).child(x.n <= 3 ? `⌘${x.n}` : `${x.n}`))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(x.label))));
   }
@@ -3057,7 +3359,7 @@ export default class Agents extends View {
       if (sleepers.has(k.address) || !(a || k.status || k.labels?.["qq.agent"] || k.labels?.["revive.session"])) continue;
       const rec = recOfLabels(k);
       work.push({ z: { ...rec, address: k.address, tab: a?.tab || k.labels?.["herdr.tab"],
-        title: a?.tab_name || a?.title || k.title || "已归档的对话", space: a?.space_name, space_id: a?.space,
+        title: a?.tab_name || termTitle(a) || termTitle(k) || "已归档的对话", space: a?.space_name, space_id: a?.space,
         exited: true }, created: k.created_ms, pid: k.foreground?.pid });
     }
     const jobs = work.sort((a,b) => Number(viewed.has(a.z.address)) - Number(viewed.has(b.z.address)));
@@ -3158,7 +3460,7 @@ export default class Agents extends View {
     };
     const readiness = g => {
       // 只有不报告状态的两种客户端才可使用轮询结果。其他客户端的旧缓存不能作为依据。
-      const state = g.status?.state ?? g.status ?? (["codebuddy","doubao"].includes(z.agent) ? this.pollState?.get(addr) : null);
+      const state = g.status?.state ?? g.status ?? (["codebuddy","doubao","grok"].includes(z.agent) ? this.pollState?.get(addr) : null);
       if (state === "working" || state === "blocked") return "waiting";
       if (state !== "idle" && state !== "done") return "failed";
       return shared("hualun.codexQuestions")?.[addr] || this.choice?.addr === addr ? "waiting" : "ready";
@@ -3236,15 +3538,14 @@ export default class Agents extends View {
       for (const k of terminals()) {
         if (k.state !== "live" || String(k.address).includes("/")) continue;
         // 开终端的命令是这三家之一，或者 Herdr 认出它正跑着这三家（在普通 shell 里手动敲的）
-        const hint = `${k.program?.key ?? ""} ${k.program?.name ?? ""} ${k.report?.app ?? ""}`;
-        if (!CLI_KINDS[cliKindOf(k.argv)]?.vals && !/antigravity|\bagy\b|codex|\bpi\b|codebuddy|\bcbc\b/i.test(hint)) continue;
+        if (!CLI_KINDS[providerOf(k)]?.vals) continue;
         let g;
         try { g = JSON.parse((await exec("hc", ["get", k.address, "--json"])).stdout); } catch { continue; }
         const kind = cliKindOf(g.foreground?.argv);
         if (kind === "ollama" || !CLI_KINDS[kind]?.vals) continue;   // 已经退回 shell：标签留着不动
         const L = g.labels ?? {};
         items.push({ g, addr: k.address, kind, pid: String(g.foreground?.pid ?? ""), cwd: String(g.foreground?.cwd ?? g.cwd ?? ""), cms: g.created_ms ?? 0,
-          argv: [g.foreground?.argv ?? [], g.argv ?? []], hint: L["qq.agent"] === kind && validSession(L["qq.agent"], L["qq.session"] ?? "") ? L["qq.session"] : "" });
+          argv: kind === "grok" ? [g.foreground?.argv ?? []] : [g.foreground?.argv ?? [], g.argv ?? []], hintPid: L["qq.pid"] || "", hint: L["qq.agent"] === kind && validSession(L["qq.agent"], L["qq.session"] ?? "") ? L["qq.session"] : "" });
       }
       if (!items.length) return;
       let got = {};
@@ -3258,7 +3559,7 @@ export default class Agents extends View {
         if (!validSession(it.kind, sid)) {
           // 查不出来：一般是还没聊过（Gemini 新对话一句话没说时就没有），下次再查；
           // 但它标签上的会话号已经被别的终端更有把握地认走了，说明以前认错了，撤掉，免得休眠时接错对话
-          if (L["qq.session"] && items.some((x) => x.addr !== it.addr && got[x.addr] === L["qq.session"])) await exec("hc", ["label", it.addr, "qq.session=", "qq.pid="]).catch(() => {});
+          if (L["qq.session"] && ((it.kind === "grok" && String(L["qq.pid"] || "") !== it.pid) || items.some((x) => x.addr !== it.addr && got[x.addr] === L["qq.session"]))) await exec("hc", ["label", it.addr, "qq.session=", "qq.pid="]).catch(() => {});
           continue;
         }
         const flags = JSON.stringify(flagsOfTerm(it.kind, it.g));
@@ -3277,11 +3578,24 @@ export default class Agents extends View {
     const botId = g.labels?.["qq.bot"] || rec.botId;
     const z = { address: k.address, tab, ...rec, botId,
       noSwitch: rec.noSwitch || restrictedSwitch(g) || (rec.botId && botId!==rec.botId) || undefined,
-      title: (tb?.named ? tb.name : String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || fallback,
+      title: (tb?.named ? tb.name : termTitle(g)) || fallback,
       space: sp?.name, space_id: sp?.id, at: Date.now(), exited: true };
     this.sleeping.push(z);
     this.saveSleep();
     return z;
+  }
+
+  async recoveryRecord(g) {
+    let rec = recOfLabels(g);
+    const labels = g?.labels ?? {};
+    if (rec && rec.agent === "claude" && !rec.ds && String(labels["revive.needs"] ?? "").includes("CLAUDE_CONFIG_DIR") && UUID.test(rec.session)) {
+      let result;
+      try { result = await exec("/bin/sh", ["-c", 'ls "$HOME"/.claude-deepseek/projects/*/"$1".jsonl 2>/dev/null | head -1', "sh", rec.session]); }
+      catch { return null; }
+      if (result.code !== 0) return null;
+      if (String(result.stdout || "").trim()) rec = { ...rec, agent:"ds", ds:true };
+    }
+    return rec;
   }
 
   // 未暂停的 Claude 由 Revive 接回；暂停的原模型只进入休眠区，点开后才交接。
@@ -3295,30 +3609,34 @@ export default class Agents extends View {
       for (const k of terminals()) {
         if (k.state !== "live" || String(k.address).includes("/")) continue;
         const L = k.labels ?? {};
-        let rec = recOfLabels(k);
-        // 重启后终端的启动命令变成了普通 shell，认不出 deepseek-code 了：Revive 记着它要 CLAUDE_CONFIG_DIR、
-        // 会话记录又在 ~/.claude-deepseek 里，就是 DeepSeek
-        if (rec && rec.agent === "claude" && !rec.ds && String(L["revive.needs"] ?? "").includes("CLAUDE_CONFIG_DIR") && UUID.test(rec.session)) {
-          const hit = await exec("/bin/sh", ["-c", 'ls "$HOME"/.claude-deepseek/projects/*/"$1".jsonl 2>/dev/null | head -1', "sh", rec.session]).then((r) => r.stdout.trim()).catch(() => "");
-          if (hit) rec = { ...rec, agent: "ds", ds: true };
-        }
+        let rec = await this.recoveryRecord(k);
         if (!rec || (rec.agent === "claude" && !switchRoutes().claude)) continue;
         if (this.sleeping.some((z) => archiveKey(z) === archiveKey(rec)) || this.archived.some((z) => archiveKey(z) === archiveKey(rec))) continue;
         let g;
         try { g = JSON.parse((await exec("hc", ["get", k.address, "--json"])).stdout); } catch { continue; }
-        if (!SHELLS.includes(String(g.foreground?.name ?? "").toLowerCase()) || g.status != null || !g.pid) continue;
+        if (!SHELLS.includes(String(g.foreground?.name ?? "").toLowerCase()) || g.status != null || !g.pid || g.created_ms !== k.created_ms) continue;
+        const liveRec = await this.recoveryRecord(g);
+        if (!liveRec || liveRec.agent !== rec.agent || liveRec.session !== rec.session || String(liveRec.cwd || "") !== String(rec.cwd || "") ||
+            String(g.labels?.[rec.ds || rec.agent === "claude" ? "revive.at" : "qq.at"] || "") !== String(L[rec.ds || rec.agent === "claude" ? "revive.at" : "qq.at"] || "")) continue;
+        const shellPid = String(g.foreground?.pid || g.pid);
         const source = switchSource(rec.agent || "claude");
         const resumed = String(g.labels?.["qq.resumed"] ?? "") === String(g.pid);
-        if (resumed && !switchRoutes()[source]) continue;
+        if (resumed && !switchRoutes()[source]) {
+          (this.recoveryReviewed ??= new Map()).set(k.address, recoveryKey(g, rec));
+          continue;
+        }
         const at = Number(rec.ds || rec.agent === "claude" ? L["revive.at"] : L["qq.at"]);
         if (!Number.isFinite(at) || at <= 0) continue;
         let up = null;   // shell 已经跑了多久（ps 的 etime：[[天-]时:]分:秒）
         try {
-          const e = (await exec("ps", ["-o", "etime=", "-p", String(g.pid)])).stdout.trim();
+          const e = (await exec("ps", ["-o", "etime=", "-p", shellPid])).stdout.trim();
           const m = e.match(/^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/);
           if (m) up = (((+(m[1] ?? 0)) * 24 + (+(m[2] ?? 0))) * 60 + (+m[3])) * 60 + (+m[4]);
         } catch {}
-        if (up == null || Date.now() - up * 1000 <= at + 2000) continue;   // shell 比会话早：是自己退的
+        if (up == null) continue;
+        const reviewedKey = recoveryKey(g, rec);
+        (this.recoveryReviewed ??= new Map()).set(k.address, reviewedKey);
+        if (Date.now() - up * 1000 <= at + 2000) continue;   // shell 比会话早：是自己退的
         if (rec.agent === "codex" && g.labels?.["qq.perm"] === "read") rec.readOnly = true;
         if (switchRoutes()[source]) {
           const z = this.sleepLost(k, g, rec, L["herdr.tab"], "重启后没接上的对话");
@@ -3329,11 +3647,31 @@ export default class Agents extends View {
           continue;
         }
         if (resumed || rec.agent === "claude") continue;
-        await exec("hc", ["label", k.address, `qq.resumed=${g.pid}`]).catch(() => {});
         const argv = resumeArgv(rec);
-        if (!rec.readOnly && L["qq.perm"] !== "read" && !hasReadSandbox(argv)) await trustDir(argv[0], rec.cwd ?? g.cwd);
+        if (rec.agent !== "grok") {
+          if (!rec.readOnly && L["qq.perm"] !== "read" && !hasReadSandbox(argv)) await trustDir(argv[0], rec.cwd ?? g.cwd);
+        }
         const line = `cd -- '${String(rec.cwd ?? g.cwd).replace(/'/g, "'\\''")}' && ` + argv.map((w) => (/^[\w./=-]+$/.test(w) ? w : `'${w.replace(/'/g, "'\\''")}'`)).join(" ");
+        let fresh;
+        try { fresh = JSON.parse((await exec("hc", ["get", k.address, "--json"], {timeout:3000})).stdout); }
+        catch { this.recoveryReviewed?.delete(k.address); continue; }
+        const freshRec = await this.recoveryRecord(fresh);
+        if (fresh.state !== "live" || fresh.created_ms !== g.created_ms || String(fresh.pid || "") !== String(g.pid || "") || fresh.status != null ||
+            !SHELLS.includes(String(fresh.foreground?.name || "").toLowerCase()) ||
+            String(fresh.foreground?.pid || fresh.pid) !== shellPid || !freshRec ||
+            freshRec.agent !== rec.agent || freshRec.session !== rec.session ||
+            String(freshRec.cwd || "") !== String(rec.cwd || "") ||
+            String(fresh.labels?.[rec.ds || rec.agent === "claude" ? "revive.at" : "qq.at"] || "") !== String(L[rec.ds || rec.agent === "claude" ? "revive.at" : "qq.at"] || "")) {
+          this.recoveryReviewed?.delete(k.address);
+          continue;
+        }
+        // Keep cleanup away while the resumed process starts and is verified.
+        (this.recoveryPending ??= new Map()).set(k.address, {key:reviewedKey, until:Number.MAX_SAFE_INTEGER});
+        // Mark only after the final identity check; a failed/uncertain send is
+        // still marked to prevent an unsafe automatic duplicate.
         await exec("hc", ["send", k.address, line]).catch(() => {});
+        await exec("hc", ["label", k.address, `qq.resumed=${g.pid}`]).catch(() => {});
+        if (this.recoveryPending?.get(k.address)?.key === reviewedKey) this.recoveryPending.set(k.address, {key:reviewedKey, until:Date.now() + 26000});
         exec("/bin/sh", ["-c", 'printf "%s\n" "$1" >> "$2"', "sh", JSON.stringify({ at: new Date().toISOString(), addr: k.address, agent: rec.agent, session: rec.session, what: "重启后自动接回" }), `${DATA}/close-log.jsonl`]).catch(() => {});
         this.cx0.timer.after(25000, () => { (async () => {
           try {
@@ -3342,6 +3680,7 @@ export default class Agents extends View {
               this.sleepLost(k, g2, rec, L["herdr.tab"], "重启后没接上的对话");
             }
           } catch {}
+          finally { if (this.recoveryPending?.get(k.address)?.key === reviewedKey) this.recoveryPending.delete(k.address); }
         })(); });
       }
     })().finally(() => { this.reviving = false; });
@@ -3408,7 +3747,7 @@ export default class Agents extends View {
           link: linked ? switchLink(g) : undefined, interrupted: switching && ["error","blocked"].includes(status) || undefined,
           pinned: switching && a.pinned || undefined,
           ds: kind === "ds" || undefined, noSwitch: rec?.noSwitch, readOnly: readOnly || rec?.readOnly || (kind === "codex" && g.labels?.["qq.perm"] === "read"),
-          flags, title: (tb?.named ? tb.name : String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "新对话", space: a.space_name, space_id: a.space, at: Date.now() };
+          flags, title: (tb?.named ? tb.name : termTitle(g)) || "新对话", space: a.space_name, space_id: a.space, at: Date.now() };
         this.sleeping.push(entry);
         this.saveSleep();
         // 发 /exit 前再确认一次：这几秒里它要是刚开始干活（比如收到子对话回报）就不发，免得 /exit 排队把刚干完的活关掉。
@@ -4423,7 +4762,12 @@ export default class Agents extends View {
     const activeSub = shared("hualun.chatTarget")?.addr;
     const on = k.address === shown || (qq && k.address === activeSub);
     const mg = k.parent ? this.manualGroups?.get(k.parent) : null;
-    const displayName = mg?.nicks?.[k.name] || k.labels?.["qq.nick"] || k.name || k.template || (isDS(k) ? "DeepSeek" : k.program?.name) || k.address;
+    const grok = /grok/.test(providerSig(k));
+    const rawTitle = cleanGrokTopic(k.title);
+    const fallbackName = String(k.name || k.template || k.address);
+    const grokTitle = rawTitle && rawTitle !== fallbackName && !/^(?:grok|grok build(?: tui)?|grok-\d+(?:\.\d+)?)$/i.test(rawTitle)
+      ? rawTitle : fallbackName;
+    const displayName = mg?.nicks?.[k.name] || k.labels?.["qq.nick"] || (grok ? `Grok·${grokTitle}` : k.name || k.template || (isDS(k) ? "DeepSeek" : k.program?.name) || k.address);
     return h_flex()
       .id(`sub-${k.address}`)
       .pl(39)
@@ -4480,7 +4824,7 @@ export default class Agents extends View {
     let list = [...agents()];
     const _allTerms = terminals();
     {
-      // CodeBuddy / 豆包 不发 OSC 7501 状态，不在原生 agents() 里；把仍在跑它们的活终端补进左侧会话列表。
+      // CodeBuddy / 豆包 / Grok 不依赖 Herdr 的 OSC 状态；把仍在跑它们的活终端补进左侧会话列表。
       const _seenAddr = new Set(list.map((a) => a.address));
       const _sleepAddr = new Set((this.sleeping ?? []).map((z) => z.address));
       const _termMap = new Map(_allTerms.map((k) => [k.address, k]));
@@ -4490,27 +4834,27 @@ export default class Agents extends View {
         if (!p.terminal || _seenAddr.has(p.terminal) || _sleepAddr.has(p.terminal) || p.program?.shell) continue;
         const k = _termMap.get(p.terminal);
         if (!k || k.state !== "live" || k.parent) continue;
-        const _ck = cliKindOf(k.argv) || k.labels?.["qq.agent"];
-        if (_ck !== "codebuddy" && _ck !== "doubao") continue;
+        const _ck = providerOf({ ...p, ...k, program: p.program || k.program });
+        if (_ck !== "codebuddy" && _ck !== "doubao" && _ck !== "grok") continue;
         const loc = _tabLoc.get(p.tab);
         if (!loc) continue;
         const ts = Number(k.labels?.["qq.at"]) || k.created_ms || 0;
-        const _disp = _ck === "doubao" ? "豆包" : "CodeBuddy";
+        const _disp = _ck === "doubao" ? "豆包" : _ck === "grok" ? "Grok" : "CodeBuddy";
         const _pollSt = this.pollState?.get(p.terminal) || "idle";
         const _since = (_pollSt === "done" && this.pollDoneAt?.get(p.terminal)) || ts || null;
         list.push({
           address: p.terminal, pane: p.pane, space: loc.sp.id, space_name: loc.sp.name,
           tab: p.tab, tab_index: loc.ti, tab_name: loc.tb.name || "",
           status: _pollSt, since: _since, app: _ck,
-          program: { ...(p.program || {}), key: _ck, name: _disp, icon: _ck === "doubao" ? DB_ICON : CB_ICON, tint: false, agent: true, shell: false },
+          program: { ...(p.program || {}), key: _ck, name: _disp, icon: _ck === "doubao" ? DB_ICON : _ck === "grok" ? GROK_ICON : CB_ICON, tint: false, agent: true, shell: false },
           title: p.title || _disp, pane_name: p.name ?? null,
           seq: ts, pinned: Boolean(k.pinned), focused: Boolean(p.focused),
         });
         _seenAddr.add(p.terminal);
       }
-      // CodeBuddy / 豆包 不发 OSC 7501，每 3 秒轻扫它们的屏幕末尾：识别 blocked（弹窗）/ working（干活中）/ done（刚干完）/ idle，
+      // CodeBuddy / 豆包 / Grok 每 3 秒轻扫屏幕末尾：识别 blocked（弹窗）/ working（干活中）/ done（刚干完）/ idle，
       // 同步写入 shared("hualun.noOscStatus")，让聊天窗也自动具备排队、插队发与停止打断能力。
-      const _noOscAddrs = list.filter((a) => a.app === "codebuddy" || a.app === "doubao").map((a) => a.address);
+      const _noOscAddrs = list.filter((a) => a.app === "codebuddy" || a.app === "doubao" || a.app === "grok").map((a) => a.address);
       if (_noOscAddrs.length && !this.pollNoOscBusy && Date.now() - (this.pollNoOscAt ?? 0) > 3000) {
         this.pollNoOscBusy = true;
         this.pollNoOscAt = Date.now();
@@ -4588,11 +4932,15 @@ export default class Agents extends View {
           const j = JSON.parse((await exec("hc", ["ls"], { timeout: 5000 })).stdout);
           this.hcStatus = new Map((j.terminals ?? []).map((k) => [k.address, k.status]));
           await this.backgroundCodexCards(j.terminals ?? []);
+          await this.probeFreshTrust(j.terminals ?? []);
         } catch {}
         this.hcBusy = false;
       });
     }
     const hcWaits = (addr) => ["blocked", "error"].includes(this.hcStatus?.get(addr));
+    // 聊天窗认出的信任提示，或手上的信任卡：core 不一定标成 blocked，也算在等你。
+    const trustWaits = (addr) => Boolean(shared("hualun.waking")?.[addr]?.trust) || Boolean(this.trustSeen?.has(addr)) ||
+      (this.choice?.kind === "trust" && this.choice.addr === addr);
     const blockedCands = (() => {
       const seen = new Set(), out = [];
       const push = (a) => { if (a && a.address && !seen.has(a.address)) { seen.add(a.address); out.push(a); } };
@@ -4600,7 +4948,7 @@ export default class Agents extends View {
       for (const a of list) if (a.status === "blocked" || a.status === "error") push(a);
       for (const a of agents()) if (a.status === "blocked" || a.status === "error") push(a);
       for (const k of all) {
-        if (k.state !== "live" || (kidStatus(k, this.listed) !== "blocked" && !hcWaits(k.address))) continue;
+        if (k.state !== "live" || (kidStatus(k, this.listed) !== "blocked" && !hcWaits(k.address) && !trustWaits(k.address))) continue;
         push({ address: k.address, status: "blocked", focused: false,
                name: k.labels?.["qq.nick"] || k.name || k.address,
                space_name: k.labels?.["qq.group"] || "",
@@ -4653,17 +5001,17 @@ export default class Agents extends View {
     } else if (waiting) this.readChoice(waiting, cx);
     else if (this.choice) this.choice = null;
     // 挂了 10 分钟没人点，就替用户选标了「推荐」的那项；权限确认之类没有推荐项的一直等。
-    if (this.choice?.rec && waiting?.address === this.choice.addr && Date.now() - this.choice.since >= AUTO_PICK_MS) {
+    if (this.choice?.rec && !["grok-command", "grok-trust", "trust"].includes(this.choice.kind) && waiting?.address === this.choice.addr && Date.now() - this.choice.since >= AUTO_PICK_MS) {
       const c = this.choice;
       const label = c.items.find((x) => x.n === c.rec)?.label ?? "";
       this.pick(c.rec);
-      notify({ title: "10 分钟没拍板，已自动选推荐项", body: `${waiting.space_name || waiting.name || "子对话"}：${label}` });
+      notify({ title: "10 分钟没拍板，已自动选推荐项", body: `${cardOwnerName(waiting)}：${label}` });
     }
     // 卡片属于谁就显示谁：正在复查别的对话时，手上这张卡照样挂着，不闪
     const owner = this.choice && (waiting?.address === this.choice.addr ? waiting : blockedCands.find((a) => a.address === this.choice.addr));
     const showBar = Boolean(waiting && owner);
     // 拍板条画在对话窗口下方（hualun-decide），这里只把选项交过去并开关那一条。
-    const pub = showBar ? { ...this.choice, name: owner.space_name || owner.name || "子对话", gw: (isDS(owner) ? "DeepSeek" : gwFor(owner)?.name) || undefined } : null;
+    const pub = showBar ? { ...this.choice, name: cardOwnerName(owner), gw: (isDS(owner) ? "DeepSeek" : gwFor(owner)?.name) || undefined } : null;
     const key = JSON.stringify(pub);
     if (key !== this.pubKey) {
       this.pubKey = key;
@@ -4819,7 +5167,7 @@ export default class Agents extends View {
               const rec = recOfLabels(g);
               if (!rec) return;
               this.archive({ address: a.address, tab: a.tab, ...rec, pinned:pinned || g.pinned || L["herdr.pinned"] || undefined,
-                title: (tbx?.named ? tbx.name : String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || "关掉的对话",
+                title: (tbx?.named ? tbx.name : termTitle(g)) || "关掉的对话",
                 space: sp0?.name, space_id: a.space, at: Date.now(), exited: true });
             }).catch(() => {});
           }
@@ -4855,7 +5203,8 @@ export default class Agents extends View {
       // 还没有话题的对话（标题只是地址或程序名）统一叫「新对话」。
       const baseTask = !raw || raw === a.address || /^t[0-9a-z]{1,4}$/.test(raw) || raw === a.program?.name ? "新对话" : raw;
       const qq = isQQ();
-      const task = qq ? qqName(baseTask, a.address) : baseTask;
+      const isGrok = providerOf(a) === "grok";
+      const task = qq && !isGrok ? qqName(baseTask, a.address) : baseTask;
       // 卡片第二行：这个对话在聊什么。来源依次是终端标题（Claude Code 会自己写）、聊天窗读到的对话标题、Gemini 的对话总结标题。
       // 别家 Agent 只要把当前话题写进终端标题（OSC 0/2），这里就会显示；过滤程序名、路径、终端号、和第一行重复的。
       const chatTitles = shared("hualun.chatTitles") || {};
@@ -4871,7 +5220,10 @@ export default class Agents extends View {
         if (/^π(\s*[-–]|$)/.test(String(cand ?? "").trim())) return "";  // Pi 的终端标题是「π - 目录名」，不是话题
         return s;
       };
-      const topic = pickTopic(a.title) || pickTopic(chatTitles[a.address]) || pickTopic(this.agyTopic?.get(a.address));
+      const grokTopic = (candidate) => pickTopic(cleanGrokTopic(candidate));
+      const topic = isGrok
+        ? grokTopic(a.title) || grokTopic(chatTitles[a.address]) || grokTopic(this.agyTopic?.get(a.address))
+        : pickTopic(a.title) || pickTopic(chatTitles[a.address]) || pickTopic(this.agyTopic?.get(a.address));
       const rowH = qq ? (topic ? 62 : 50) : (topic ? 54 : 44);
       const dot = { blocked: "#dc2626", working: "#f59e0b", done: "#22c55e" }[a.status] ?? "#22c55e";
       return h_flex()

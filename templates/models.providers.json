@@ -66,6 +66,17 @@
       "high"
     ]
   },
+  "grok": {
+    "id": "grok",
+    "label": "Grok",
+    "defaultModel": "grok-4.7",
+    "defaultLevel": "",
+    "models": [
+      { "id": "grok-4.7", "label": "Grok 4.7" },
+      { "id": "grok-4.6", "label": "Grok 4.6" }
+    ],
+    "levels": []
+  },
   "deepseek": {
     "id": "deepseek",
     "label": "DeepSeek",

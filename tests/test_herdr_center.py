@@ -173,6 +173,23 @@ class Center(unittest.TestCase):
             self.assertEqual(self.main(args),dict(done=0,size=0))
             self.assertIn("范围已变化",self.main(["finish-review","0"*64])["error"])
 
+    def test_finish_review_skips_busy_and_cleans_rest(self):
+        rows=[dict(key=k,status="归档",can=True,advice="建议清理") for k in "abcd"]
+        st=SimpleNamespace(st_size=10)
+        paths={k:self.home/k for k in "abcd"}
+        def put(p,source,key,active,**kw):
+            if key=="b":raise ValueError("该客户端仍在使用")
+            return key
+        api=dict(require_ui_confirmation=lambda:None,Stop=Exception)
+        with patch.dict(self.g,cleanup_api=lambda:api,history=lambda:rows,session_states=lambda:([],True),
+                        add_status=lambda r,l:None,project_advice=lambda r:None,attach_advice=lambda r:None,
+                        archive_scope=lambda r:"s",files=lambda:[("Codex",p,st) for p in paths.values()],
+                        fingerprint=lambda p,st:p.name,live_sessions=lambda:set(),
+                        open_paths=lambda ps:{str(paths["c"])},put=put):
+            self.assertEqual(self.g["finish_review"]("s"),dict(done=2,size=20,skipped=2))
+            with patch.dict(self.g,put=lambda *a,**k:(_ for _ in ()).throw(ValueError("x")),open_paths=lambda ps:set()):
+                self.assertIn("本次未回收",self.g["finish_review"]("s")["error"])
+
     def test_cache_never_authorizes_recycle(self):
         a=self.claude(1)
         row=self.cached()["rows"][0]
@@ -972,5 +989,55 @@ class Center(unittest.TestCase):
         self.assertTrue(job["notified"] and job["acked"])
 
 
+    def test_grok_foreground_resume_overrides_old_provider_and_session(self):
+        old, new = uid(991), uid(992)
+        info = {"state":"live", "foreground":{"name":"grok","pid":12,"argv":["grok","-r",new]},
+                "status":{"app":"grok","state":"idle"},
+                "labels":{"qq.agent":"codex","qq.session":old,"qq.pid":"11"}}
+        self.assertEqual(self.g["terminal_state"](info), (("grok", new), "空闲"))
+        info["status"]["app"]="claude"
+        info["labels"]["revive.session"]=old
+        self.assertEqual(self.g["terminal_state"](info), (("grok", new), "空闲"))
+        info["foreground"]["argv"]=["grok"]
+        self.assertIsNone(self.g["terminal_state"](info))
+
+    def test_grok_prompt_index_exposes_only_read_only_session_metadata(self):
+        workspace = self.home / ".grok/sessions/%2Ftmp%2Fgrok-workspace"
+        workspace.mkdir(parents=True)
+        (workspace / "prompt_history.jsonl").write_text(json.dumps({
+            "session_id": uid(990), "timestamp": "2026-12-15T10:00:00Z", "prompt": "private prompt text"
+        }) + "\n", encoding="utf-8")
+        rows = self.g["grok_cli_sessions"]()
+        self.assertEqual(rows, [(uid(990), "/tmp/grok-workspace", 1797328800.0)])
+        history = [r for r in self.g["history"]() if r.get("source") == "Grok"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["session"], uid(990))
+        self.assertFalse(history[0]["can"])
+        self.assertNotIn("private prompt text", json.dumps(history[0]))
+        self.g["add_status"](history, {})
+        self.assertEqual(history[0]["status"], "历史")
+        self.g["DATA"].mkdir(parents=True, exist_ok=True)
+        (self.g["DATA"] / "sleep.json").write_text(json.dumps([
+            {"agent": "grok", "session": uid(990), "title": "saved", "cwd": "/tmp/grok-workspace"}
+        ]))
+        merged = [r for r in self.g["history"]() if r.get("provider") == "grok" and r.get("session") == uid(990)]
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["state"], "休眠")
+        self.assertEqual(merged[0]["title"], "saved")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class GrokTitleTest(unittest.TestCase):
+    def test_stable_grok_title(self):
+        g = runpy.run_path(str(SCRIPT))["grok_title"]
+        name = "Grok Name and Memory Recall for Chen Ji…"
+        self.assertEqual(g(f"⠧ - List session origins and sqlite tables… - {name} - grok"), name)
+        self.assertEqual(g(f"⚠ Action required - ⠧ - List session origins and sqlite tables… - {name} - grok"), name)
+        self.assertEqual(g(f"{name} - grok"), name)
+        self.assertEqual(g(f"⚠ Action required - {name} - grok"), name)
+        self.assertEqual(g("⚠ Action required - grok"), "")
+        self.assertEqual(g("⠙ - Thinking… - grok"), "")
+        self.assertIsNone(g("Codex 标题"))

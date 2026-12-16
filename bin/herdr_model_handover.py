@@ -46,7 +46,7 @@ def skill_roots():
     dirs = [shared, *(p for _,p in armory["DEFAULT_AGENT_DIRS"])]
     dirs.extend(Path(a["dir"]) for a in armory["load_agents"](shared, include_workbuddy=False))
     dirs.extend(Path.home()/p for p in (".agents/skills", ".gemini/skills", ".gemini/antigravity/skills", ".codebuddy/skills",
-                                       ".pi/agent/skills", ".doubao/skills"))
+        ".pi/agent/skills", ".doubao/skills", ".grok/skills"))
     # 不沿技能内部的符号链接进入其他目录，尤其是会话库。共享原件单独扫描。
     # WorkBuddy 环境按大哥规矩不读，清点也跳过。
     dirs = [p for p in dirs if ".workbuddy" not in p.parts]

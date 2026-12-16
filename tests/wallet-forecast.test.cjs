@@ -26,12 +26,12 @@ test("打开时读取周额度，定时更新只执行本地周额度查询",asy
  const calls=[],pending=[];let tick;
  const cx={notify(){},timer:{every:(ms,fn)=>{assert.equal(ms,60000);tick=fn}},spawn:fn=>pending.push(fn(cx))};
  const panel=vm.runInNewContext(src.replace(/^import .*$/gm,"").replace("export default class","new class"),{
-   View:class{},props:()=>({}),home:()=>"/test",InputState:{new:()=>({})},
+   View:class{},props:()=>({}),home:()=>"/test",shared:()=>true,InputState:{new:()=>({})},
    exec:async(_,args)=>{calls.push(args[0]);return {stdout:JSON.stringify(args[0]==="scan"?{accounts:[]}:{used:20,at,reset})}}
  });
  panel.init({},cx);await Promise.all(pending);
- assert.equal(panel.week.used,20);tick(cx);await Promise.all(pending);
- assert.deepEqual(calls,["codex-week","scan","codex-week"]);
+ assert.equal(panel.week.used,20);assert.equal(panel.grokWeek.used,20);tick(cx);await Promise.all(pending);
+ assert.deepEqual(calls,["codex-week","scan","grok-week","codex-week","grok-week"]);
 });
 test("Codex 排在其他订阅之后，周进度统一显示已用比例",()=>{
  const text=[];
@@ -51,4 +51,32 @@ test("Codex 排在其他订阅之后，周进度统一显示已用比例",()=>{
  assert(text.includes("🔄 订阅多账号切号监控 (2)"));
  assert.deepEqual(text.slice(i).filter(x=>/^\d+%$/.test(x)).slice(0,2),["16%","84%"]);
  assert.equal(text.filter(x=>x==="Codex").length,1);
+});
+
+test("重置时底栏和账本立即清掉旧百分比并触发更新", async()=>{
+  const quota=fs.readFileSync(__dirname+"/../mods/hualun-quota/main.js","utf8");
+  let now=100000;
+  const FakeDate=class extends Date {static now(){return now}};
+  async function verify(code, method, field, statusField, quotaMode){
+    const tasks=[],timers=[]; let count=0;
+    const cx={notify(){},timer:{after:(ms,fn)=>timers.push([ms,fn])},spawn:fn=>tasks.push(fn(cx))};
+    const obj=vm.runInNewContext(`({${code}})`,{
+      Date:FakeDate,home:()=>"/test",shared:()=>true,
+      resetMs:v=>v==null?null:v*1000,
+      exec:async()=>({stdout:JSON.stringify(++count===1?{used:99,at:100,reset:105}:{status:"unavailable"})})
+    });
+    obj.installed={grok:true};obj.walletBin=()=>"/test";
+    obj[method](cx);await Promise.all(tasks.splice(0));
+    assert.equal(obj[field].used,99);
+    now=106000;timers[0][1](cx);
+    assert.equal(obj[field],null);
+    assert.equal(obj[statusField],"expired");
+    await Promise.all(tasks.splice(0));
+    assert.equal(count,2);
+  }
+  const q1=quota.indexOf("  refreshGrok(cx) {"), q2=quota.indexOf("\n  // 快见底提醒",q1);
+  await verify(quota.slice(q1,q2),"refreshGrok","grok","grokStatus",true);
+  now=100000;
+  const w1=src.indexOf("  readGrokWeek(cx) {"), w2=src.indexOf("\n  walletBin()",w1);
+  await verify(src.slice(w1,w2),"readGrokWeek","grokWeek","grokWeekStatus",false);
 });

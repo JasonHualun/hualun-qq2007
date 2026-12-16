@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -162,6 +163,69 @@ def codex_week_sample(root: Path, now: float):
             except (ValueError, TypeError, AttributeError, OverflowError):
                 continue
     return best
+
+
+def grok_week_sample(now: float):
+    """Read Grok's local plan usage summary; do not store account identity or raw output."""
+    binary = shutil.which("grok") or str(HOME / ".local/bin/grok")
+    if not os.path.isfile(binary):
+        return None
+    try:
+        r = subprocess.run([binary, "usage"], capture_output=True, text=True, timeout=20)
+        if r.returncode:
+            return None
+        used = re.search(r"(?im)^Weekly limit:\s*([0-9]+(?:\.[0-9]+)?)%\s*$", r.stdout)
+        reset = re.search(r"(?im)^Next reset:\s*([A-Za-z]+\s+\d{1,2},\s+\d{1,2}:\d{2})\s*$", r.stdout)
+        plan = re.search(r"(?im)^Plan:\s*(.{1,40})\s*$", r.stdout)
+        if not used or not reset:
+            return None
+        pct = float(used.group(1))
+        if not 0 <= pct <= 100:
+            return None
+        dt = datetime.strptime(f"{reset.group(1)} {datetime.fromtimestamp(now).year}", "%B %d, %H:%M %Y")
+        reset_ts = dt.timestamp()
+        if reset_ts <= now and dt.month == 1 and datetime.fromtimestamp(now).month == 12:
+            dt = dt.replace(year=dt.year + 1)
+            reset_ts = dt.timestamp()
+        if not now < reset_ts <= now + 8 * 86400:
+            return None
+        return {"used": pct, "at": now, "reset": reset_ts, "plan": plan.group(1).strip() if plan else ""}
+    except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
+        return None
+
+
+def cached_grok_week(now: float):
+    """Share a short-lived result and a process lock between wallet views."""
+    if os.name == "nt":
+        return grok_week_sample(now)
+    import fcntl
+    folder = get_data_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    lock_path = folder / ".grok-usage.lock"
+    cache_path = folder / ".grok-usage.json"
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            sample = cached["sample"]
+            current = time.time()
+            valid_reset = not isinstance(sample, dict) or sample.get("status") or float(sample.get("reset") or 0) > current
+            if 0 <= current - float(cached["checked"]) < 60 and valid_reset:
+                return sample
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        binary = shutil.which("grok") or str(HOME / ".local/bin/grok")
+        if not os.path.isfile(binary):
+            sample = {"status": "not-installed"}
+        else:
+            sample = grok_week_sample(time.time()) or {"status": "unavailable"}
+        temp = folder / (".grok-usage-" + str(os.getpid()))
+        try:
+            temp.write_text(json.dumps({"checked": time.time(), "sample": sample}), encoding="utf-8")
+            os.replace(temp, cache_path)
+        finally:
+            temp.unlink(missing_ok=True)
+        return sample
 
 
 def fmt_countdown(reset_ts: float, now_ts: float) -> tuple:
@@ -1295,6 +1359,7 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("codex-week")
+    sub.add_parser("grok-week")
     p_scan = sub.add_parser("scan")
     p_scan.add_argument("--force", action="store_true")
 
@@ -1328,6 +1393,8 @@ def main():
     try:
         if args.cmd == "codex-week":
             print(json.dumps(codex_week_sample(HOME / ".codex", time.time())))
+        elif args.cmd == "grok-week":
+            print(json.dumps(cached_grok_week(time.time())))
         elif args.cmd == "scan":
             do_scan(force=args.force)
         elif args.cmd == "rename-account":

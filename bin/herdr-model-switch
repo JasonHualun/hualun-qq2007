@@ -10,7 +10,7 @@ import tempfile
 
 # models.json chooses which providers appear. Only native launchers are eligible.
 BINS = {"claude": "claude", "codex": "codex", "gemini": "agy", "pi": "pi",
-        "ollama": "ollama", "codebuddy": "codebuddy", "doubao": "doubao"}
+        "ollama": "ollama", "codebuddy": "codebuddy", "doubao": "doubao", "grok": "grok"}
 
 
 def data_dir():

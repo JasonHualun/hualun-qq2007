@@ -300,3 +300,4 @@ docs/screenshots/overview.png	b5c7fc8601b79f76cdef0e21677c492b70c01f5faa4d88b80d
 mods/hualun-agents/avatars/dafeiyu.png	a95e0f921fb981c967307320ed4cf5aa290c93043cb2d60a884fab5f46bdcde2	第三方开源	「大肥鱼」头像：截自 YunYueSama 的 codex-deepseek-pet 项目角色立绘 assets/whale/portrait.png（https://github.com/YunYueSama/codex-deepseek-pet），头部居中裁剪、缩放到 128×128；按大肥鱼项目署名许可 1.0 使用，须署名，见 NOTICE.md
 mods/hualun-agents/icons/codebuddy.png	753959a00390586cd4e375534e8caefd889a90a51847fbee69042b359424a439	第三方商标图标	CodeBuddy 侧栏识别图标（仓库提交 a8bd24b，原始来源未注明），权利归各自权利人
 mods/hualun-agents/icons/doubao.png	9435b4e65181473d8654360fb2d3e324fab5a00597b85bdf9fff3174d112c0f8	第三方商标图标	豆包 侧栏识别图标（仓库提交 a8bd24b，原始来源未注明），权利归各自权利人
+mods/hualun-agents/icons/grok.png	e285ced858a19f9a43b250bbbc136692cc9011e1999757416b4601bff0104a70	第三方商标图标	Grok 侧栏识别图标（维护者提供，原始来源及授权范围未注明）；仅作品牌识别，权利归各自权利人

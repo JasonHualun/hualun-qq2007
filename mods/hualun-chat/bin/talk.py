@@ -7,8 +7,8 @@
 #   talk.py sids '<json: [{addr, kind, pid, cwd, cms, argv, hint}]>'  侧栏一次查全部终端的会话号（互相排除，不串台）
 #   talk.py btw-pi <pid> <cwd> <created_ms> <argv_json> <session> <问题>  Pi 顺便问（分叉到临时目录问完即删）
 #   talk.py sid agy|codex|pi <pid> <cwd> [created_ms] [argv_json] [session]  只查这个对话的会话号（侧栏休眠、归档、复活用）
-import json, re, sys, glob, os, sqlite3, subprocess, hashlib, shutil
-from datetime import datetime
+import json, re, sys, glob, os, sqlite3, subprocess, hashlib, shutil, time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
@@ -97,7 +97,7 @@ def make_thumb(path, kind):
         pass
     return ""
 
-def extract_media(text):
+def extract_media(text, thumbnails=True):
     if not text or not MEDIA_QUICK_RE.search(text):
         return []
     found = []
@@ -113,17 +113,17 @@ def extract_media(text):
             if not kind:
                 continue
             seen.add(p)
-            thumb = "" if kind == "audio" else make_thumb(p, kind)
+            thumb = "" if kind == "audio" or not thumbnails else make_thumb(p, kind)
             found.append({"kind": kind, "file": p, "name": os.path.basename(p), "thumb": thumb})
             if len(found) >= 6:
                 return found
     return found
 
-def attach_media(msgs):
+def attach_media(msgs, thumbnails=True):
     for m in msgs:
         txt = m.get("text") or ""
         if isinstance(txt, str) and txt:
-            med = extract_media(txt)
+            med = extract_media(txt, thumbnails=thumbnails)
             if med:
                 m["media"] = med
     return msgs
@@ -1395,6 +1395,8 @@ def _flag_val(argv, names):
 def _cli_args(kind, argv):
     """从整条启动命令里切出这个 CLI 自己的参数（跳过外面包的 zsh -lic 之类）。"""
     for i, w in enumerate(argv or []):
+        if kind == "grok" and i != 0:
+            break  # Do not treat a later prompt or flag value as an executable.
         word = str(w).replace("\\", "/")
         base = word.rsplit("/", 1)[-1]
         if (base == kind or
@@ -1439,6 +1441,8 @@ def argv_session(kind, argv):
     elif kind == "doubao":
         v = _flag_val(a, ["--resume"])
         return v if re.fullmatch(r"\d{6,30}", v or "") else ""
+    elif kind == "grok":
+        v = _flag_val(a, ["--session-id", "--resume", "-s", "-r"])
     else:
         v = ""
     return v if UUID_RE.fullmatch(v or "") else ""
@@ -1522,6 +1526,252 @@ def run_doubao(pid, cwd, created_ms=0, sid="", full=False):
     if title:
         out["title"] = title
     return out
+
+def grok_screen_messages(screen, full=False):
+    """Parse only visible user/assistant turns from Grok's terminal buffer; skip tool text and approvals."""
+    screen = re.sub(r"\x1b\][^\x07]*(?:\x07|\x1b\\)", "", str(screen or ""))
+    screen = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", screen)
+    user_re = re.compile(r"^\s*❯\s*(.*)$")
+    clock_re = re.compile(r"\s+\d{1,2}:\d{2}\s+(?:AM|PM)\s*$", re.I)
+    meta_re = re.compile(r"^(?:Grok Build\b|\d+(?:\.\d+)?k\s*/\s*\d+k\b|\[Dashboard\]|\d+/\d+:select\b|Tab:next option\b|←/→:|Ctrl\+C:cancel\b|Esc:scrollback\b|\[hc\]|Worked for\s+\d|Image in clipboard\b)", re.I)
+    msgs = []
+    role = ""
+    buf = []
+    tool = False
+    timed = False
+    panel = TaskPanel()
+
+    def flush():
+        nonlocal role, buf, timed
+        body = re.sub(r"\n{3,}", "\n\n", "\n".join(buf)).strip()
+        if body and timed and role == "user":
+            q, relay_from = clean_user(body)
+            if q and not is_boot_persona(body):
+                row = {"who": "me", "t": "", "text": q if full else clip_msg(q, USER_MSG_MAX, True)}
+                if relay_from:
+                    row.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
+                msgs.append(row)
+        elif body and timed and role == "ai":
+            answer = panel.text(body, "")
+            if answer:
+                msgs.append({"who": "ai", "t": "", "text": answer if full else clip_msg(answer, AI_MSG_MAX)})
+        role, buf, timed = "", [], False
+
+    for raw in screen.splitlines():
+        line = raw.replace("\r", "")
+        line = re.sub(r"^\s*[┃│]\s?", "", line).strip()
+        if re.match(r"^Worked for\s+\d", line, re.I):
+            if role == "ai":
+                flush()
+            tool = False
+            continue
+        if (not line or re.match(r"^[╭╮╰╯├┤┌┐└┘│┃]", line) or
+                re.fullmatch(r"[╭╮╰╯├┤┌┐└┘│─━═╴╶┄┈]+", line) or line.startswith("[hc]") or meta_re.match(line) or
+                re.search(r"\b\d+(?:\.\d+)?k\s*/\s*\d+k\b", line) or "[Dashboard]" in line):
+            continue
+        um = user_re.match(line)
+        if um and not re.match(r"[❯›]\s*\d+\s*[.)]", line):
+            flush()
+            tool = False
+            line = um.group(1).strip()
+            if not line:
+                role = ""
+                continue
+            role = "user"
+            timed = False
+        elif line.startswith(("◆", "◈")):
+            flush()
+            if re.match(r"◆\s*(?:Thought for|Thinking\b|Reasoning\b)", line, re.I):
+                tool = False
+                role = "ai"
+                timed = False
+            else:
+                tool = True
+            continue
+        elif tool:
+            if clock_re.search(line):
+                tool = False
+                role = "ai"
+                buf = []
+                timed = True
+            continue
+        elif re.match(r"^(?:\d+\s+)?\([●○◯◉]\)\s*", line) or re.match(r"^\d+\s*/\s*\d+\s*:\s*select\b", line, re.I):
+            continue
+        clock = bool(clock_re.search(line))
+        if clock:
+            line = clock_re.sub("", line).strip()
+        if line:
+            if not role:
+                role = "ai"
+            buf.append(line)
+        if clock:
+            timed = True
+            flush()
+    flush()
+    # Terminal frames do not provide a trustworthy date or message timestamp.
+    for row in msgs:
+        row["ts"] = 0
+        row["preview"] = True
+    stable = json.dumps([(m["who"], m["text"]) for m in msgs], ensure_ascii=False, separators=(",", ":"))
+    stamp = hashlib.md5(stable.encode("utf-8")).hexdigest()[:16] if msgs else ""
+    return {"stamp": stamp, "msgs": attach_media(msgs[-80:] if not full else msgs), "activity": "", **panel.fields()}
+
+
+def _grok_root_refs(raw):
+    """Validate all message references; skip metadata encoded as varints or bytes."""
+    refs, pos = [], 0
+    def varint():
+        nonlocal pos
+        value = shift = 0
+        for _ in range(10):
+            if pos >= len(raw): raise ValueError("truncated root")
+            b = raw[pos]; pos += 1
+            value |= (b & 127) << shift
+            if b < 128: return value
+            shift += 7
+        raise ValueError("invalid varint")
+    while pos < len(raw):
+        tag = varint(); field, wire = tag >> 3, tag & 7
+        if not field or wire not in (0, 2) or (field == 1 and wire != 2):
+            raise ValueError("unsupported root wire type")
+        if wire == 2:
+            length = varint()
+            if pos + length > len(raw): raise ValueError("truncated root field")
+            value = raw[pos:pos+length]; pos += length
+            if field == 1:
+                if length != 32: raise ValueError("invalid message reference")
+                refs.append(value.hex())
+        else:
+            varint()
+    if not refs: raise ValueError("empty root")
+    return refs
+
+
+def grok_user_timestamp(text):
+    """Read Grok's timestamp wrapper; never infer assistant times from a turn."""
+    m = re.match(r"^<timestamp>([^<]+) \(UTC([+-])(\d{1,2})(?::(\d{2}))?\)</timestamp>\s*<user_query>", str(text or ""))
+    if not m: return 0.0
+    try:
+        hours, minutes = int(m.group(3)), int(m.group(4) or 0)
+        if hours > 14 or minutes > 59 or (hours == 14 and minutes): return 0.0
+        delta = timedelta(hours=hours, minutes=minutes)
+        tz = timezone(delta if m.group(2) == "+" else -delta)
+        return datetime.strptime(m.group(1), "%A, %b %d, %Y, %I:%M %p").replace(tzinfo=tz).timestamp()
+    except (ValueError, OverflowError):
+        return 0.0
+
+
+# Process-local only: no persistent copy of conversation contents.
+import threading
+_GROK_CACHE = {}
+_GROK_MAP_LOCK = threading.Lock()
+_GROK_LOCKS = {}
+_GROK_BUSY_UNTIL = {}
+
+def run_grok(pid, cwd, created_ms=0, sid="", full=False, addr="", known_root=""):
+    blank = {"stamp": "", "msgs": [], "activity": "", "noread": True}
+    if not UUID_RE.fullmatch(str(sid or "")): return blank
+    db = os.path.expanduser("~/.grok/agent-host/sessions/" + sid + "/session.sqlite")
+    if not os.path.isfile(db) or os.path.islink(db):
+        _GROK_CACHE.pop(sid, None)
+        return {**blank, "reason":"missing"}
+    if time.monotonic() < _GROK_BUSY_UNTIL.get(sid, 0): return {**blank, "reason":"busy"}
+    with _GROK_MAP_LOCK:
+        session_lock = _GROK_LOCKS.setdefault(sid, threading.Lock())
+    if not session_lock.acquire(timeout=0.5): return {**blank, "reason":"busy"}
+    conn = None
+    try:
+        from urllib.parse import quote
+        cached = _GROK_CACHE.get(sid, {})
+        conn = sqlite3.connect("file:" + quote(db, safe="/") + "?mode=ro", uri=True, timeout=1)
+        conn.execute("BEGIN")
+        found = conn.execute("SELECT value FROM ItemTable WHERE key=?", ("agentHost:sessionManifest",)).fetchone()
+        manifest = json.loads(found[0]) if found else None
+        if not isinstance(manifest, dict) or str(manifest.get("sessionId", "")).lower() != sid.lower() or manifest.get("manifestVersion") != 1:
+            raise ValueError("unverified manifest")
+        root = str(manifest.get("latestRootBlobIdHex") or "")
+        if not re.fullmatch(r"[0-9a-f]{64}", root): raise ValueError("missing root")
+        if not full and known_root == root:
+            conn.close(); conn = None
+            if not os.path.isfile(db): return {**blank, "reason":"missing"}
+            return {"stamp":root, "unchanged":True, "activity":""}
+        cache_hit = cached.get("schema") == 2 and cached.get("stamp") == root and isinstance(cached.get("msgs"), list)
+        if cache_hit:
+            msgs = cached["msgs"]
+            has_media = cached["has_media"]
+            conn.close(); conn = None
+        else:
+            def blob(key):
+                row = conn.execute("SELECT value FROM cursorDiskKV WHERE key=?", ("agentKv:blob:" + key,)).fetchone()
+                if row is None: raise ValueError("missing blob")
+                data = row[0].encode("utf-8") if isinstance(row[0], str) else bytes(row[0])
+                if hashlib.sha256(data).hexdigest() != key: raise ValueError("corrupt blob")
+                return data
+            refs = _grok_root_refs(blob(root))
+            # Copy all necessary immutable objects while the snapshot is open.
+            raw_items = [blob(ref) for ref in refs]
+            conn.close(); conn = None
+            msgs = []
+            has_media = False
+            for index, (ref, raw_item) in enumerate(zip(refs, raw_items)):
+                item = json.loads(raw_item)
+                if not isinstance(item, dict): raise ValueError("unknown message object")
+                role, content = item.get("role"), item.get("content")
+                if role in ("system", "tool"): continue
+                if role not in ("user", "assistant"): raise ValueError("unknown role")
+                if role == "user" and index == 1 and isinstance(content, str) and content.startswith("<user_info>") and "</user_info>" in content:
+                    continue
+                if not isinstance(content, list): raise ValueError("unknown content")
+                if any(not isinstance(x, dict) or x.get("type") not in ("text", "reasoning", "tool-call", "tool-result", "image", "file") for x in content):
+                    raise ValueError("unknown content type")
+                if any(x.get("type") in ("image", "file") for x in content): has_media = True
+                if any(x.get("type") == "text" and not isinstance(x.get("text"), str) for x in content):
+                    raise ValueError("unknown text content")
+                text = "\n\n".join(x["text"] for x in content if x.get("type") == "text").strip()
+                if role == "user":
+                    ts = grok_user_timestamp(text)
+                    match = re.search(r"<user_query>\s*(.*?)\s*</user_query>", text, re.S)
+                    if match: text = match.group(1)
+                    text, relay_from = clean_user(text)
+                    if not text or is_boot_persona(text): continue
+                    msg = {"who": "me", "t": hm(ts) if ts else "", "ts": ts, "timePrecision":"minute" if ts else "unknown", "text": text, "id": ref}
+                    if relay_from: msg.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
+                else:
+                    if not text: continue
+                    msg = {"who": "ai", "t": "", "ts": 0, "timePrecision":"unknown", "text": text, "id": ref}
+                if any(x.get("type") in ("image", "file") for x in content): msg["hasMedia"] = True
+                msgs.append(msg)
+            if not os.path.isfile(db):
+                _GROK_CACHE.pop(sid, None)
+                return {**blank, "reason":"missing"}
+            with _GROK_MAP_LOCK:
+                _GROK_CACHE[sid] = {"schema":2,"stamp":root,"msgs":msgs,"has_media":has_media}
+                while len(_GROK_CACHE) > 16: _GROK_CACHE.pop(next(iter(_GROK_CACHE)))
+        if not os.path.isfile(db):
+            _GROK_CACHE.pop(sid, None)
+            return {**blank, "reason":"missing"}
+        if full and has_media: raise SwitchMedia()
+    except sqlite3.OperationalError as exc:
+        busy = "locked" in str(exc).lower() or "busy" in str(exc).lower()
+        if busy: _GROK_BUSY_UNTIL[sid] = time.monotonic() + 2
+        return {**blank, "reason":"busy" if busy else "unreadable"}
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, ImportError):
+        return {**blank, "reason":"unreadable"}
+    finally:
+        if conn is not None: conn.close()
+        session_lock.release()
+    # Media work happens after releasing both the database and the cache lock.
+    # Handover checks actual referenced media without generating thumbnails.
+    if full:
+        for msg in msgs:
+            text = msg.get("text") or ""
+            if MEDIA_QUICK_RE.search(text):
+                for pattern in MEDIA_PATTERNS:
+                    for match in pattern.finditer(text):
+                        path = os.path.normpath(os.path.expanduser(unquote(match.group(1)).strip()))
+                        if os.path.isfile(path): raise SwitchMedia()
+        return {"stamp":root,"msgs":msgs,"activity":""}
+    return {"stamp":root,"msgs":attach_media([dict(m) for m in msgs], thumbnails=False),"activity":""}
 
 def pid_start_ms(pid):
     """进程启动时间（毫秒）：同一个终端里重开过 CLI 时，比终端创建时间更准。"""
@@ -1854,7 +2104,10 @@ def btw_pi(pid, cwd, cms, argv, sid, q):
 def session_of(kind, pid, cwd, created_ms=0, argv=None, hint=""):
     """这个对话现在的会话号；还没有（比如 Gemini 新对话一句话都没说）返回空。hint：侧栏上次记下的会话号。"""
     # 侧栏贴的标签比开终端时的命令新（原地复活、对话里换过会话），先认标签
-    sid = hint or argv_session(kind, argv or [])
+    candidates = argv or []
+    if kind == "grok" and candidates and all(isinstance(x, list) for x in candidates):
+        candidates = candidates[0]
+    sid = argv_session(kind, candidates) if kind == "grok" else hint or argv_session(kind, candidates)
     if kind == "agy":
         return find_agy_cid(pid, cwd, created_ms, guess=not sid) or sid
     if kind == "codex":
@@ -1889,6 +2142,8 @@ def session_of(kind, pid, cwd, created_ms=0, argv=None, hint=""):
             return str(sid)
         dsid, _ = find_doubao_session(cwd, pid_start_ms(pid) or created_ms)
         return dsid
+    if kind == "grok":
+        return sid if UUID_RE.fullmatch(str(sid or "")) else ""
     return ""
 
 def _file_sid(f):
@@ -1919,7 +2174,10 @@ def sessions_batch(items):
         kind, pid, cwd = it.get("kind"), str(it.get("pid") or ""), str(it.get("cwd") or "")
         cms = int(it.get("cms") or 0)
         hint = it.get("hint") if (UUID_RE.fullmatch(it.get("hint") or "") or (kind == "doubao" and DOUBAO_SID_RE.fullmatch(it.get("hint") or ""))) else ""
-        argv_sid = argv_session(kind, it.get("argv") or [])
+        candidates = it.get("argv") or []
+        if kind == "grok" and candidates and all(isinstance(x, list) for x in candidates):
+            candidates = candidates[0]  # Only the active process can establish a Grok resume ID.
+        argv_sid = argv_session(kind, candidates)
         sid = ""
         if kind == "agy":
             sid = find_agy_cid(pid, cwd, cms, guess=not hint) or ""
@@ -1938,7 +2196,13 @@ def sessions_batch(items):
         # 来源强弱：进程开着的文件 3 > 启动参数 2 > 标签 1（标签可能是以前猜错的）
         rank = 3 if sid else 0
         if not sid:
-            sid, rank = (hint, 1) if hint else (argv_sid, 2) if argv_sid else ("", 0)
+            # A Grok label alone does not prove that it belongs to this process.
+            # An explicit foreground resume ID is authoritative; otherwise stay unknown.
+            if kind == "grok":
+                verified_hint = hint if pid and str(it.get("hintPid") or "") == pid else ""
+                sid, rank = (argv_sid, 2) if argv_sid else (verified_hint, 1) if verified_hint else ("", 0)
+            else:
+                sid, rank = (hint, 1) if hint else (argv_sid, 2) if argv_sid else ("", 0)
             if kind == "pi" and hint and argv_sid == hint:
                 rank = 2
         if kind == "codex" and sid and not codex_file_by_id(sid):
@@ -2001,7 +2265,7 @@ def run_group(members_json):
         _cms = int(_m.get("created_ms") or 0) / 1000.0
         _start = _cms if _cms > 0 else 0.0
         _sid = _m.get("sid") or ""
-        if _sid and not _m.get("isHarness") and not _m.get("isDoubao") and not _m.get("isAgy") and not _m.get("isCodex") and not _m.get("isPi") and not _m.get("isCodebuddy"):
+        if _sid and not _m.get("isHarness") and not _m.get("isDoubao") and not _m.get("isGrok") and not _m.get("isAgy") and not _m.get("isCodex") and not _m.get("isPi") and not _m.get("isCodebuddy"):
             try:
                 _ts0 = [x.get("ts") for x in run_claude(_sid).get("msgs", []) if x.get("ts")]
                 if _ts0 and (_start == 0.0 or min(_ts0) < _start):
@@ -2013,6 +2277,8 @@ def run_group(members_json):
     since_ts = (min(kid_starts) - 90.0) if kid_starts else 0.0
 
     merged = []
+    unavailable = []
+    grok_roots, grok_unchanged = {}, []
     stamps = []
     host_plan, host_codex = None, None
     codex_claimed = set()
@@ -2029,13 +2295,20 @@ def run_group(members_json):
         name = m.get("name") or m.get("addr") or "成员"
         color = GROUP_COLORS[idx % len(GROUP_COLORS)]
         # 同目录群成员只能用绑定的会话号，不按最新修改时间猜测。
-        if m.get("isHarness") or m.get("isDoubao"):
+        if m.get("isHarness") or m.get("isDoubao") or m.get("isGrok"):
             local = bool(m.get("isHarness"))
-            sid = str(m.get("harnessHint" if local else "doubaoHint") or "")
-            if not (UUID_RE if local else DOUBAO_SID_RE).fullmatch(sid) or sid in bound_sessions:
+            grok = bool(m.get("isGrok"))
+            sid = (argv_session("grok", m.get("grokArgs") or []) or str(m.get("grokHint") or "")) if grok else str(m.get("harnessHint" if local else "doubaoHint") or "")
+            valid = UUID_RE if local or grok else DOUBAO_SID_RE
+            if not valid.fullmatch(sid) or sid in bound_sessions:
+                if grok: unavailable.append(name)
                 continue
             bound_sessions.add(sid)
-            res = run_local_dsh(sid) if local else run_doubao(m.get("pid", ""), "", sid=sid)
+            res = run_local_dsh(sid) if local else run_grok(m.get("pid", ""), "", sid=sid, addr=m.get("addr", ""), known_root=str(m.get("grokKnownRoot") or "")) if grok else run_doubao(m.get("pid", ""), "", sid=sid)
+            if grok and not res.get("noread"):
+                grok_roots[str(m.get("addr") or "")] = {"sid":sid, "root":res.get("stamp", "")}
+                if res.get("unchanged"):
+                    grok_unchanged.append(str(m.get("addr") or ""))
         elif is_agy:
             res = run_agy(m.get("pid", ""), m.get("cwd", ""), int(m.get("created_ms") or 0), title_only=False)
         elif m.get("isCodex"):
@@ -2071,11 +2344,17 @@ def run_group(members_json):
             res = run_codebuddy(m.get("pid", ""), m.get("cwd", ""), int(m.get("created_ms") or 0), sid=sid)
         else:
             res = run_claude(m.get("sid", "")) if m.get("sid") else {"stamp": "", "msgs": []}
+        if m.get("isGrok") and res.get("noread"):
+            unavailable.append(name)
         if is_parent and res.get("plan") and (res["plan"].get("native") or (res.get("planTime") or 0) >= since_ts):
             host_plan = res["plan"]
         stamps.append(f"{m.get('addr')}:{res.get('stamp', '')}")
         for msg in res.get("msgs", []):
-            ts = msg.get("ts") or 0.0
+            msg = {**msg, "_member": str(m.get("addr") or idx)}
+            if m.get("isGrok"):
+                msg = {**msg, "groupTimeUnknown": True}
+                if not msg.get("ts"): msg["t"] = ""
+            ts = 0.0 if msg.get("groupTimeUnknown") else (msg.get("ts") or 0.0)
             if since_ts > 0 and ts > 0 and ts < since_ts:
                 continue
             if msg.get("who") == "me":
@@ -2095,13 +2374,13 @@ def run_group(members_json):
                     continue
                 badge = "👑 群主" if is_parent else "成员"
                 merged.append({**msg, "sender": name, "badge": badge, "color": color})
-    merged.sort(key=lambda x: x.get("ts") or 0.0)
+    merged.sort(key=lambda x: 0.0 if x.get("groupTimeUnknown") else (x.get("ts") or 0.0))
     # @全体成员是给每个成员各发一份，每个人的记录里都有这句：15 秒内正文相同的用户发言合并成一条，标成 @全体成员
     deduped = []
     for msg in merged:
         core = msg.pop("_core", None)
         if core is not None:
-            prev = next((x for x in reversed(deduped[-12:]) if x.get("_core2") == core and abs((x.get("ts") or 0) - (msg.get("ts") or 0)) < 15), None)
+            prev = next((x for x in reversed(deduped[-12:]) if x.get("_core2") == core and not x.get("groupTimeUnknown") and not msg.get("groupTimeUnknown") and x.get("ts") and msg.get("ts") and abs(x["ts"] - msg["ts"]) < 15), None)
             if prev is not None:
                 prev["_hits"] = prev.get("_hits", 1) + 1
                 prev["text"] = f"@全体成员 {core}"
@@ -2112,7 +2391,20 @@ def run_group(members_json):
         msg.pop("_core2", None)
         msg.pop("_hits", None)
     merged = deduped
-    return {"stamp": "|".join(stamps), "msgs": merged[-60:], "hostPlan": host_plan, "hostCodex": host_codex}
+    # Undated members cannot be fairly ordered against dated history. Keep their
+    # complete ordered blocks in addition to the recent dated messages.
+    dated = [m for m in merged if m.get("ts") and not m.get("groupTimeUnknown")]
+    undated = [m for m in merged if not m.get("ts") or m.get("groupTimeUnknown")]
+    counts, recent = {}, []
+    for msg in reversed(undated):
+        key = msg.get("_member")
+        if counts.get(key, 0) < 20:
+            recent.append(msg)
+            counts[key] = counts.get(key, 0) + 1
+    visible = dated[-60:] + list(reversed(recent))
+    for msg in visible: msg["memberAddr"] = msg.pop("_member", "")
+    return {"stamp": "|".join(stamps), "msgs": visible, "hostPlan": host_plan, "hostCodex": host_codex, "unavailable": unavailable,
+            "grokRoots":grok_roots, "grokUnchanged":grok_unchanged}
 
 def run_local_dsh(sid, full=False):
     """Use only the session explicitly labelled by this terminal, never the latest project session."""
@@ -2222,7 +2514,7 @@ def switch_export(kind, sid):
         elif kind in ("claude","ollama"):
             data = (run_claude if kind=="claude" else run_local_dsh)(sid, full=True)
         else:
-            run = {"agy":run_agy,"pi":run_pi,"codebuddy":run_codebuddy,"doubao":run_doubao}[kind]
+            run = {"agy":run_agy,"pi":run_pi,"codebuddy":run_codebuddy,"doubao":run_doubao,"grok":run_grok}[kind]
             data = run("", "", sid=sid, full=True)
         if data.get("noread"):
             return {"noread":True}
@@ -2292,10 +2584,10 @@ def main():
         res = run_local_dsh(args[-1])
     elif mode == "claude":
         res = run_claude(args[1] if len(args) > 1 else "")
-    elif mode in ("agy", "agy-title", "codex", "pi", "codebuddy", "doubao"):
+    elif mode in ("agy", "agy-title", "codex", "pi", "codebuddy", "doubao", "grok"):
         kind = "agy" if mode == "agy-title" else mode
         pid, cwd, cms, argv, hint = tail(args[1:])
-        sid = hint or argv_session(kind, argv)
+        sid = (argv_session(kind, argv[0] if argv and isinstance(argv[0], list) else argv) or hint) if kind == "grok" else hint or argv_session(kind, argv)
         if kind == "agy":
             res = run_agy(pid, cwd, cms, title_only=(mode == "agy-title"), sid=sid)
         elif kind == "codex":
@@ -2304,18 +2596,20 @@ def main():
             res = run_codebuddy(pid, cwd, cms, sid)
         elif kind == "doubao":
             res = run_doubao(pid, cwd, cms, sid)
+        elif kind == "grok":
+            res = run_grok(pid, cwd, cms, sid, addr=args[6] if len(args) > 6 else "", known_root=args[7] if len(args) > 7 else "")
         else:
             res = run_pi(pid, cwd, cms, sid)
     elif mode == "sid":
         kind = args[1] if len(args) > 1 else ""
         pid, cwd, cms, argv, hint = tail(args[2:])
-        res = {"session": session_of(kind, pid, cwd, cms, argv, hint) if kind in ("agy", "codex", "pi", "codebuddy", "doubao") else ""}
+        res = {"session": session_of(kind, pid, cwd, cms, argv, hint) if kind in ("agy", "codex", "pi", "codebuddy", "doubao", "grok") else ""}
     elif mode == "sids":
         try:
             items = json.loads(args[1]) if len(args) > 1 else []
         except Exception:
             items = []
-        res = sessions_batch([x for x in items if isinstance(x, dict) and x.get("kind") in ("agy", "codex", "pi", "codebuddy", "doubao")])
+        res = sessions_batch([x for x in items if isinstance(x, dict) and x.get("kind") in ("agy", "codex", "pi", "codebuddy", "doubao", "grok")])
     elif mode == "btw-pi":
         # talk.py btw-pi <pid> <cwd> <created_ms> <argv_json> <session> <问题>
         pid, cwd, cms, argv, hint = tail(args[1:6])

@@ -39,10 +39,10 @@ MODELS_FILE = os.path.join(HQ_DATA, "models.json")
 HERDR_APP = os.path.join(HOME, ".local/bin/herdr-app")
 HC_BIN = "hc"
 
-SUPPORTED_PROVIDERS = ("claude", "gemini", "codex", "pi", "ollama", "deepseek", "codebuddy", "doubao")
+SUPPORTED_PROVIDERS = ("claude", "gemini", "codex", "pi", "ollama", "deepseek", "codebuddy", "doubao", "grok")
 # 每家 provider 实际要启动的命令（检查有没有装用）
 # deepseek：用 Claude Code 外壳跑 DeepSeek 的 deepseek-code 启动器（单独配置目录，见 docs/INSTALL.md）
-PROVIDER_CMD = {"claude": "claude", "gemini": "agy", "codex": "codex", "pi": "pi", "ollama": "ollama", "deepseek": "deepseek-code", "codebuddy": "codebuddy", "doubao": "doubao"}
+PROVIDER_CMD = {"claude": "claude", "gemini": "agy", "codex": "codex", "pi": "pi", "ollama": "ollama", "deepseek": "deepseek-code", "codebuddy": "codebuddy", "doubao": "doubao", "grok": "grok"}
 SHELL_NAMES = {"zsh", "bash", "fish", "sh", "dash", "-zsh", "-bash", "-sh", "login"}
 # ollama 模型名只许这些字符（如 qwen3:8b、library/llama3.2:latest），不许以 - 开头
 OLLAMA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -194,6 +194,9 @@ def build_launch_argv(pv, submodel=None, level=None, persona=""):
         return argv
     if pid == "doubao":
         return ["doubao", *(["--model", m] if m else []), *(["--effort", lv] if lv else [])]
+    if pid == "grok":
+        import uuid
+        return ["grok", *(["--model", m] if m else []), "--no-auto-update", "--session-id", str(uuid.uuid4())]
     if pid == "ollama":
         model_name = m or pv.get("defaultModel") or ""
         if not model_name:

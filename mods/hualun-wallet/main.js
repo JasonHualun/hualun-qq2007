@@ -20,6 +20,7 @@ const TOKEN_COLORS = {
   codex: "#1f9d55",
   pi: "#7c3aed",
   codebuddy: "#0891b2",
+  grok: "#111111",
 };
 
 const fmtTokens = (n) => {
@@ -82,10 +83,13 @@ export default class HualunWallet extends View {
     this.confirmRestart = false;
     this.restarting = false;
     this.tokenRange = "7d"; // "today" | "7d" | "30d" | "90d" | "all"
+    this.grokWeek = null;
+    this.grokWeekStatus = "unavailable";
     this.renameIn = InputState.new({ placeholder: "输入账号昵称，如 Gemini 主号" });
     this.expIn = InputState.new({ placeholder: "到期日 YYYY-MM-DD（如 2027-03-09）" });
     this.refresh(cx, false);
-    cx.timer.every(60000, (cx) => this.readCodexWeek(cx));
+    cx.timer.every(60000, (cx) => { this.readCodexWeek(cx); this.readGrokWeek(cx); });
+    this.readGrokWeek(cx);
   }
 
   readCodexWeek(cx) {
@@ -97,6 +101,27 @@ export default class HualunWallet extends View {
         this.week = JSON.parse(typeof res === "string" ? res : res.stdout);
       } catch { this.week = null; }
       finally { this.weekBusy = false; cx.notify(); }
+    });
+  }
+
+  readGrokWeek(cx) {
+    if (shared("hualun.grokInstalled") !== true || this.grokWeekBusy) return;
+    this.grokWeekBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(this.walletBin(), ["grok-week"], { timeout: 25000 });
+        const data = JSON.parse(typeof res === "string" ? res : res.stdout);
+        this.grokWeek = Number.isFinite(data?.used) && Number.isFinite(data?.reset) ? data : null;
+        this.grokWeekStatus = this.grokWeek ? "ok" : data?.status || "unavailable";
+        if (this.grokWeek && cx.timer?.after) {
+          const resetAt = this.grokWeek.reset * 1000;
+          cx.timer.after(Math.max(0, resetAt - Date.now()) + 50, (cx) => {
+            if (this.grokWeek?.reset * 1000 !== resetAt || resetAt > Date.now()) return;
+            this.grokWeek = null; this.grokWeekStatus = "expired"; cx.notify(); this.readGrokWeek(cx);
+          });
+        }
+      } catch { this.grokWeek = null; this.grokWeekStatus = "unavailable"; }
+      finally { this.grokWeekBusy = false; cx.notify(); }
     });
   }
 
@@ -274,6 +299,21 @@ export default class HualunWallet extends View {
           .child(div().text_size(11.5).font_semibold().text_color(pal.text).child(f.remaining+"%"))
           .when(!!f.rate, row=>row.child(div().text_size(11).text_color(pal.headSub).child(f.rate)))
           .when(!!f.warning, row=>row.child(div().text_size(11.5).font_semibold().text_color(color).child(f.warning)))));
+  }
+
+  renderGrokWeek(pal) {
+    const f = weeklyForecast(this.grokWeek, Date.now()/1000);
+    const color = f.tone==="warn" ? (pal.dark?"#ff958c":"#ba372b") : f.tone==="ok" ? (pal.dark?"#69db95":"#187443") : pal.headSub;
+    return v_flex().id("wal-grok-week").w_full().p(10).gap(6).rounded(5).bg(pal.msgBg).border_1().border_color(f.reset ? pal.primary : pal.borderSoft)
+      .tooltip("Grok 官方命令行返回的套餐周额度和重置时间。")
+      .child(h_flex().gap(6).items_center().flex_wrap()
+        .child(div().px(5).py(1).rounded(3).bg(f.reset ? "#e6f9ec" : pal.secTop).border_1().border_color(f.reset ? "#8fd19e" : pal.borderSoft).text_size(10.5).font_semibold().text_color(f.reset ? "#1f7a34" : pal.headSub).child(f.reset ? "当前在用" : "待更新"))
+        .child(div().px(5).py(1).rounded(3).bg(pal.navBg).text_size(10.5).font_semibold().text_color(pal.navText).child("Grok"))
+        .when(!!this.grokWeek?.plan, row=>row.child(div().text_size(10.5).text_color(pal.headSub).child(this.grokWeek.plan)))
+        .child(div().text_size(11.5).font_bold().text_color(pal.text).child("周额度"))
+        .child(div().text_size(11.5).font_semibold().text_color(color).child(!this.grokWeek && this.grokWeekStatus === "not-installed" ? "未安装 Grok" : this.grokWeekStatus === "expired" || (this.grokWeek?.reset && this.grokWeek.reset <= Date.now()/1000) ? "额度已重置，等待更新" : f.title)))
+      .when(!!f.reset, card=>card.child(this.renderMeter(pal, "本 周", this.grokWeek.used, f.reset+"后重置", false))
+        .child(div().text_size(11).text_color(pal.headSub).child(`剩余 ${f.remaining}%`)));
   }
 
   render() {
@@ -455,12 +495,12 @@ export default class HualunWallet extends View {
         // Section 1: Subscription multi-account tracker (Claude & Gemini)
         .child(v_flex().gap(6)
           .child(h_flex().items_center().justify_between().px(2).gap(6)
-            .child(div().text_size(12.5).font_bold().text_color(pal.navText).child(`🔄 订阅多账号切号监控 (${accounts.length + (this.week ? 1 : 0)})`))
+            .child(div().text_size(12.5).font_bold().text_color(pal.navText).child(`🔄 订阅多账号切号监控 (${accounts.length + (this.week ? 1 : 0) + (this.grokWeek ? 1 : 0)})`))
             .child(h_flex().gap(6).items_center()
               .child(this.renderBtn(pal, "wal-sw-claude", "🔑 换 Claude 号", "normal", (_e, cx) => { this.confirmRestart = false; this.confirmSwitch = "claude"; cx.notify(); }))
               .child(this.renderBtn(pal, "wal-sw-gemini", "🔑 换 Gemini 号", "normal", (_e, cx) => { this.confirmRestart = false; this.confirmSwitch = "gemini"; cx.notify(); }))
               .child(this.renderBtn(pal, "wal-rs-gemini", this.restarting ? "重连中…" : "♻️ 重连旧会话", "green", (_e, cx) => { if (!this.restarting) { this.confirmSwitch = null; this.confirmRestart = true; cx.notify(); } }))))
-          .when(accounts.length === 0 && !this.week, (b) => b.child(div().p(12).rounded(4).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
+          .when(accounts.length === 0 && !this.week && !this.grokWeek, (b) => b.child(div().p(12).rounded(4).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
             .text_size(11.5).text_color(pal.headSub).child(this.loading ? "正在读取订阅额度…" : "暂无账号记录，聊一句后点右上角刷新即可自动入账")))
           .children(accounts.map((a, i) => {
             const isEditing = this.editAccId === a.id;
@@ -521,7 +561,8 @@ export default class HualunWallet extends View {
                 .child(div().w(44).text_size(11).text_color(pal.headSub).child("会 员"))
                 .child(div().text_size(11).font_semibold().text_color(expRed ? "#cf1322" : (expWarn ? "#a85d00" : pal.text)).child(a.expiryText || a.expiresAt))));
           }))
-          .when(!!this.week, b=>b.child(this.renderCodexWeek(pal))))
+          .when(!!this.week, b=>b.child(this.renderCodexWeek(pal)))
+          .when(shared("hualun.grokInstalled") === true, b=>b.child(this.renderGrokWeek(pal))))
         // Section 2: API Wallets (DeepSeek live balance)
         .child(v_flex().gap(6)
           .child(h_flex().items_center().justify_between().px(2)

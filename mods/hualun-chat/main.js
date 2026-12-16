@@ -2,6 +2,8 @@
 // 和终端是同一个对话：对话框右上角「对话 | 终端」切换（layout 里 main-stack 栈的 chat / main）。
 // 同时支持 Claude（~/.claude/projects/*/<会话号>.jsonl）与 Antigravity（~/.gemini/antigravity-cli/brain/<会话号>/.../transcript.jsonl）。
 import * as win from "./windows.js";
+import { providerOf, argvProvider, grokSessionOf, grokTitleOf } from "./provider-identity.js";
+import { trustAgent, folderScreen } from "./trust-screen.js";
 const { isWin, readWindowsTranscript, claudeSessionForPid } = win;
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, ScrollHandle, TextView } from "gpui-base";
@@ -129,21 +131,11 @@ const asleepOf = (g) => shellOf(g) && g?.status == null;
 const authBlocked = (g) => stateOf(g) === "blocked" && String(g?.status?.kind ?? "") === "auth";
 const erroredOf = (g) => stateOf(g) === "error" && !["zsh", "bash", "fish", "sh"].includes(String(g?.foreground?.name ?? "").toLowerCase());
 const retryable = (g) => authBlocked(g) || erroredOf(g);
-const isAgyOf = (g) => /antigravity|agy|gemini/i.test(String(g?.status?.app ?? g?.foreground?.name ?? ""));
-// 原地接班后 hc 的 argv 仍是首个模型。只在前台明确换家时丢弃旧启动参数和旧会话号。
+const isAgyOf = (g) => providerOf(g) === "agy";
 function currentChatTerm(g) {
-  const kind = name => {
-    const bin = String(name).split("/").pop().toLowerCase();
-    if (["agy","antigravity","gemini"].includes(bin)) return "agy";
-    if (["claude","claude-real","deepseek-code"].includes(bin)) return "claude";
-    if (["ollama","herdr-local-dsh","hualun-dsh"].includes(bin)) return "ollama";
-    if (bin==="cbc") return "codebuddy";
-    return ["codex","pi","codebuddy","doubao"].includes(bin) ? bin : null;
-  };
-  const first = argv => (argv ?? []).map(kind).find(Boolean);
-  const initial = first(g.argv);
-  const current = kind(g.status?.app) || kind(g.foreground?.name) || first(g.foreground?.argv);
-  return initial && current && initial!==current ? {...g, argv:[]} : g;
+  const current = providerOf(g);
+  const initial = argvProvider(g.argv);
+  return initial && current && initial !== current ? {...g, argv:[]} : g;
 }
 // Gemini (agy) 写完 Artifact 后屏幕角落留着「1 artifact · /artifact to review」，
 // herdr-core 会误报 blocked (Approve plan)，其实底部已经是空闲的「>」输入框 +「? for shortcuts」，直接放行并带 --force。
@@ -173,19 +165,11 @@ const hcErr = (raw) => {
   if (/not_found|no terminal|exited|finished|not live|lost/i.test(s)) return "这个对话已经关了";
   return "没发出去，去终端看看";
 };
-// Pi（pi-coding-agent）：Herdr 状态里 app 就是 pi；也按启动命令认
-const isPiOf = (app, g) => app === "pi" || [g.foreground?.argv, g.argv].some((argv) => (argv ?? []).some((x) =>
-  /(?:^|[\\/])pi(?:\.exe|\.cmd)?$/i.test(x) || /[\\/]pi-coding-agent[\\/]dist[\\/](?:bundle[\\/])?cli\.js$/i.test(x)));
-// CodeBuddy CLI：按 app 名或启动命令里的 codebuddy / cbc 认出来
-const isCodebuddyOf = (app, g) => /codebuddy|\bcbc\b/.test(app) || [g.foreground?.argv, g.argv].some((argv) => (argv ?? []).some((x) =>
-  /(?:^|[\\/])(?:codebuddy|cbc)(?:\.exe|\.cmd)?$/i.test(x) || /@tencent-ai[\\/]codebuddy-code/i.test(x)));
-// 豆包 CLI：按 app 名或启动命令里的 doubao 认出来
-const isDoubaoOf = (app, g) => /\bdoubao\b/.test(app) || [g.foreground?.argv, g.argv].some((argv) => (argv ?? []).some((x) =>
-  /(?:^|[\\/])doubao(?:\.exe|\.cmd)?$/i.test(x) || /@bytedance[\\/]doubao-cli/i.test(x)));
-// 本地模型（ollama run）：终端里没有 /compact，只有 /clear
-const isOllamaOf = (app, g) => /ollama|hualun-dsh/.test(app)
-  || (g.argv ?? []).some((x) => /(^|\/)ollama(\s|$)/.test(String(x)))
-  || (g.foreground?.argv ?? []).some((x) => /(^|\/)ollama(\s|$)/.test(String(x)));
+const isPiOf = (_app, g) => providerOf(g) === "pi";
+const isCodebuddyOf = (_app, g) => providerOf(g) === "codebuddy";
+const isDoubaoOf = (_app, g) => providerOf(g) === "doubao";
+const isGrokOf = (_app, g) => providerOf(g) === "grok";
+const isOllamaOf = (_app, g) => providerOf(g) === "ollama";
 // CodeBuddy / 豆包不发 OSC 7501，由 hualun-agents 每 3 秒轻扫屏幕写入 hualun.noOscStatus
 const noOscState = (addr) => String(shared("hualun.noOscStatus")?.[addr] ?? "");
 // 先 hc get 确认在干活再按 Esc；等拍板 / 空闲 / 睡着的一律不按。返回是否按了。
@@ -305,42 +289,14 @@ const codexItem = (item) => Boolean(item.codexPid || item.isCodexTarget);
 const codexSessionOf = g => g.labels?.["qq.agent"] === "codex" && g.foreground?.pid &&
   String(g.labels["qq.pid"]) === String(g.foreground.pid) ? g.labels["qq.session"] : null;
 const wakeOf = addr => shared("hualun.waking")?.[addr];
-function trustAgent(g) {
-  if (g?.state !== "live" || !g.foreground?.pid || shellOf(g)) return "";
-  const app = String(g.status?.app || g.foreground.name || "").toLowerCase();
-  if (/^codex(?:$|-)/.test(app)) return "codex";
-  if (/^claude(?:$|-)/.test(app)) return "claude";
-  if (g.status?.app) return "";
-  const bin = (g.foreground.argv || []).map(s => String(s).split("/").pop());
-  return bin.includes("codex") ? "codex" : bin.some(s => /^(claude|claude-real|deepseek-code)$/.test(s)) ? "claude" : "";
-}
-
-// 只读当前屏幕。标题、成对选项、底部按键提示必须一起出现，正文引用或已滚过的菜单不算。
-async function folderScreen(g) {
-  const agent = trustAgent(g);
-  const folder = g.foreground?.cwd || g.cwd;
-  if (!agent || !folder) return null;
-  const r = await exec("hc", ["read", g.address, "--lines", "0"], {timeout:3000});
-  if (r.code !== 0) return null;
-  const lines = r.stdout.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").split("\n")
-    .map(l => l.trim().replace(/^[│┃]\s*|\s*[│┃]$/g, "").trim())
-    .filter(l => l && !/^(?:\[hc\]|[╰╭└┌─━═]{2,})/.test(l));
-  const text = lines.join(" ");
-  const codex = agent === "codex";
-  const menu = codex
-    ? /(?:^|\s)([❯>›▶]?)\s*1[.)]\s*Trust and continue\s+([❯>›▶]?)\s*2[.)]\s*Back to Agent Command Center\s+enter (?:to )?continue\s*[·•|]\s*esc (?:to )?(?:go )?back$/i
-    : /(?:^|\s)([❯>›▶]?)\s*1[.)]\s*Yes, (?:I trust this folder|proceed)\s+([❯>›▶]?)\s*2[.)]\s*No, exit\s+enter to confirm\s*[·•|]\s*esc to cancel$/i;
-  const heading = codex ? /^(?:[●◆•]\s*)?Folder access\b/i : /^Do you trust the files in this folder\?/i;
-  const match = menu.exec(text);
-  if (match && lines.some(l => heading.test(l)) && (!codex || /Trust this folder\?/i.test(text.slice(0,match.index)))) {
-    const path = lines.map(l => l.replace(/^(?:Folder|Path|Directory):\s*/i,""))
-      .find(l => /^(?:~?\/|[A-Za-z]:[\\/])/.test(l));
-    if (path && path.replace(/^~\//, home()+"/") !== folder) return null;
-    return {agent, folder, pid:g.foreground.pid, second:Boolean(match[2])};
-  }
-  return {input: !lines.some(l => /^Agent Command Center$/i.test(l)) &&
-    lines.slice(-8).some(l => /^[›❯>](?:\s|$)(?!\s*\d[.)])/.test(l))};
-}
+// 底部拍板卡已在显示这条信任提示时，顶部黄条不再重复；卡片出不来时黄条兜底。
+const trustCardShown = (addr, wake) => Boolean(wake?.trust) && !trustAnswerOf(addr, wake)?.allow &&
+  shared("hualun.choice")?.kind === "trust" && shared("hualun.choice")?.addr === addr;
+const trustAnswerOf = (addr, wake) => {
+  const r = shared("hualun.trustResult")?.[addr], t = wake?.trust;
+  return r && t && String(r.pid) === String(t.pid) && r.folder === t.folder &&
+    (!wake.created || r.created === wake.created) && r.at >= (wake.at || 0) ? r : null;
+};
 const meSig = (m) => `${m?.t || ""}\u0000${normMsg(m?.text)}`;
 const findNewStart = (realMe, baseMeCount, baseTail) => {
   if (!baseTail || !baseTail.length) return 0;
@@ -459,6 +415,7 @@ export default class Chat extends View {
     this.load(cx, true);
     cx.timer.every(1000, (cx) => this.pollWakes(cx));
     cx.timer.every(3000, (cx) => { this.load(cx); this.flushWaitingBg(cx); });
+    cx.timer.every(1000, (cx) => { if (this.isGrok && !shared("hualun.group")) this.load(cx); });
   }
 
   // 对话视图里键盘焦点在这个面板上，focused().terminal 是空的：优先看选中的子对话，否则记住上一个看过的终端并校验仍存活。
@@ -592,7 +549,9 @@ export default class Chat extends View {
     if (!switched && this.busy && !force) return;
     // 切换对话时优先 0ms 秒出内存缓存，再后台静默拉最新增量，绝不白屏卡顿。
     if (switched) {
-      const hit = this.cache.get(addr);
+      // Terminal addresses can be reused for a different session; wait for
+      // foreground identity before selecting any cached transcript.
+      const hit = null;
       this.shown = addr;
       this.setTaskPanel(addr, null);
       this.isCodex = Boolean(hit?.isCodex);
@@ -623,6 +582,11 @@ export default class Chat extends View {
       try {
         const g = currentChatTerm(JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout));
         if (myReq !== this.reqId) return;
+        if (g.foreground?.pid && !shellOf(g) && !providerOf(g)) {
+          this.msgs = []; this.stamp = ""; this.grokShownIdentity = "";
+          this.note = "无法核验当前对话身份。";
+          return;
+        }
         const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
         const st = String(g.status?.state ?? g.status ?? "").toLowerCase() || noOscState(addr);
         // 信任提示早于会话文件，有时连 status 都还没有。
@@ -633,36 +597,49 @@ export default class Chat extends View {
         this.working = busyOf(g) || noOscState(addr) === "working";
         this.asleep = asleepOf(g);
         this.bgNote = bgOnly(g) ? `这一轮已经停下等你了，后台还挂着 ${bgCount(g)} 个任务（计时、渲染之类），消息可以直接发；想看它在跑什么，点右下「聊天记录 / 终端」。` : "";
-        const isAgy = /antigravity|agy|gemini/.test(app) || (g.argv ?? []).some((x) => x === "agy");
-        const isCodex = /codex/.test(app) || (g.argv ?? []).some((x) => x === "codex");
+        const isAgy = providerOf(g) === "agy";
+        const isCodex = providerOf(g) === "codex";
         const isPi = isPiOf(app, g);
         const isCodebuddy = isCodebuddyOf(app, g);
         const isDoubao = isDoubaoOf(app, g);
+        const isGrok = isGrokOf(app, g);
+        const grokIdentity = isGrok ? grokSessionOf(g) : "";
+        const grokCacheKey = grokIdentity ? `grok:${grokIdentity}` : "";
+        if (isGrok && (!grokCacheKey || this.grokShownIdentity !== grokCacheKey)) {
+          this.grokShownIdentity = grokCacheKey;
+          const saved = grokCacheKey ? this.cache.get(grokCacheKey) : null;
+          this.msgs = saved?.msgs || [];
+          this.stamp = saved?.stamp || "";
+          this.note = saved ? "读取中…" : "无法核验当前 Grok 会话。";
+        } else if (!isGrok) this.grokShownIdentity = "";
         const sub = shared("hualun.chatTarget");
         // DeepSeek 借 Claude Code 外壳跑，按启动命令里的 deepseek-code 认出来，别标成 Claude Code
-        const isDS = (g.argv ?? []).some((x) => /(^|\/)deepseek-code$/.test(String(x)));
+        const isDS = providerOf(g) === "ds";
         // 接了 API 网关（侧栏插件按 Claude Code 设置认出来的），标网关的名字
         // 发言人和标题先算在局部变量里，等 talk.py 拿回对话标题再一次性换上：
         // 以前先把标题写成兜底的「Gemini (Antigravity)」、0.2 秒后才改回中文，每 3 秒刷新一次就来回跳
-        const isHarness = app === "hualun-dsh" || (!app && g.labels?.["qq.agent"]==="ollama");
-        let nextLabel = isHarness ? "本地模型 · DeepSeek Harness" : isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isPi ? "Pi" : isCodebuddy ? "CodeBuddy" : isDoubao ? "豆包" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
+        const isHarness = providerOf(g) === "ollama";
+        let nextLabel = isHarness ? "本地模型 · DeepSeek Harness" : isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isPi ? "Pi" : isCodebuddy ? "CodeBuddy" : isDoubao ? "豆包" : isGrok ? "Grok" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
         this.isAgy = isAgy;
         this.isCodex = isCodex;
+        this.isGrok = isGrok;
         this.codexTarget = isCodex ? { addr, pid: g.foreground?.pid, session: codexSessionOf(g) } : null;
         this.isHarness = isHarness;
         this.isPi = isPi;
         this.isCodebuddy = isCodebuddy;
         this.isDoubao = isDoubao;
+        this.isGrok = isGrok;
         // 终端自己没给标题时（Gemini 就是这样），沿用这个对话上次显示的标题，没有才用兜底
         const prevTitle = (!switched || this.cache.has(addr) ? this.title : "") || (shared("hualun.chatTitles") ?? {})[addr] || "";
-        const nextTitle = g.labels?.["qq.nick"] || (sub?.addr === addr && sub?.name) || String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "") || g.name || prevTitle || nextLabel;
+        const nextTitle = g.labels?.["qq.nick"] || (sub?.addr === addr && sub?.name) || (grokTitleOf(g.title) ?? String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || g.name || prevTitle || nextLabel;
         // 好友 Bot：发言人显示 Bot 名字，不显示 Claude Code / Gemini（按昵称、标签页名去 friends.json 对）
         const bot = await this.botNameOf(g);
         if (bot) nextLabel = bot;
         if (myReq !== this.reqId) return;
         const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
         // 复活出来的对话：会话号写在启动命令里，或侧栏（hualun-agents）贴在终端标签 qq.session 上；交给 talk.py 认准是哪份记录
-        const sessArgs = (kind) => [JSON.stringify([g.foreground?.argv ?? [], g.argv ?? []]), g.labels?.["qq.agent"] === kind ? String(g.labels?.["qq.session"] ?? "") : ""];
+        const sessArgs = (kind) => [JSON.stringify(kind === "grok" ? [g.foreground?.argv ?? []] : [g.foreground?.argv ?? [], g.argv ?? []]),
+          g.labels?.["qq.agent"] === kind && (kind !== "grok" || String(g.labels?.["qq.pid"] || "") === String(g.foreground?.pid || "")) ? String(g.labels?.["qq.session"] ?? "") : ""];
         let r;
         if (isHarness) {
           const sid = g.labels?.["qq.agent"] === "ollama" ? g.labels["qq.session"] : "";
@@ -692,6 +669,12 @@ export default class Chat extends View {
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
           r = await readTranscript(script, "doubao", pid, cwd, cms, ...sessArgs("doubao"));
+        } else if (isGrok) {
+          const pid = String(g.foreground?.pid ?? g.pid ?? "");
+          const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
+          const cms = String(g.created_ms ?? 0);
+          const knownRoot = grokCacheKey && this.grokShownIdentity === grokCacheKey && this.shown === addr && /^[0-9a-f]{64}$/.test(this.stamp || "") ? this.stamp : "";
+          r = await readTranscript(script, "grok", pid, cwd, cms, ...sessArgs("grok"), addr, knownRoot);
         } else {
           const label = g.labels?.["revive.session"];
           const sid = label || await claudeSessionForPid(g);
@@ -726,7 +709,17 @@ export default class Chat extends View {
         }
         if (myReq !== this.reqId) return;
         const data = JSON.parse(r.stdout);
-        const { stamp, msgs } = data;
+        let { stamp, msgs } = data;
+        if (isGrok && data.unchanged) {
+          if (!grokCacheKey || this.grokShownIdentity !== grokCacheKey || stamp !== this.stamp) throw Error("Grok 会话快照已变化");
+          msgs = this.msgs;
+          this.note = msgs.length ? "" : "还没有聊天记录。";
+        }
+        // An empty/incomplete Grok screen is not evidence that history vanished.
+        if (isGrok && grokCacheKey && this.grokShownIdentity === grokCacheKey && !(msgs || []).length && this.shown === addr && this.msgs.length) {
+          msgs = this.msgs;
+          stamp = this.stamp;
+        }
         if ("plan" in data || data.stamp) this.setTaskPanel(addr, data.plan, st === "blocked");
         this.codexUsage = isCodex ? { addr, windows: data.windows ?? [] } : null;
         if (isCodex && !this.sideRunning.has(addr) && !data.noread) {
@@ -755,25 +748,27 @@ export default class Chat extends View {
           const prev = shared("hualun.chatTitles") || {};
           if (prev[addr] !== data.title) setShared("hualun.chatTitles", { ...prev, [addr]: data.title });
         }
-        const reconciled = this.reconcilePending(addr, msgs);
+        const reconciled = isGrok && (data.noread || data.unchanged) ? false : this.reconcilePending(addr, msgs);
+        const grokReadError = !grokCacheKey ? "无法核验当前 Grok 会话，暂不显示记录。" : data.reason === "busy" ? "Grok 记录正忙，保留上次内容。" : data.reason === "missing" ? "Grok 会话记录尚未就绪。" : "无法核验 Grok 会话记录，保留上次读取的内容。";
+        if (isGrok && data.noread) this.note = grokReadError;
         const unchanged = !force && !switched && !reconciled && stamp === this.stamp && addr === this.shown;
         if (!unchanged) {
           const grew = msgs.length !== this.msgs.length || switched || reconciled;
           const stick = switched || this.isNearBottom();
           this.stamp = stamp; this.shown = addr; this.msgs = msgs;
           this.note = data.noread
-            ? "读不了 Codex 的聊天记录（会话是 zstd 压缩的）：在终端运行 brew install zstd，然后重开 Herdr。"
+            ? (isGrok ? grokReadError : "读不了 Codex 的聊天记录（会话是 zstd 压缩的）：在终端运行 brew install zstd，然后重开 Herdr。")
             : (msgs.length ? "" : "还没有聊天记录。");
           this.publishFiles(addr, msgs);
           this.autoOpenDoc(addr, msgs, switched);
-          this.cache.set(addr, { stamp, title: this.title, agentLabel: this.agentLabel, isAgy: this.isAgy, isCodex, msgs, activity: this.activity });
+          if (!isGrok || (grokCacheKey && !data.noread)) this.cache.set(isGrok ? grokCacheKey : addr, { stamp, title: this.title, agentLabel: this.agentLabel, isAgy: this.isAgy, isCodex, msgs, activity: this.activity });
           if (stick && (grew || force) && (msgs.length || (this.pendingByAddr.get(addr) || []).length)) {
             this.pinBottom(cx);
           }
         }
         // 排队消息自动发：必须放在 this.msgs = msgs 更新之后，并用最新 msgs 拍快照，避免快照滞后导致排队消息被误消。
         if (this.expireStaleQueued(addr, g)) cx.notify();
-        if (!this.working && !this.asleep && (st !== "blocked" || retryable(g) || await isFalseAgyBlocked(addr, g))) this.flushWaiting(cx, addr, msgs);
+        if (!(isGrok && data.noread) && !this.working && !this.asleep && (st !== "blocked" || retryable(g) || await isFalseAgyBlocked(addr, g))) this.flushWaiting(cx, addr, msgs);
       } catch {
         if (myReq === this.reqId && !this.msgs.length) this.note = "读不到这个对话的记录。";
       } finally {
@@ -791,6 +786,7 @@ export default class Chat extends View {
     if (!switched && this.busy && !force) return;
     if (switched) {
       const hit = this.cache.get(key);
+      this.groupGrokSnapshots = new Map(hit?.grokSnapshots || []);
       this.shown = key;
       this.codexUsage = null;
       this.setTaskPanel(key, null);
@@ -819,6 +815,7 @@ export default class Chat extends View {
           ...kids.map((k) => ({ addr: k.address, name: k.name || k.program?.name || k.address, isParent: false })),
         ];
         const enriched = [];
+        const failedMembers = [];
         const typing = [];
         let detectedMode = grp.mode || "";
         for (const m of membersMeta) {
@@ -827,13 +824,17 @@ export default class Chat extends View {
             const g = currentChatTerm(JSON.parse(gr.stdout));
             const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
             const st = String(g.status?.state ?? g.status ?? "").toLowerCase();
-            const isAgy = /antigravity|agy|gemini/.test(app) || (g.argv ?? []).some((x) => x === "agy");
-            const isCodex = /codex/.test(app) || (g.argv ?? []).some((x) => x === "codex");
+            const isAgy = providerOf(g) === "agy";
+            const isCodex = providerOf(g) === "codex";
             const isPi = isPiOf(app, g);
             const isCodebuddy = isCodebuddyOf(app, g);
             const isDoubao = isDoubaoOf(app, g);
-            const isHarness = app === "hualun-dsh" || g.labels?.["qq.agent"] === "ollama";
+            const isGrok = isGrokOf(app, g);
+            const grokSid = isGrok ? grokSessionOf(g) : "";
+            const savedGrok = grokSid ? this.groupGrokSnapshots?.get(m.addr) : null;
+            const isHarness = providerOf(g) === "ollama";
             const displayName = (!m.isParent && g.labels?.["qq.nick"]) ? g.labels["qq.nick"] : m.name;
+            const grokKnownRoot = savedGrok?.sid === grokSid && savedGrok.name === displayName && savedGrok.index === enriched.length && savedGrok.isParent === m.isParent ? savedGrok.root : "";
             if (!detectedMode && g.labels?.["qq.mode"]) detectedMode = g.labels["qq.mode"];
             if (busyOf(g)) typing.push(displayName);
             enriched.push({
@@ -847,7 +848,14 @@ export default class Chat extends View {
               isPi,
               isCodebuddy,
               isDoubao, isHarness,
+              isGrok, grokSid, grokKnownRoot,
               doubaoHint: isDoubao && g.labels?.["qq.agent"] === "doubao" ? g.labels["qq.session"] : "",
+              grokArgs: isGrok ? (() => {
+                const a = g.foreground?.argv || [];
+                const i = a.findIndex(x => /^(?:--session-id|--resume|-s|-r)(?:=|$)/.test(String(x)));
+                return i >= 0 ? ["grok", ...a.slice(i, String(a[i]).includes("=") ? i + 1 : i + 2)] : [];
+              })() : [],
+              grokHint: isGrok && g.labels?.["qq.agent"] === "grok" && g.foreground?.pid && String(g.labels?.["qq.pid"] || "") === String(g.foreground.pid) ? g.labels?.["qq.session"] : "",
               harnessHint: isHarness && g.labels?.["qq.agent"] === "ollama" ? g.labels["qq.session"] : "",
               sid: g.labels?.["revive.session"] || "",
               // 不传整条人设命令（可能很长）；只把 Pi / CodeBuddy 的会话定位参数交给读取器。
@@ -867,7 +875,7 @@ export default class Chat extends View {
               cwd: String(g.foreground?.cwd ?? g.cwd ?? ""),
               created_ms: g.created_ms ?? 0,
             });
-          } catch {}
+          } catch { failedMembers.push(m.name || m.addr); }
         }
         if (myReq !== this.reqId) return;
         this.groupMode = detectedMode;
@@ -883,7 +891,72 @@ export default class Chat extends View {
         if (r.code !== 0) throw new Error("群聊记录读取器未正常退出");
         if (myReq !== this.reqId) return;
         const data = JSON.parse(r.stdout);
-        const { stamp, msgs } = data;
+        data.unavailable = [...new Set([...(data.unavailable || []), ...failedMembers])];
+        const { stamp } = data;
+        const msgs = Array.isArray(data.msgs) ? data.msgs : [];
+        const priorGrok = this.groupGrokSnapshots || new Map();
+        const nextGrok = new Map();
+        const incomplete = Boolean(data.unavailable?.length);
+        const deferredForReconcile = [];
+        const activeAttempts = new Set((this.pendingByAddr.get(key) || []).filter(item => item.id != null).map(item => JSON.stringify([item.id, item.attempt || 0])));
+        let consumedDeferred = false;
+        for (const member of enriched.filter(m => m.isGrok)) {
+          const found = data.grokRoots?.[member.addr];
+          const saved = priorGrok.get(member.addr);
+          const liveDeferred = (saved?.deferred || []).map(row => ({...row, deferredFor:(row.deferredFor || []).filter(id => activeAttempts.has(id))})).filter(row => row.deferredFor.length);
+          if (!found || !found.sid || !found.root) {
+            if (saved && member.grokSid && saved.sid === member.grokSid) nextGrok.set(member.addr, {...saved, deferred:liveDeferred});
+            continue;
+          }
+          const sameSession = saved?.sid === found.sid;
+          if (data.grokUnchanged?.includes(member.addr)) {
+            if (!sameSession || saved.root !== found.root) throw Error("群成员快照无法核验");
+            const deferred = incomplete ? [] : liveDeferred;
+            const eligible = new Map(deferred.map(row => [row.id, row.deferredFor || []]));
+            msgs.push(...saved.msgs.map(row => eligible.has(row.id) ? {...row, reused:false, deferredFor:eligible.get(row.id)} : {...row, reused:true}));
+            if (deferred.length) { deferredForReconcile.push(...deferred); consumedDeferred = true; }
+            nextGrok.set(member.addr, {...saved, deferred:liveDeferred});
+          } else {
+            const rows = msgs.filter(m => m.memberAddr === member.addr);
+            let deferred = sameSession ? [...liveDeferred] : [];
+            const lastOldId = sameSession ? saved.msgs.at(-1)?.id : "";
+            let anchor = -1;
+            if (lastOldId) for (let i = rows.length - 1; i >= 0; i--) if (rows[i].id === lastOldId) { anchor = i; break; }
+            const newRows = sameSession ? (!saved.msgs.length ? rows : anchor >= 0 ? rows.slice(anchor + 1) : []) : [];
+            const newIds = new Set(newRows.map(row => row.id).filter(Boolean));
+            for (const row of rows) row.reused = !row.id || !newIds.has(row.id);
+            if (incomplete && sameSession && (this.pendingByAddr.get(key) || []).length) {
+              const pending = (this.pendingByAddr.get(key) || []).filter(item => item.status !== "waiting" && item.id != null);
+              const allocated = new Set(deferred.flatMap(row => row.deferredFor || []));
+              const seenIds = new Set(deferred.map(row => row.id));
+              for (const row of newRows) {
+                if (row.who !== "me" || !row.id || seenIds.has(row.id)) continue;
+                const got = normMsg(row.text);
+                const item = pending.find(p => {
+                  const token = JSON.stringify([p.id, p.attempt || 0]);
+                  const want = normMsg(p.text), minLen = Math.min(want.length, got.length);
+                  const textMatch = want && got && (got === want || (!codexItem(p) && minLen >= 12 && (got.includes(want) || want.includes(got))));
+                  const picMatch = !codexItem(p) && (p.pics || []).length > 0 && p.pics.every(pic => got.includes(pic.file));
+                  return !allocated.has(token) && (textMatch || picMatch);
+                });
+                if (item) {
+                  const token = JSON.stringify([item.id, item.attempt || 0]);
+                  deferred.push({...row, deferredFor:[token]}); seenIds.add(row.id); allocated.add(token);
+                }
+              }
+            }
+            if (!incomplete && deferred.length) { deferredForReconcile.push(...deferred); consumedDeferred = true; }
+            nextGrok.set(member.addr, {sid:found.sid, root:found.root, name:member.name, index:enriched.indexOf(member), isParent:member.isParent, msgs:rows, deferred});
+          }
+        }
+        this.groupGrokSnapshots = nextGrok;
+        const memberOrder = new Map(enriched.map((m,i) => [m.addr,i]));
+        msgs.sort((a,b) => {
+          const at=a.groupTimeUnknown ? 0 : Number(a.ts || 0), bt=b.groupTimeUnknown ? 0 : Number(b.ts || 0);
+          if (at && bt) return at-bt;
+          if (at || bt) return at ? -1 : 1;
+          return (memberOrder.get(a.memberAddr) ?? 1e6) - (memberOrder.get(b.memberAddr) ?? 1e6);
+        });
         this.setTaskPanel(key, data.hostPlan, enriched.some((m) => m.isParent && m.blocked));
         const host = enriched.find((m) => m.isParent && m.isCodex);
         if (host) {
@@ -893,14 +966,22 @@ export default class Chat extends View {
           else this.codexCtx?.delete(grp.parent);
           if (usage && Number(host.pid)) this.syncCodexQuestion(grp.parent, Number(host.pid), host.name, usage);
         }
-        const reconciled = this.reconcilePending(key, msgs);
-        if (!force && !switched && !reconciled && stamp === this.stamp && key === this.shown) return;
+        const displayedIds = new Set(msgs.map(m => m.id).filter(Boolean));
+        const reconcileMsgs = msgs.concat(deferredForReconcile.filter(row => row.id && !displayedIds.has(row.id)));
+        const reconciled = incomplete ? false : this.reconcilePending(key, reconcileMsgs);
+        if (!incomplete) for (const [addr, saved] of nextGrok) {
+          if (saved.deferred?.length) nextGrok.set(addr, {...saved, deferred:[]});
+        }
+        for (const row of msgs) if (row.deferredFor) delete row.deferredFor;
+        if (data.unavailable?.length) this.note = `部分成员记录暂不可用：${data.unavailable.join("、")}`;
+        const hasDeferred = [...nextGrok.values()].some(saved => saved.deferred?.length);
+        if (!force && !switched && !reconciled && !consumedDeferred && !hasDeferred && stamp === this.stamp && key === this.shown) return;
         const grew = msgs.length !== this.msgs.length || switched || reconciled;
         const stick = switched || this.isNearBottom();
-        this.stamp = stamp; this.shown = key; this.msgs = msgs; this.note = msgs.length ? "" : "群里还没人发言，发一句开场吧~";
+        this.stamp = stamp; this.shown = key; this.msgs = msgs; this.note = data.unavailable?.length ? `部分成员记录暂不可用：${data.unavailable.join("、")}` : msgs.length ? "" : "群里还没人发言，发一句开场吧~";
         this.publishFiles(key, msgs);
         this.autoOpenDoc(key, msgs, switched);
-        this.cache.set(key, { stamp, title: this.title, agentLabel: this.agentLabel, msgs, activity: this.activity });
+        this.cache.set(key, { stamp, title: this.title, agentLabel: this.agentLabel, msgs, activity: this.activity, grokSnapshots:new Map(nextGrok) });
         if (stick && (grew || force) && msgs.length) {
           this.pinBottom(cx);
         }
@@ -1287,7 +1368,7 @@ export default class Chat extends View {
   reconcilePending(addr, realMsgs) {
     const queue = this.pendingByAddr.get(addr);
     if (!queue || !queue.length) return false;
-    const realMe = (realMsgs || []).filter((m) => m.who === "me");
+    const realMe = (realMsgs || []).filter((m) => m.who === "me" && !m.preview);
     const used = new Set();
     const kept = [];
     let changed = false;
@@ -1300,7 +1381,7 @@ export default class Chat extends View {
       const start = findNewStart(realMe, item.baseMeCount, item.baseTail);
       let matched = -1;
       for (let k = start; k < realMe.length; k++) {
-        if (used.has(k)) continue;
+        if (used.has(k) || realMe[k].reused || (realMe[k].deferredFor && !realMe[k].deferredFor.includes(JSON.stringify([item.id, item.attempt || 0])))) continue;
         if (codexItem(item) && realMe[k].relay) continue;
         const got = normMsg(realMe[k].text);
         const minLen = Math.min(want.length, got.length);
@@ -1449,7 +1530,7 @@ export default class Chat extends View {
     const card = await folderScreen(g).catch(() => null);
     if (!card?.folder) return false;
     if (wakeOf(addr)?.at !== wake?.at || wakeOf(addr)?.trust) return Boolean(wakeOf(addr));
-    const next = wake || {at:Date.now(), created:g.created_ms, agent:card.agent, title:g.title || g.name};
+    const next = wake || {at:Date.now(), created:g.created_ms, agent:card.agent, title:(grokTitleOf(g.title) ?? g.title) || g.name};
     setShared("hualun.waking", {...shared("hualun.waking"), [addr]:{...next, trust:card}});
     cx.notify();
     return true;
@@ -1474,37 +1555,6 @@ export default class Chat extends View {
     return true;
   }
 
-  async answerTrust(cx, addr, wake, allow) {
-    const card = wake.trust;
-    this.trustSending ??= new Set();
-    const active = () => {
-      const now = wakeOf(addr);
-      return now?.at === wake.at && now.trust?.pid === card.pid && now.trust.folder === card.folder && !now.trust.accepted;
-    };
-    if (!active() || this.trustSending.has(addr)) return;
-    this.trustSending.add(addr);
-    cx.notify();
-    try {
-      const r = await exec("hc", ["get", addr, "--json"], {timeout:3000});
-      const g = JSON.parse(r.stdout);
-      const fresh = r.code === 0 && g.address === addr && g.created_ms === wake.created && await folderScreen(g);
-      if (!active() || fresh?.pid !== card.pid || fresh.agent !== card.agent || fresh.folder !== card.folder)
-        return notify({title:"对话或信任提示已变化，这次没按键",level:"warning"});
-      if (allow && fresh.second) return notify({title:"终端当前选中的是退出，请到终端核对",level:"warning"});
-      const result = await exec("hc", ["keys", addr, allow ? "enter" : "esc"], {timeout:3000});
-      if (!active()) return;
-      if (!allow) this.finishWake(cx, addr, wake.at, "已选择不信任这个文件夹，消息未发送");
-      if (result.code !== 0) throw Error();
-      if (allow) setShared("hualun.waking", {...shared("hualun.waking"),
-        [addr]:{...wake, at:Date.now(), trust:{...card, accepted:true}}});
-    } catch {
-      notify({title:"未确认按键结果，请核对终端",level:"warning"});
-    } finally {
-      this.trustSending.delete(addr);
-      cx.notify();
-    }
-  }
-
   // 只有唤醒中的终端才额外轮询。切去其它聊天也继续；慢查询不重叠。
   pollWakes(cx) {
     const wakes = shared("hualun.waking");
@@ -1513,7 +1563,7 @@ export default class Chat extends View {
     const live = terminals();
     this.wakeChecks ??= new Set();
     for (const [addr, wake] of Object.entries(wakes)) {
-      if (this.wakeChecks.has(addr) || this.trustSending?.has(addr)) continue;
+      if (this.wakeChecks.has(addr)) continue;
       const started = wake.at;
       this.wakeChecks.add(addr);
       cx.spawn(async cx => {
@@ -1527,24 +1577,26 @@ export default class Chat extends View {
             g = JSON.parse(r.stdout);
             if (wake.trust) {
               const card = wake.trust;
-              if (!g.foreground?.pid || this.trustSending?.has(addr)) return;
+              if (!g.foreground?.pid) return;
               if (g.foreground.pid !== card.pid || trustAgent(g) !== card.agent ||
                   (g.foreground?.cwd || g.cwd) !== card.folder) {
                 this.finishWake(cx, addr, started, "信任确认的进程或目录已变化，消息未发送");
                 return;
               }
-              // Enter 只表示按键已发出。屏幕仍是菜单或加载中时，哪怕 status 空闲也不能发。
+              // 拍板卡（hualun-agents）按键后只写结果；只认同一终端、进程、目录且晚于本次等待的那条。
+              if (trustAnswerOf(addr, wake)?.allow === false) {
+                this.finishWake(cx, addr, started, "已选择不信任这个文件夹，消息未发送");
+                return;
+              }
+              // 卡片点了信任，或你在终端里自己点了信任：菜单消失、同一进程回到正常输入框才算。
+              // 屏幕仍是菜单或加载中时，哪怕 status 空闲也不能发。
               const screen = await folderScreen(g);
               if (!screen?.input) return;
             } else if (await this.detectTrust(cx, addr, g)) return;
             if (!await this.wakeReady(addr, wake, g)) return;
           }
           // 异步核验期间可能又唤醒了其他终端，或同一地址已换了一次。
-          if (this.trustSending?.has(addr) || Boolean(wakeOf(addr)?.trust) !== Boolean(wake.trust)) return;
-          if (exists && wake.trust && !wake.trust.accepted) {
-            this.finishWake(cx, addr, started, "信任提示已消失，未确认选择，消息未发送");
-            return;
-          }
+          if (Boolean(wakeOf(addr)?.trust) !== Boolean(wake.trust)) return;
           if (!this.finishWake(cx, addr, started, exists ? "" : "唤醒的终端已关闭，未发送", g?.foreground?.pid)) return;
           if (!exists) return;
           if (addr === this.shown) {
@@ -1698,9 +1750,9 @@ export default class Chat extends View {
             if (typeof g.turn === "number") baseTurn = g.turn;
             if (typeof g.status_ms === "number") baseStatusMs = g.status_ms;
             if (g.status != null) break;
-            if (isCodebuddyOf("", g) || isDoubaoOf("", g)) {
+            if (isCodebuddyOf("", g) || isDoubaoOf("", g) || isGrokOf("", g)) {
               // CodeBuddy / 豆包 不报 status：看屏幕是否已出现输入框，就绪即发，刚启动最多等 15 秒避免首句被吞。
-              const readyRe = isDoubaoOf("", g) ? /❯\s|Ask Doubao/i : /(?:^|\n)>\s|for shortcuts/i;
+              const readyRe = isDoubaoOf("", g) ? /❯\s|Ask Doubao/i : isGrokOf("", g) ? /(?:›|❯|>)\s*$/m : /(?:^|\n)>\s|for shortcuts/i;
               const rd = await exec("hc", ["read", item.addr]).catch(() => null);
               if (rd?.code === 0 && readyRe.test(rd.stdout || "")) break;
               if (w === 7) {
@@ -2074,7 +2126,7 @@ export default class Chat extends View {
           notify({ title: "本地模型不支持压缩上下文", body: "本地对话可用 /clear 新开一轮，不支持 /compact", level: "warning" });
           return;
         }
-        const isAgy = /antigravity|agy|gemini/.test(app) || (g.argv ?? []).some((x) => x === "agy");
+        const isAgy = providerOf(g) === "agy";
         const codex = app === "codex";
         const markers = (text) => String(text || "").split("\n").slice(-20).map((line) => line.trim())
           .filter((line) => /context (?:was |has been )?compacted|compacted (?:the )?(?:conversation|context)|上下文已压缩|已压缩上下文|nothing to compact|too short to compact|no messages to compact|compact(?:ion|ing)?[^\n]{0,45}(?:failed|error|cancelled|canceled)|(?:error|failed)[^\n]{0,45}compact|压缩失败/i.test(line));
@@ -2197,8 +2249,12 @@ export default class Chat extends View {
       try { this.friendList = JSON.parse(await dread(`friends.json`)).friends ?? []; } catch { this.friendList = this.friendList ?? []; }
       this.friendsAt = Date.now();
     }
+    if (providerOf(g) === "grok") {
+      const botId = g.labels?.["qq.bot"];
+      return botId ? String((this.friendList || []).find(f => f?.id === botId)?.name || "") : "";
+    }
     const tab = spaces().flatMap((x) => x.tabs).find((tb) => tb.id === g.labels?.["herdr.tab"]);
-    const cands = [g.labels?.["qq.nick"], tab?.named ? tab.name : "", g.title, g.name].map((x) => String(x || "").trim()).filter(Boolean);
+    const cands = [g.labels?.["qq.nick"], tab?.named ? tab.name : "", grokTitleOf(g.title) ?? g.title, g.name].map((x) => String(x || "").trim()).filter(Boolean);
     // 好友改过名（换了前缀）时整名对不上，就比「·」后面的核心名，去掉 ★ 丶 灬 这类装饰符号
     const core = (x) => String(x).split("·").pop().replace(/[^\p{L}\p{N}]/gu, "").replace(/[丶灬ゞヤ]/g, "");
     const list = this.friendList ?? [];
@@ -2220,7 +2276,7 @@ export default class Chat extends View {
       if (this.isHarness) return notify({title:"本地 Harness 暂不支持顺便问",level:"warning"});
       const q = text.replace(/^(\/btw|顺便问)[：:\s]*/, "").trim();
       if (!q) return notify({ title: "在「顺便问：」后面写上要问的话", level: "warning" });
-      if (this.isCodebuddy || this.isDoubao) return notify({ title: "当前模型暂不支持顺便问", level: "warning" });
+      if (this.isCodebuddy || this.isDoubao || this.isGrok) return notify({ title: "当前模型暂不支持顺便问", level: "warning" });
       if (this.isCodex && (isWin() || usePics || this.codexSide.has(this.addr) || this.compactingByAddr.has(this.addr))) {
         return notify({ title: isWin() ? "当前系统暂不支持 Codex 旁问" : usePics ? "顺便问只支持文字" : "请等压缩或上一个旁问结束", level: "warning" });
       }
@@ -2416,25 +2472,22 @@ export default class Chat extends View {
         }))));
   }
 
+  // 信任按钮统一在下方拍板卡（hualun-decide）上点，这里只提示并保留查看终端的入口。
   trustCard(addr, wake) {
     const card = wake.trust;
-    const name = card.agent === "codex" ? "Codex" : "Claude";
-    const busy = this.trustSending?.has(addr);
-    const button = (allow, label) => div().id(allow ? "trust-yes" : "trust-no")
-      .px(10).py(4).rounded(4).bg("#ffffff").border_1().border_color("#d69d2c")
-      .cursor_pointer().hover(s => s.bg("#ffebaa"))
-      .on_click((_e, cx) => cx.spawn(cx => this.answerTrust(cx, addr, wake, allow))).child(label);
+    const name = card.agent === "codex" ? "Codex" : card.agent === "grok" ? "Grok" : "Claude";
     return v_flex().mx(8).mt(4).px(10).py(7).gap(5).flex_none().rounded(5)
       .bg("#fff3c4").text_color("#7a3d00").text_size(13)
       .child(div().font_semibold().child(name + " 要你确认是否信任这个文件夹：" + card.folder))
       .child(h_flex().gap(8).items_center()
-        .when(!busy, el => el.child(button(true,"信任并继续")).child(button(false,"不信任")))
-        .when(Boolean(busy), el => el.child("正在核对终端…"))
-        .child(div().id("trust-view").cursor_pointer().on_click(() => run("terminal.peek", {terminal:addr})).child("查看终端")));
+        .child(div().child("在下方拍板卡里选"))
+        .child(div().id("trust-view").px(10).py(4).rounded(4).bg("#ffffff").border_1().border_color("#d69d2c")
+          .cursor_pointer().hover(s => s.bg("#ffebaa"))
+          .on_click(() => run("terminal.peek", {terminal:addr})).child("查看终端")));
   }
 
   wakeBanner(addr, wake) {
-    if (wake.trust && !wake.trust.accepted) return this.trustCard(addr, wake);
+    if (wake.trust && !trustAnswerOf(addr, wake)?.allow) return this.trustCard(addr, wake);
     const seconds = Math.max(0, Math.floor((Date.now() - wake.at) / 1000));
     const stalled = seconds >= 30;
     return div().id("chat-wake").mx(8).mt(4).px(10).py(5).rounded(4).flex_none()
@@ -2489,9 +2542,11 @@ export default class Chat extends View {
         const isLiveAi = !grp?.parent && this.working && i === lastIdx && m.who === "ai";
         const aiDisplay = m.who === "ai" && m.text ? this.stripMediaPaths(m.text, m.media, false) : "";
         const parts = m.who === "ai" && aiDisplay ? this.splitParts(aiDisplay) : [];
+        // 没有可靠时间（如 Grok 助手消息）就只显示发言人，不写「时间未知」。
+        const at = m.t ? " " + m.t : "";
         const senderTitle = m.sender
-          ? `${m.sender} ${m.t}`
-          : (m.who === "me" ? `${CALL} ${m.t}` : (this.agentLabel && this.agentLabel === this.title ? `${this.agentLabel} ${m.t}` : `${this.agentLabel || "AI"}（${this.title}） ${m.t}`));
+          ? `${m.sender}${at}`
+          : (m.who === "me" ? `${CALL}${at}` : (this.isGrok || (this.agentLabel && this.agentLabel === this.title) ? `${this.agentLabel || "Grok"}${at}` : `${this.agentLabel || "AI"}（${this.title}）${at}`));
         const senderColor = m.color || (m.who === "me" ? pal.meColor : pal.aiColor);
         const isGroupView = Boolean(grp?.parent);
         const isRecalled = !isGroupView && m.who === "me" && this.recalledKeys.has(`${curAddr}\u0000${meSig(m)}`);
@@ -2645,7 +2700,7 @@ export default class Chat extends View {
           ? "发送失败"
           : isWaiting && pm.paused ? "已暂停"
           : isWaiting && codexItem(pm) && pending.some((p) => p.id < pm.id && p.status === "failed") ? "请先核对前一条"
-          : isWaiting && wake?.trust && !wake.trust.accepted ? "等你确认信任后自动发"
+          : isWaiting && wake?.trust && !trustAnswerOf(pm.addr, wake)?.allow ? "等你确认信任后自动发"
           : isWaiting && wake ? "等它醒来后自动发"
           : isWaiting && this.codexSide.has(pm.addr) ? "排队中（等旁问关闭）"
           : isWaiting && pm.targetWait ? "排队中（空闲后核对主对话再发）"
@@ -2786,7 +2841,7 @@ export default class Chat extends View {
         .bg("#fff3c4").text_color("#7a3d00").text_size(12).rounded(4)
         .child(div().flex_1().child("旁问仍在右栏，关闭并归档后会继续发送排队消息"))
         .child(tbtn("ct-close-side", "关闭旁问", cx => this.closeCodexSide(cx, side)).bg(pal.msgBg))))
-      .when(Boolean(wake), el => el.child(this.wakeBanner(curAddr, wake)))
+      .when(Boolean(wake) && !trustCardShown(curAddr, wake), el => el.child(this.wakeBanner(curAddr, wake)))
       .when(Boolean(planBar), (el) => el.child(planBar))
       .when(Boolean(groupBar), (el) => el.child(groupBar))
       .when(this.findOpen, (el) => el.child(h_flex().id("chat-find").mx(8).mt(4).px(6).h(28).gap(4).items_center().rounded(3)

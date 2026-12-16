@@ -2,11 +2,12 @@
 const {test}=require("node:test");
 const assert=require("node:assert/strict");
 const fs=require("node:fs");
+const providerSource = fs.readFileSync(__dirname + "/../scripts/provider-identity.js", "utf8").replace(/export /g, "");
 const vm=require("node:vm");
 const source=fs.readFileSync(process.env.ARCHIVE_SOURCE || __dirname+"/../mods/hualun-agents/main.js","utf8");
 const part=(a,b)=>{const i=source.indexOf(a),j=source.indexOf(b,i+1); assert(i>=0 && j>i,a);return source.slice(i,j)};
 const helpers=part("const archiveKey =", "// 只共享界面所需");
-const code=helpers+part("const CLI_KINDS =","// 启动前先把人设")+part("function tabNameOf","// The sidebar")+ "\nnew (class {"+
+const code=providerSource+helpers+part("const CLI_KINDS =","// 启动前先把人设")+part("function tabNameOf","// The sidebar")+ "\nnew (class {"+
   part("  rememberBotTab(","  // 检测新对话")+
   part("  queueSave(key", "  // Gemini / Codex / Pi：查出会话号")+
   part("  sleepIdle(cx, switching=false)", "  async switchWake")+

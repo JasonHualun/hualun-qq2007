@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const providerSource = fs.readFileSync(__dirname + "/../scripts/provider-identity.js", "utf8").replace(/export /g, "");
 const path = require("node:path");
 const vm = require("node:vm");
 const test = require("node:test");
@@ -7,7 +8,7 @@ const {execFileSync} = require("node:child_process");
 const root = process.env.SWITCH_TEST_SOURCE || path.join(__dirname,"..");
 const agents = fs.readFileSync(path.join(root,"mods/hualun-agents/main.js"),"utf8");
 const part=(from,to)=>{let i=agents.indexOf(from),j=agents.indexOf(to,i+1);assert(i>=0&&j>i);return agents.slice(i,j)};
-const switchHelpers=part("const restrictedSwitch =","// 从终端标签读出");
+const switchHelpers=providerSource+part("const restrictedSwitch =","// 从终端标签读出");
 const cfg={defaultProvider:"claude",providers:["claude","codex","gemini"].map(id=>({id,defaultModel:"",defaultLevel:""}))};
 const routes={claude:"codex"};
 const ctx={shared:()=>routes,DEFAULT_MODELS_CFG:cfg,pickerModel:()=>({models:[]})};
@@ -64,7 +65,10 @@ function restart(){
        if(state.ps==="error")throw Error("timeout");
        return state.ps;
      }
-     if(cmd==="/bin/sh")return {code:0};
+     if(cmd==="/bin/sh"){
+       if(args[1]?.includes("claude-deepseek")){state.deepseekChecks=(state.deepseekChecks||0)+1;return {code:0,stdout:state.deepseekHit && (!state.deepseekDisappear || state.deepseekChecks<3)?"/fixture/session.jsonl":""};}
+       return {code:0,stdout:""};
+     }
      if(cmd==="/bin/chmod")return {code:0};
      if(cmd==="python3"&&args[0]==="-c")return {code:0,stdout:"turns-test.json"};
      if(cmd==="python3"&&args[1]==="switch-clean"){(state.cleaned??=[]).push(args[2]);return {code:0}}
@@ -74,11 +78,13 @@ function restart(){
      if(args[0]==="read")return {code:0,stdout:state.screen || ""};
      if(args[0]==="get"){
        if(state.error)return {code:1,stderr:JSON.stringify({error:{kind:state.error}})};
-       return {code:0,stdout:JSON.stringify(shell)};
+       const snapshot=state.getSnapshot ? state.getSnapshot(shell) : shell;
+       return {code:0,stdout:JSON.stringify(snapshot)};
      }
      if(args[0]==="label")for(const op of args.slice(2)){
        const [key,value]=op.split("=");if(value)shell.labels[key]=value;else delete shell.labels[key];
      }
+     if(args[0]==="send" && state.waitSend) await state.waitSend;
      if(args[0]==="send" && ["/exit","/quit"].includes(args.at(-1))){
        if(state.refuse)return {code:1};
        shell.foreground={name:"zsh",cwd:"/project"};shell.status=null;
@@ -90,7 +96,7 @@ function restart(){
      }
      return {code:0};
    }};
- const a=vm.runInNewContext(part("const archiveKey =","function mergeArchive")+part("const CLI_KINDS =","// 启动前先把人设")+
+ const a=vm.runInNewContext(providerSource+part("const archiveKey =","function mergeArchive")+part("const CLI_KINDS =","// 启动前先把人设")+
    part("async function claudeUpdatePrompt","// 每次重试前重新核对终端")+part("function tabNameOf","// The sidebar")+"new (class {"+part("  rememberBotTab(","  // 检测新对话")+part("  sleepLost(k,","  async confirmSaved")+
    part("  async switchWake","  // 休眠对话的最后一来一回")+"})()",env);
  Object.assign(a,{friendsData:{friends:[{id:"demo",name:"演示"}]},cx0:cx,bornAt:Date.now(),modelsCfg:cfg,sleepReady:true,sleeping:[],archiveReady:true,archived:[],
@@ -110,8 +116,8 @@ test("未暂停仍按原会话接回，用户主动退出和已接回的空壳�
    const actions=events.filter(e=>e[0]!=="get");
    assert.equal(state.disk.length,0);
    if(reason==="normal"){
-     assert.equal(actions[0][2],"qq.resumed=42");
-     assert.equal(actions[1][0],"send");assert.match(actions[1][2],/agy --resume/);
+     assert.equal(actions[0][0],"send");assert.match(actions[0][2],/agy --resume/);
+     assert.equal(actions[1][2],"qq.resumed=42");
    }else assert.deepEqual(actions,[]);
  }
 });
@@ -589,10 +595,10 @@ test("无底层 shell、只读目标不支持、原地址失效或权限变化�
 });
 test("聊天窗原地换家后不用旧启动参数识别模型，同家仍保留恢复参数",()=>{
  const chat=fs.readFileSync(path.join(root,"mods/hualun-chat/main.js"),"utf8");
- const current=vm.runInNewContext(chat.slice(chat.indexOf("function currentChatTerm"),chat.indexOf("\n}",chat.indexOf("function currentChatTerm"))+2)+"\ncurrentChatTerm");
+ const current=vm.runInNewContext(providerSource+chat.slice(chat.indexOf("function currentChatTerm"),chat.indexOf("\n}",chat.indexOf("function currentChatTerm"))+2)+"\ncurrentChatTerm");
  for(const [old,app] of [["agy","codex"],["codex","claude"],["pi","agy"]]){
-   const g={argv:["zsh",old,"--resume","old"],status:{app}};
-   assert.equal(current(g).argv.length,0);assert.equal(g.argv.length,4);
+   const g={argv:[old,"--resume","old"],status:{app}};
+   assert.equal(current(g).argv.length,0);assert.equal(g.argv.length,3);
    g.status.app=old;assert.equal(current(g),g);
  }
 });
@@ -845,5 +851,125 @@ test("可重试的失败保留文件，明确放弃或退回才清除",async()=>
      }else assert.equal(z.handoff.phase,"returned");
    }
    assert.deepEqual(state.cleaned,["turns-test.json"],mode);
+ }
+});
+
+test("Grok 重启后的新 shell 不因旧启动参数丢失恢复记录", async()=>{
+ for(const argv of [["grok","--resume","01234567-89ab-cdef-0123-123456789abc"],["zsh"]]){
+  const {a,state,shell,events}=restart();
+  shell.argv=argv; shell.foreground={name:"zsh",pid:999,cwd:"/project"};
+  shell.labels={...shell.labels,"qq.agent":"grok","qq.pid":"7"};
+  state.route={};
+  await a.reviveLost();
+  assert(events.some(e=>e[0]==="send" && e.at(-1).includes("grok")),JSON.stringify(argv));
+ }
+});
+
+
+test("恢复使用最新会话和启动前进程，变动则不发送", async()=>{
+ for(const mode of ["initial-session","final-session","final-pid","final-created"]){
+  const {a,state,shell,events}=restart();
+  shell.argv=["grok"];shell.foreground={name:"zsh",pid:999,cwd:"/project"};
+  shell.labels={...shell.labels,"qq.agent":"grok","qq.pid":"7"};state.route={};let gets=0;
+  state.getSnapshot=(g)=>{
+    gets++;const clone=JSON.parse(JSON.stringify(g));
+    if(mode==="initial-session" || (gets>=2 && mode==="final-session")) clone.labels["qq.session"]="22222222-2222-4333-8444-555555555555";
+    if(gets>=2 && mode==="final-pid")clone.foreground.pid=1000;
+    if(gets>=2 && mode==="final-created")clone.created_ms++;
+    return clone;
+  };
+  await a.reviveLost();
+  assert(!events.some(e=>e[0]==="send"),mode);
+  assert(!a.recoveryReviewed?.has("t7"),mode);
+ }
+});
+
+
+test("启动期只等待待恢复终端，普通空壳照常清理",async()=>{
+ const start=agents.indexOf("      if (!this.sleepReady) return;",agents.indexOf("// 自动清理已退出"));
+ const end=agents.indexOf("\n    });\n    cx.spawn",start);
+ const keyStart=agents.indexOf("function recoveryKey("), keyEnd=agents.indexOf("\n// 接回命令",keyStart);
+ const make=Function("env",`${agents.slice(keyStart,keyEnd)}
+   const {terminals,agents,panes,spaces,shared,exec,dread,run,cliKindOf,switchSource,switchRoutes,focused,viewingAddrs}=env;
+   return function(){${agents.slice(start,end)}}`);
+ for(const mode of ["unreviewed","reviving","pending","reviewed","foreground-changed"]){
+  const now=Date.now(), runs=[], reads={};let attempts=0;
+  const candidate={address:"t1",state:"live",created_ms:now-30000,pid:7,argv:["grok"],foreground:{name:"zsh",pid:7},status:null,labels:{"qq.at":String(now-60000)}};
+  const ordinary={address:"t2",state:"live",created_ms:now-30000,pid:8,argv:["codex"],foreground:{name:"zsh",pid:8},status:null,labels:{}};
+  const external={address:"t3",state:"live",created_ms:now-30000,pid:9,argv:["claude"],foreground:{name:"zsh",pid:9},status:null,labels:{"revive.at":String(now-60000),"revive.shell":"9"}};
+  const rec={agent:"grok",session:"11111111-2222-4333-8444-555555555555",cwd:"/tmp"};
+  const externalRec={agent:"claude",session:"22222222-2222-4333-8444-555555555555",cwd:"/tmp"};
+  const env={focused:()=>null,viewingAddrs:()=>new Set(),terminals:()=>[candidate,ordinary,external],agents:()=>[],panes:()=>[{terminal:"t1",tab:"a"},{terminal:"t2",tab:"b"},{terminal:"t3",tab:"c"}],spaces:()=>[{tabs:[{id:"a"},{id:"b"},{id:"c"}]}],shared:()=>null,
+    exec:async(_c,args)=>{const id=args[1];reads[id]=(reads[id]||0)+1;const term=id==="t1"?candidate:id==="t3"?external:ordinary;return {stdout:JSON.stringify(mode==="foreground-changed"&&id==="t2"&&reads[id]>1?{...term,status:{state:"working"}}:term)}},dread:async()=>"[]",run:(...x)=>runs.push(x),cliKindOf:()=>"grok",switchSource:x=>x,switchRoutes:()=>({})};
+  const view={sleepReady:true,sleeping:[],archived:[],reaping:new Set(),waking:new Map(),bornAt:now,reviving:mode==="reviving",recoveryRecord:async g=>g.address==="t1"?rec:g.address==="t3"?externalRec:null,reviveLost(){attempts++},sleepLost(){}};
+  const reviewed=JSON.stringify([candidate.address,candidate.created_ms,candidate.pid,candidate.foreground.pid,rec.agent,rec.session,rec.cwd,Number(candidate.labels["qq.at"])]);
+  if(mode==="pending"||mode==="reviewed")view.recoveryReviewed=new Map([["t1",reviewed]]);
+  if(mode==="pending")view.recoveryPending=new Map([["t1",{key:reviewed,until:now+26000}]]);
+  make(env).call(view);await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(runs.some(x=>x[0]==="tab.close"&&x[1].id==="b"),mode!=="foreground-changed");
+  assert.equal(runs.some(x=>x[0]==="tab.close"&&x[1].id==="a"),mode==="reviewed");
+  assert(!runs.some(x=>x[0]==="tab.close"&&x[1].id==="c"));
+  assert.equal(attempts,["unreviewed","foreground-changed"].includes(mode)?1:0);
+ }
+});
+
+
+test("DeepSeek 的精确会话证据用于三次恢复核验及暂停路由",async()=>{
+ for(const paused of [false,true]){
+  const {a,state,shell,events}=restart();
+  shell.argv=["zsh"];shell.foreground={name:"zsh",pid:999,cwd:"/project"};
+  shell.labels={"revive.agent":"claude","revive.session":"01234567-89ab-cdef-0123-123456789abc","revive.needs":"CLAUDE_CONFIG_DIR","revive.at":Date.now()-60000,"revive.cwd":"/project","herdr.tab":"old"};
+  state.deepseekHit=true;state.route=paused?{ds:"codex"}:{};
+  await a.reviveLost();
+  if(paused){assert.equal(a.sleeping.length,1);assert.equal(a.sleeping[0].agent,"ds");assert(!events.some(e=>e[0]==="send"));}
+  else assert(events.some(e=>e[0]==="send" && e.at(-1).includes("deepseek-code")));
+ }
+});
+
+
+test("DeepSeek 证据在最终核验前消失时不续聊",async()=>{
+ const {a,state,shell,events}=restart();
+ shell.argv=["zsh"];shell.foreground={name:"zsh",pid:999,cwd:"/project"};
+ shell.labels={"revive.agent":"claude","revive.session":"01234567-89ab-cdef-0123-123456789abc","revive.needs":"CLAUDE_CONFIG_DIR","revive.at":Date.now()-60000,"revive.cwd":"/project","herdr.tab":"old"};
+ state.deepseekHit=true;state.deepseekDisappear=true;state.route={};
+ await a.reviveLost();
+ assert.equal(state.deepseekChecks,3);
+ assert(!events.some(e=>e[0]==="send"));
+ assert(!a.recoveryReviewed?.has("t7"));
+});
+
+
+test("恢复发送较慢时清理保护从发送结束后继续有效",async()=>{
+ const {a,state,shell}=restart();shell.argv=["grok"];shell.foreground={name:"zsh",pid:999,cwd:"/project"};
+ shell.labels={...shell.labels,"qq.agent":"grok","qq.pid":"7"};state.route={};
+ let release;state.waitSend=new Promise(resolve=>release=resolve);
+ const work=a.reviveLost();await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(a.recoveryPending.get("t7").until,Number.MAX_SAFE_INTEGER);
+ release();await work;
+ assert(a.recoveryPending.get("t7").until>=Date.now()+25000);
+});
+
+test("最后一次异步恢复核验后重新检查焦点、分屏和工作区",async()=>{
+ const start=agents.indexOf("      if (!this.sleepReady) return;",agents.indexOf("// 自动清理已退出"));
+ const end=agents.indexOf("\n    });\n    cx.spawn",start);
+ const ks=agents.indexOf("function recoveryKey("),ke=agents.indexOf("\n// 接回命令",ks);
+ const make=Function("env",`${agents.slice(ks,ke)}
+   const {terminals,agents,panes,spaces,shared,exec,dread,run,cliKindOf,switchSource,switchRoutes,focused,viewingAddrs}=env;
+   return function(){${agents.slice(start,end)}}`);
+ for(const mode of ["pane-focus","tab-focus","chat-focus","split","foreground","label-after-async","final-hc-changed","space-growth"]){
+  const now=Date.now(),runs=[];let changed=false,calls=0,release,started;
+  const entered=new Promise(resolve=>started=resolve),pause=new Promise(resolve=>release=resolve);
+  const term={address:"t1",state:"live",created_ms:now-30000,pid:7,argv:["claude"],foreground:{name:"zsh",pid:7},status:null,labels:{"revive.at":String(now-60000)}};
+  const rec={agent:"ds",ds:true,session:"11111111-2222-4333-8444-555555555555",cwd:"/tmp"};
+  const env={terminals:()=>[changed&&mode==="foreground"?{...term,status:{state:"working"}}:changed&&mode==="label-after-async"?{...term,labels:{...term.labels,"qq.session":"changed"}}:term],agents:()=>[],
+    panes:()=>[{terminal:"t1",tab:"a",focused:changed&&mode==="pane-focus"},...(changed&&mode==="split"?[{terminal:"t2",tab:"a"}]:[])],
+    spaces:()=>[{id:"s",tabs:changed&&mode==="space-growth"?[{id:"a"},{id:"b"}]:[{id:"a"}]}],
+    focused:()=>changed&&mode==="tab-focus"?{tab:"a"}:null,viewingAddrs:()=>new Set(changed&&mode==="chat-focus"?["t1"]:[]),shared:()=>null,
+    exec:async()=>({stdout:JSON.stringify(changed&&mode==="final-hc-changed"?{...term,status:{state:"working"}}:term)}),dread:async()=>"[]",run:(...x)=>runs.push(x),cliKindOf:()=>"claude",switchSource:x=>x,switchRoutes:()=>({})};
+  const view={sleepReady:true,sleeping:[],archived:[],reaping:new Set(),waking:new Map(),bornAt:now-600000,reviving:false,
+    recoveryRecord:async()=>{calls++;if(calls===2){started();await pause;}return rec},reviveLost(){},sleepLost(){}};
+  make(env).call(view);await entered;changed=true;release();await new Promise(resolve=>setImmediate(resolve));
+  if(mode==="space-growth")assert.deepEqual(runs.map(x=>x[0]),["tab.close"]);
+  else assert.deepEqual(runs,[],mode);
  }
 });

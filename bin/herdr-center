@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Herdr 项目、历史与可恢复清理。列表只读索引，仅在用户发起智能分析时提取候选对话。"""
 import shutil, ctypes, sqlite3, hashlib, json, os, re, stat, subprocess, sys, time, uuid
+from datetime import datetime
 from pathlib import Path
 from collections import Counter
 from urllib.parse import unquote, urlparse
@@ -24,6 +25,7 @@ SOURCES = {
     "Codex": (".codex/sessions","*/*/*/rollout-*.jsonl*"),
     "Codex归档": (".codex/archived_sessions","rollout-*.jsonl*"),
     "Gemini": (".gemini/antigravity-cli/brain","*/.system_generated/logs/transcript.jsonl"),
+    "Grok": (".grok/sessions","*/prompt_history.jsonl"),
     "Pi": (".pi/agent/sessions","*/*.jsonl"),
     "Hermes": (".hermes/sessions","*.json*"),
 }
@@ -37,8 +39,8 @@ SOURCES.update({
     "Antigravity 桌面": (".gemini/antigravity/brain","*/.system_generated/logs/transcript.jsonl"),
 })
 SOURCE_AGENT={"Gemini":"agy","Codex归档":"codex","DeepSeek Code":"ds",
-              "DeepSeek Harness":"dsh","Antigravity 桌面":"antigravity-desktop","Qoder CN":"qoder"}
-PROVIDER={"agy":"gemini","ds":"deepseek","doubao-cli":"doubao","claude-code":"claude","antigravity":"gemini"}
+              "DeepSeek Harness":"dsh","Antigravity 桌面":"antigravity-desktop","Qoder CN":"qoder","Grok":"grok"}
+PROVIDER={"agy":"gemini","ds":"deepseek","doubao-cli":"doubao","claude-code":"claude","antigravity":"gemini","grok":"grok"}
 EXTRA_ROOTS={"workbuddy":"Documents/Workbuddy/Projects","qoder":"Documents/Qoder/项目","dsh":"Documents/Deepseek harness","antigravity-desktop":"Documents/Antigravity/项目"}
 ROOTS.extend(HOME/path for path in EXTRA_ROOTS.values())
 DAYS = 86400
@@ -147,6 +149,17 @@ def mask_archives(entries,hide):
         os.replace(temp,DATA/"center-archive-hidden.json")
     finally:temp.unlink(missing_ok=True)
 
+def grok_title(title):
+    """Grok 终端标题「⚠ Action required - ⠙ - 当前动作 - 会话名 - grok」只取稳定的会话名；与 scripts/provider-identity.js 的 grokTitleOf 同一规则。
+    不是这种格式返回 None，拿不准返回空字符串。"""
+    segs=[x.strip() for x in re.split(r"\s+-\s+",str(title or ""))]
+    if len(segs)<2 or segs[-1].lower()!="grok":return None
+    last=max([i for i,x in enumerate(segs[:-1]) if x and "\u2800"<=x[0]<="\u28ff"],default=-1)
+    at=len(segs)-2
+    if last>=0 and at<=last+1:return ""
+    if re.fullmatch(r"(?:⚠\uFE0F?\s*)?Action required",segs[at],re.I):return ""
+    return re.sub(r"^[\W_]+","",segs[at]).strip()
+
 def records(include_hidden=False):
     hidden=[] if include_hidden else archive_masks()
     if bad_pointer:raise ValueError("管家目录设置不可读")
@@ -160,7 +173,9 @@ def records(include_hidden=False):
             agent=z.get("agent") or ("ds" if z.get("ds") else "claude")
             session=str(z["session"])
             if kind=="归档" and [agent,session,z.get("at")] in hidden:continue
-            yield dict(agent=agent,session=session,title=z.get("title") or "",path=z.get("cwd") or "",
+            title=z.get("title") or ""
+            if grok_title(title) is not None:title=grok_title(title) or ""
+            yield dict(agent=agent,session=session,title=title,path=z.get("cwd") or "",
                        state=kind,archiveAt=z.get("at"),pinned=bool(z.get("pinned")))
 
 def sid(source,p):
@@ -174,6 +189,7 @@ def sid(source,p):
 def files():
     safe_parents={}
     for source,(folder,pattern) in SOURCES.items():
+        if source=="Grok":continue  # prompt_history 是命令索引，不是逐会话记录文件；由 grok_cli_sessions() 只读展开。
         for p in (HOME/folder).glob(pattern):
             if not p.name.endswith((".jsonl",".jsonl.zst",".json",".zstd")): continue
             try:
@@ -398,13 +414,33 @@ def terminal_state(info):
     if info.get("state")!="live" or name in ("zsh","sh","bash","fish","dash","tcsh","login"):
         return None
     pid=fg.get("pid")
-    if labels.get("qq.pid") and str(pid)!=str(labels["qq.pid"]):return None
-    agent=labels.get("qq.agent") or app or name
-    session=labels.get("qq.session")
-    if (name in ("claude","deepseek-code") or app=="claude") and labels.get("revive.session"):
-        agent="ds" if name=="deepseek-code" else "claude"
+    if labels.get("qq.pid") and str(pid)!=str(labels["qq.pid"]):
+        labels={k:v for k,v in labels.items() if k not in ("qq.agent","qq.session","qq.pid","revive.session")}
+    # Current foreground identity wins; a label can only supply a session for the same process and provider.
+    aliases={"claude-code":"claude","claude-real":"claude","deepseek-code":"ds","deepseek":"ds",
+             "gemini":"agy","antigravity":"agy","cbc":"codebuddy","herdr-local-dsh":"ollama","hualun-dsh":"ollama"}
+    valid={"claude","ds","agy","codex","grok","pi","codebuddy","doubao","ollama"}
+    def identity(value):
+        word=str(value or "").replace("\\","/").rsplit("/",1)[-1].lower()
+        word=re.sub(r"\.(?:exe|cmd)$","",word)
+        word=aliases.get(word,word)
+        return word if word in valid else ""
+    argv=fg.get("argv") or []
+    executable=identity(argv[0]) if argv else ""
+    agent=executable or identity(name) or identity(app)
+    labelled=identity(labels.get("qq.agent"))
+    verified=bool(pid and labels.get("qq.pid") and str(pid)==str(labels["qq.pid"]))
+    if not agent and verified:agent=labelled
+    session=labels.get("qq.session") if verified and labelled==agent else None
+    if agent=="grok":
+        for i,word in enumerate(argv[1:],1):
+            if word in ("--session-id","--resume","-s","-r") and i+1<len(argv):
+                session=argv[i+1];break
+            if any(str(word).startswith(flag+"=") for flag in ("--session-id","--resume","-s","-r")):
+                session=str(word).split("=",1)[1];break
+    if agent in ("claude","ds") and labels.get("revive.session"):
         session=labels["revive.session"]
-    if not session and (name=="claude" or app=="claude") and str(pid).isdigit():
+    if not session and agent=="claude" and str(pid).isdigit():
         marker=HOME/".claude/sessions"/(str(pid)+".json")
         if marker.is_file() and not marker.is_symlink():
             session=json.loads(marker.read_text()).get("sessionId")
@@ -441,7 +477,7 @@ def add_status(rows,live):
     for row in rows:
         key=(row["provider"],row.get("identifier") or row.get("session"))
         state=live.get(key)
-        row["status"]=state or row.get("state") or ("归档" if row.get("archived") else "历史")
+        row["status"]=state or ("历史" if row.get("source")=="Grok" else row.get("state")) or ("归档" if row.get("archived") else "历史")
         if state:
             row["can"]=False
             if row["reason"] not in ("手动保护","置顶"):row["reason"]="使用中保护"
@@ -523,6 +559,39 @@ def history(index=None,ownership=None):
         guard=digest(ref["agent"],ref["session"])
         yield dict(**{**ref,"title":ref["title"] or ref["session"]},key=guard,guard=guard,manual=guard in saved,
                    provider=PROVIDER.get(ref["agent"],ref["agent"]),source="Herdr",reason="手动保护" if guard in saved else ref["state"],size=0,days=None,can=False)
+    for sid_,path,updated in grok_cli_sessions():
+        if ("grok",sid_) in refs or ("grok",sid_) in matched:continue
+        guard=digest("grok",sid_)
+        latest=max(updated,0)
+        yield dict(agent="grok",session=sid_,title="Grok 会话",identifier=sid_,path=path,
+                   state="空闲",provider="grok",key=guard,source="Grok",updated=latest,
+                   days=max(0,int((time.time()-latest)//DAYS)) if latest else None,size=0,guard=guard,
+                   manual=guard in saved,reason="仅查看",can=False,archived=False)
+
+def grok_cli_sessions():
+    """Expand the CLI's prompt index into read-only session rows; never read prompt text or app databases."""
+    root=HOME/".grok/sessions"
+    if not root.is_dir() or root.is_symlink():return []
+    grouped={}
+    for p in root.glob("*/prompt_history.jsonl"):
+        try:
+            st=p.lstat()
+            if not stat.S_ISREG(st.st_mode) or p.resolve()!=p or p.parent.resolve()!=p.parent:continue
+            workspace=unquote(p.parent.name)
+            if not workspace.startswith("/"):workspace=""
+            with p.open(encoding="utf-8") as stream:
+                for line in stream:
+                    try: item=json.loads(line)
+                    except (json.JSONDecodeError,TypeError):continue
+                    sid_=str(item.get("session_id") or "")
+                    if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",sid_):continue
+                    raw_stamp=str(item.get("timestamp") or "")
+                    try:stamp=datetime.fromisoformat(raw_stamp.replace("Z","+00:00")).timestamp()
+                    except (ValueError,OverflowError):stamp=0
+                    old=grouped.get(sid_)
+                    if old is None or stamp>old[1]:grouped[sid_]=(workspace,stamp)
+        except (OSError,RuntimeError,ValueError):continue
+    return [(sid_,path,stamp) for sid_,(path,stamp) in grouped.items()]
 
 def verify_file(path,source):
     if path.resolve()!=path or not valid_record(source,path,sid(source,path)):
@@ -578,6 +647,13 @@ def check_idle_batch(items,active):
     if (any(sid(source,p) in ps.stdout for source,p in items) or
             any(client_process(x,source) for x in ps.stdout.splitlines() for source in sources)):
         raise ValueError("请先退出对应客户端")
+def open_paths(paths):
+    """返回其中正被进程打开的文件；无法核验时抛错。"""
+    if not paths:return set()
+    r=subprocess.run(["/usr/sbin/lsof","-F","n","--",*map(str,paths)],capture_output=True,text=True,timeout=8)
+    if r.returncode not in (0,1) or (r.returncode==1 and r.stdout.strip()):raise ValueError("文件状态无法核验")
+    return {l[1:] for l in r.stdout.splitlines() if l.startswith("n")}
+
 def check_handles(paths):
     result=subprocess.run(["/usr/sbin/lsof","-t","--",*map(str,paths)],capture_output=True,timeout=8)
     if result.returncode!=1 or result.stdout or result.stderr:raise ValueError("文件在用或无法核验")
@@ -698,24 +774,22 @@ def finish_review(scope):
     for source,path,st in files():
         key=fingerprint(path,st)
         if key in targets:batch.append((source,path,key,st.st_size))
-    if len(batch)!=len(targets):return dict(error="文件状态变化，本次未回收")
-    moved=[]
-    try:
-        active=live_sessions()
-        for i in range(0,len(batch),30):
-            part=batch[i:i+30]
-            check_idle_batch([(s,p) for s,p,_,_ in part],active)
-            check_handles([p for _,p,_,_ in part])
-        for i,(source,path,key,_) in enumerate(batch):
-            if i and i%30==0:active=live_sessions()
-            moved.append(put(path,source,key,active,archive_only=True))
-    except Exception:
-        if not moved:return dict(error="文件占用或状态变化，本次未回收")
-        try:restored=act("restore",set(moved))["done"]
-        except Exception:return dict(error="回收未完成，请在管家回收站核对已移动项")
-        if restored!=len(moved):return dict(error=f"回收中断，仍有 {len(moved)-restored} 条在管家回收站")
-        return dict(error="回收中断，已移入的记录全部恢复")
-    return dict(done=len(moved),size=sum(x[3] for x in batch))
+    skipped0=len(targets)-len(batch)  # 找不到的文件算跳过
+    # 逐条处理：被终端占用、文件在用或状态变了的跳过，其余照清。
+    moved=[];size=0;skipped=skipped0
+    for i in range(0,len(batch),30):
+        part=batch[i:i+30]
+        try:
+            active=live_sessions()
+            busy=open_paths([p for _,p,_,_ in part])
+        except Exception:
+            skipped+=len(part);continue
+        for source,path,key,n in part:
+            if str(path) in busy:skipped+=1;continue
+            try:moved.append(put(path,source,key,active,archive_only=True));size+=n
+            except Exception:skipped+=1
+    if not moved and skipped:return dict(error=f"{skipped} 条都在用或状态变化，本次未回收")
+    return dict(done=len(moved),size=size,skipped=skipped)
 
 def act(action,keys):
     if BIN.is_symlink() or BIN.resolve()!=BIN:raise ValueError("回收站位置异常")
@@ -1806,7 +1880,8 @@ def run_smart_clean(jid,args,stopped):
     job_update(jid,stage="移入管家回收站",n=0,total=plan["total"])
     res=main(["finish-review",plan["archiveScope"]])
     if res.get("error"):return dict(error=res["error"])
-    return dict(message=f"已移入管家回收站 {res.get('done',0)} 条，腾出 {human_size(res.get('size',0))}，30 天内可恢复")
+    skip=f"；{res['skipped']} 条还在用，先跳过" if res.get("skipped") else ""
+    return dict(message=f"已移入管家回收站 {res.get('done',0)} 条，腾出 {human_size(res.get('size',0))}，30 天内可恢复{skip}")
 
 def run_clean(jid,args,stopped,kind):
     job_update(jid,stage="处理中")

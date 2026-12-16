@@ -25,10 +25,10 @@
 - **任务面板**：单聊、子对话和群聊共用标题下的一条进度栏，点击展开。只显示至少两步的进行中任务，完成或取消后隐藏。支持原生计划和已有的 plan-progress。其他 Agent 可单独一行写「任务面板」，随后用 Markdown 复选框报告全部步骤，取消时单独写「任务面板已取消」。不另存任务文件。
 - **群聊**：几个 Bot 拉进一个群，一起讨论或分工；自由探讨群里直接说话，所有成员都能收到；群可以📌置顶
 - **拖动排序**：会话、好友、群聊都能按住拖动换位置，好友还能直接拖进别的分类
-- **文件夹信任**：Codex 或 Claude 弹出支持的文件夹信任提示时，可在聊天窗核对路径并选择，信任后等输入框就绪再自动发送排队消息，不信任则标明未发送的原因。
+- **文件夹信任**：Claude、Codex、Grok 首次进文件夹弹出信任提示时，拍板卡显示完整路径，点「信任并继续 / 不信任」或按 ⌘1 / ⌘2 选择；点击前会核对仍是同一个提示，不参加 10 分钟自动选推荐。信任后（在终端里自己点也算）等输入框就绪再自动发送排队消息，不信任则标明未发送的原因。Grok 的命令确认没有可核对的请求编号，卡片上给「去终端处理」按钮。
 - **拍板卡**：AI 需要你确认时，卡片弹出来点一下就行；选项都不对，就点「改口 / 自己说」直接在卡片里打字
 - **工作台巡检**：几个对话各开 git worktree 并行改同一个项目，Herdr 建的工作台合完自动清掉（你自己建的只提醒不删），没收尾的在侧栏挂一条黄条，点一下开个对话帮你查清楚再决定合并还是丢掉
-- **接你已有的 Agent**：Claude Code、Gemini（agy）、Codex、Pi、CodeBuddy（腾讯）、豆包（字节）、本地模型，装了哪个用哪个（支持程度见下面「目前的限制」）
+- **接你已有的 Agent**：Claude Code、Gemini（agy）、Codex、Grok、Pi、CodeBuddy（腾讯）、豆包（字节）、本地模型，装了哪个用哪个（支持程度见下面「目前的限制」）
 - **总控好友**：内置「冷少·项目总控」，帮你把一件活拆成任务、排好先后、派给别的 Bot、盯着验收。别的 Bot 遇到大活也会提议交给它。**冷少最好用你电脑上最强的模型**（安装时默认设成你主力 AI 的最强档：Claude 用 Opus、DeepSeek 用 V4 Pro），第一次用时它会先盘点你装了哪些 AI、各自擅长什么，写成档案给你过目
 - **自带 8 个好友**：冷少·项目总控、项目管家、写手小葵、查资料百事通（「★我的AI小伙伴灬」），陪聊解闷的大肥鱼（「暖阳·☆成长生活圈灬」），MrBeast 操盘手、芒格合伙人、润之军师三位参谋（「天机·ミ参谋智囊团灬」，各带一个视角 Skill）。除冷少外都用你本机默认的 AI
 - **子对话 / 分身**：让一个对话派出挂在它下面的子对话去干活，干完回报；也能开同一个 Bot 的分身
@@ -61,7 +61,7 @@
 - **Apple 芯片（M1 及以后）的 Mac**：Herdr 的 macOS 版只支持 Apple 芯片，Intel Mac 装不了
 - **或 Windows（已在 Windows 10 实测）**：先装好 Windows 版 Herdr 并打开一次，再装 Git for Windows 和 Python 3，在 Git Bash 里运行 `bash install.sh`；验收范围和没测到的地方见 [docs/WINDOWS-ACCEPTANCE.md](docs/WINDOWS-ACCEPTANCE.md)。**Windows 版停在早期版本，暂不跟进维护**，见开头「维护说明」
 - Herdr：没装也行，安装脚本会问一句，帮你用官方命令装最新版并打开一次
-- 一个 AI Agent 命令行：Claude Code、DeepSeek（借 Claude Code 外壳）、Gemini（agy）、Codex、Pi、CodeBuddy（`@tencent-ai/codebuddy-code`）、豆包（`@bytedance/doubao-cli`）或 Ollama（本地模型要先 `ollama pull` 一个模型）
+- 一个 AI Agent 命令行：Claude Code、DeepSeek（借 Claude Code 外壳）、Gemini（agy）、Codex、Grok（`grok`）、Pi、CodeBuddy（`@tencent-ai/codebuddy-code`）、豆包（`@bytedance/doubao-cli`）或 Ollama（本地模型要先 `ollama pull` 一个模型）
   - 没装的，安装脚本会列出来让你勾，勾哪个装哪个（都装在你自己的用户目录，不要管理员密码）；登录、填 Key 由你自己来。Ollama 不帮装，自己装好、下了模型，安装脚本会自动接上
   - **在中国大陆等用不了 Claude 的地方，选 DeepSeek**：用 DeepSeek 的 API 跑（按量付费），你只需要一个 DeepSeek API Key
 - python3 3.9 或更新（macOS 自带的就够）

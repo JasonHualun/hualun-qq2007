@@ -35,7 +35,7 @@ function fixture(count = 3) {
     if (env.sendFails) throw Error("timeout");
     return {code:0};
   };
-  const a = Function("exec","TALK","notify","return ({"+extract("  async answerCodex(", "\n  pick(n)")+"})")(exec,()=>"",w=>warnings.push(w));
+  const a = Function("exec","TALK","notify","return ({"+extract("  async answerCodex(", "\n  dispatchCardPick(n)")+"})")(exec,()=>"",w=>warnings.push(w));
   const render = Function("shared","all","viewingAddrs","env",`
     const blockedCands=env.blocked?[env.blocked]:[];
     const collapsed=Boolean(env.collapsed),cx={};

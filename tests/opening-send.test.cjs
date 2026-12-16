@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const fs = require("node:fs");
+const providerSource = fs.readFileSync(__dirname + "/../scripts/provider-identity.js", "utf8").replace(/export /g, "");
 const vm = require("node:vm");
 const path = require("node:path");
 const src = fs.readFileSync(process.env.OPENING_SOURCE || path.join(__dirname, "../mods/hualun-agents/main.js"), "utf8");
@@ -75,7 +76,7 @@ test("新单聊 Codex 启动带一次开场，接回不重复，Gemini 保留队
  const ctx={shared:()=>({}),PERSONAL_DONE:true,PCALL:"测试",spaces:()=>[],focused:()=>null,
    botMemoryBlock:()=>"记忆入口",chatStyle:()=>"聊天口吻",terminals:()=>[],pickerModel:()=>({models:[]}),
    writePersona:async()=>{},trustDir:async()=>{},notify:assert.fail};
- vm.runInNewContext(part("const switchSource =","function buildLaunchArgv")+part("function buildLaunchArgv","\n}")+"\n}"+
+ vm.runInNewContext(providerSource+part("const switchSource =","function buildLaunchArgv")+part("function buildLaunchArgv","\n}")+"\n}"+
     part("const CLI_KINDS =","// 启动前先把人设")+
     "this.start=({"+part("  launchFriendNow(f, cx) {","\n  }")+"\n}}).launchFriendNow",ctx);
  const cfg={providers:[{id:"codex"},{id:"gemini"}]};

@@ -708,8 +708,34 @@ function grokProof(g, menu, lines) {
     fingerprint: grokRequestFingerprint(lines) };
 }
 
+function agyQuotaProof(g, lines) {
+  if (providerOf(g) !== "agy" || g.state !== "live" || !g.foreground?.pid || !g.created_ms ||
+      !["error","blocked"].includes(g.status?.state)) return null;
+  const start = lines.findLastIndex(l => /Antigravity CLI\s+quota limit reached/i.test(l));
+  const end = lines.findLastIndex(l => /esc\s+close/i.test(l));
+  if (start < 0 || end <= start) return null;
+  const text = lines.slice(start,end+1).map(l=>l.trim().replace(/^[❯>›▶●]\s+/,"")).join("\n");
+  return JSON.stringify([g.address,g.created_ms,g.foreground.pid,g.status_ms,g.turn,text]);
+}
+
 function parseMenu(lines) {
   const cleanLines = lines.map((l) => String(l ?? "").replace(/^\s*[│┃]\s?/, "").replace(/\s*[│┃]\s*$/, ""));
+  // Antigravity 1.6.1：标题和说明缩进相同。仅映射已知动作，不能把说明当作光标位置。
+  const quota = cleanLines.findLastIndex(l => /^\s*Antigravity CLI\s+quota limit reached\s*$/i.test(l));
+  const footer = cleanLines.findLastIndex(l => /^\s*Keyboard:\s*↑\s*\/\s*↓\s+Navigate\s+enter\s+Select\s+esc\s+Close\s*$/i.test(l));
+  if (quota >= 0 && footer > quota) {
+    const body = cleanLines.slice(quota+1,footer).map(l=>l.trim()).filter(Boolean);
+    const labels = ["Upgrade to AI Ultra","Add AI credits","Switch model","Not now"];
+    const rows = body.slice(1).map(l=>l.replace(/^[❯>›▶●]\s+/,""));
+    const cursor = body.slice(1).findIndex(l=>/^[❯>›▶●]\s+/.test(l));
+    if (!/^Quota limit reached/i.test(body[0] || "") || rows.length !== 8 ||
+        cursor < 0 || cursor % 2 || !labels.every((label,i)=>rows[2*i]===label) ||
+        !/^Wait until quota resets/i.test(rows[7])) return {items:[],cur:0,menuStart:-1};
+    const items = [{n:1,label:"关闭提示",key:"esc"},{n:2,label:"暂不处理",row:3},
+      {n:3,label:"切换模型",row:2},{n:4,label:"购买 AI 点数",row:1},{n:5,label:"升级到 AI Ultra",row:0}];
+    return {items,cur:5-cursor/2,menuStart:quota+1,kind:"agy-quota",
+      title:"反重力额度已用完 · " + rows[7].replace(/^Wait until quota resets\s*/i,"") + " 恢复"};
+  }
   const grokApproval = parseGrokApproval(cleanLines);
   if (grokApproval) return grokApproval;
   // Grok 2.0.21 uses single-letter trust choices rather than a numbered menu.
@@ -2680,6 +2706,44 @@ export default class Agents extends View {
     else localStorage.removeItem("pins");
   }
 
+  async answerAgyQuota(c,n) {
+    if (this.quotaPicking || !c.proof || this.choice !== c) return;
+    this.quotaPicking = true;
+    const read = async () => {
+      const screen = await exec("hc",["read",c.addr],{timeout:3000});
+      const lines = screen.stdout.split("\n").slice(-50);
+      const menu = parseMenu(lines);
+      const g = JSON.parse((await exec("hc",["get",c.addr,"--json"],{timeout:3000})).stdout);
+      if (screen.code !== 0 || menu.kind !== "agy-quota" || g.address !== c.addr ||
+          agyQuotaProof(g,lines) !== c.proof || this.choice?.token !== c.token) throw Error();
+      return menu;
+    };
+    const keys = async (...args) => {
+      if ((await exec("hc",["keys",c.addr,...args],{timeout:3000})).code !== 0) throw Error();
+    };
+    try {
+      const menu = await read();
+      const hit = menu.items.find(x=>x.n===n);
+      if (!hit) return;
+      if (hit.key === "esc") await keys("esc");
+      else {
+        const d = hit.row - menu.items.find(x=>x.n===menu.cur).row;
+        if (d) {
+          await keys(...Array(Math.abs(d)).fill(d>0?"down":"up"));
+          await exec("/bin/sleep",["0.12"]);
+          if ((await read()).cur !== n) throw Error();
+        }
+        await keys("enter");
+      }
+      if (this.choice?.token === c.token) this.choice = null;
+    } catch {
+      notify({title:"额度菜单或光标已变化，请核对后再试",level:"warning"});
+    } finally {
+      this.quotaPicking = false;
+      this.choiceAt = 0;
+    }
+  }
+
   since(a) {
     return this.changed[a.address]?.at ?? 0;
   }
@@ -2709,7 +2773,7 @@ export default class Agents extends View {
     const now = Date.now();
     // 已经读到菜单就 8 秒复查一次，还没读到就 2.5 秒一次。
     const gap = this.choice?.addr === a.address ? 8000 : 2500;
-    if (this.choiceBusy || (this.choiceLast === a.address && now - this.choiceAt < gap)) return;
+    if (this.quotaPicking || this.choiceBusy || (this.choiceLast === a.address && now - this.choiceAt < gap)) return;
     this.choiceLast = a.address;
     this.choiceBusy = true;
     this.choiceAt = now;
@@ -2787,9 +2851,15 @@ export default class Agents extends View {
               .replace(/^(\s*)[❯>›▶]\s*(?=\d[.)]\s)/, "$1")
               .replace(/^(\s*\d[.)]\s*)\[[ xX✔✓☑]\]/, "$1[ ]"));
             identity = [g.created_ms, g.foreground?.pid, g.status_ms, g.turn, stableLines];
+            if (menuKind === "agy-quota") {
+              rec = 0;
+              proof = agyQuotaProof(g,lines);
+              detail = lines.slice(menuStart).join("\n").trim().slice(0,600);
+            }
             if (!providerOf(g) || providerOf(g) === "grok") rec = 0;
             if (menuKind === "grok-command" || menuKind === "grok-trust") proof = grokProof(g, {kind: menuKind, menuStart}, lines);
           } catch { rec = 0; }
+          if (menuKind === "agy-quota" && !proof) throw Error("额度菜单已变化");
           const stableItems = its.map(x => ({...x, label:String(x.label).replace(CHECK_RE, "[ ] ")}));
           const token = identity ? JSON.stringify([a.address, menuKind || "", detail, stableItems, proof, identity]) : "";
           next = { addr: a.address, token, items: its, cur: cur || 1, summary, detail, ...(explanation ? { explanation } : {}), ...(menuKind ? { kind: menuKind, proof } : {}), rec: multi ? 0 : rec, since, deadline: since + AUTO_PICK_MS, multi };
@@ -2989,6 +3059,7 @@ export default class Agents extends View {
     const c = this.choice;
     if (c?.codex) return this.answerCodex(c, n);
     if (!c) return;
+    if (c.kind === "agy-quota") return this.answerAgyQuota(c,n);
     if (c.kind === "trust") return this.answerTrustCard(c, n === 1);
     if (["grok-command", "grok-trust"].includes(c.kind)) {
       notify({title:"请到终端处理 Grok 请求，本次没有按键",level:"warning"});
@@ -3016,6 +3087,7 @@ export default class Agents extends View {
         const r = await exec("hc", ["read", c.addr], { timeout: 5000 });
         const lines = (r.stdout ?? "").split("\n").slice(-50);
         const now = parseMenu(lines);
+        if (now.kind === "agy-quota") return; // 旧通用卡不能操作额度弹窗
         if (c.kind === "grok-command" || c.kind === "grok-trust") {
           const proof = grokProof(g, now, lines);
           const reread = JSON.parse((await exec("hc", ["get", c.addr, "--json"], {timeout: 3000})).stdout);

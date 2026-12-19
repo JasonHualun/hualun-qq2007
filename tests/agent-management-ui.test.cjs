@@ -11,7 +11,7 @@ const agents = {rows:[entry,
   {...entry,id:"doubao-app",label:"豆包应用",detail:"只读",history:2,projects:null,sharing:"无共享规则"}],
   warning:"部分来源只读"};
 async function mount(props={modelsOnly:true}, data={agents,status:switches}) {
-  const pending=[], calls=[], overlays=[], clicks={}, ids=new Set(), texts=[];
+  const commands=[],pending=[], calls=[], overlays=[], clicks={}, ids=new Set(), texts=[];
   const elem = () => new Proxy({}, {get:(state,k)=>function(...args){
     if (k==="id") { state.id=args[0]; ids.add(state.id); }
     if (k==="child" && typeof args[0]==="string") texts.push(args[0]);
@@ -23,20 +23,21 @@ async function mount(props={modelsOnly:true}, data={agents,status:switches}) {
   const InputState={new(){let text="";return{value:()=>text,set_value:v=>text=v,on(){}};}};
   const panel = vm.runInNewContext(src.replace(/^import .*$/gm,"").replace("export default class","new class"), {
     View:class{},v_flex:elem,h_flex:elem,div:elem,InputState,Input:{new:elem},
-    shared:()=>null,setShared:()=>{},notify:()=>{},home:()=>"/mock",props:()=>props,
+    shared:()=>null,setShared:(k,v)=>commands.push([k,v]),run:(...a)=>commands.push(a),notify:()=>{},home:()=>"/mock",props:()=>props,
     openOverlay:o=>overlays.push(o),closeOverlay:()=>{},
     exec:async (cmd,args)=>{
       calls.push({cmd,args:[...args]});
-      assert(["agents","status","history","projects","recycle"].includes(args[0]));
+      assert(["agents","status","history","projects","recycle","resume-codex"].includes(args[0]));
       return {code:0,stdout:JSON.stringify(data[args[0]] || {rows:[]})};
     }
   });
   panel.init(null,cx);
+  cx.timer={after(){}};
   await Promise.all(pending);
   await new Promise(resolve=>setImmediate(resolve));
   const render=()=>{ids.clear();texts.length=0;panel.render();};
   render();
-  return {panel,calls,ids,texts,overlays,click:async id=>{
+  return {panel,commands,calls,ids,texts,overlays,click:async id=>{
     assert(ids.has(id),id);
     await clicks[id](null,cx);
     await new Promise(resolve=>setImmediate(resolve));
@@ -99,4 +100,29 @@ test("管家在原视图切换并按项目钻取，不叠加弹窗",async()=>{
  await h.click("center-projects");
  assert.equal(h.overlays.length,0);
  assert.equal(h.panel.center,"projects");
+});
+
+test("归档详情和查找对话都能续聊，原目录缺失要再点只读续聊",async()=>{
+ const native={key:"c",identifier:"abc",source:"Codex归档",status:"归档",title:"示例"};
+ const saved={key:"s",agent:"claude",session:"def",state:"归档",status:"归档",source:"Claude"};
+ const data={history:{groups:[{key:"x",title:"项目",count:3}],rows:[native,saved,{...native,key:"busy",status:"使用中"}]},"resume-codex":{missing:true}};
+ const h=await mount({center:"history"},data);
+ await h.click("ah-g-x");
+ assert(!h.ids.has("ah-resume-busy"));
+ await h.click("ah-resume-s");
+ assert.equal(h.commands[0][1].session,"def");
+ assert.equal(h.commands[1][0],"hualun-agents.archive_resume");
+ await h.click("ah-resume-c");
+ assert.equal(h.commands.length,2);
+ assert(h.texts.includes("只读续聊"));
+ data["resume-codex"]={session:"abc",cwd:"/mock/safe",readonly:true};
+ await h.click("ah-resume-c");
+ assert.equal(h.commands[2][0],"tab.new");
+ assert.deepEqual([...h.commands[2][1].argv],["codex","--no-daemon","-C","/mock/safe","--sandbox","read-only","--ask-for-approval","never","resume","abc"]);
+ await h.click("ah-back");
+ await h.click("ah-find");
+ await h.click("center-groupx");
+ data["resume-codex"]={session:"abc",cwd:"/mock/project",readonly:false};
+ await h.click("center-resumec");
+ assert.deepEqual([...h.commands[3][1].argv],["codex","--no-daemon","-C","/mock/project","resume","abc"]);
 });

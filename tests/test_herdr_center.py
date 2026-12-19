@@ -49,6 +49,30 @@ class Center(unittest.TestCase):
             CalledProcessError=subprocess.CalledProcessError,
         )
 
+    def test_resume_codex(self):
+        sid=uid(42)
+        p=self.file(f".codex/archived_sessions/rollout-2026-12-01T01-02-03-{sid}.jsonl.zst")
+        key=self.g["fingerprint"](p,p.stat())
+        self.g["index_codex"]=lambda:{sid:(str(self.home/"gone"),0,0,1,None)}
+        req=["resume-codex",key,sid]
+        self.assertIn("error",self.main(["resume-codex","stale",sid,"original"]))
+        self.assertTrue(self.main(req+["original"])["missing"])
+        self.hc_error=True
+        self.assertIn("error",self.main(req+["readonly"]))
+        self.hc_error=False
+        def run(argv,**kw):
+            if "unarchive" in argv:
+                self.assertEqual(argv[1:],["--no-daemon","unarchive",sid])
+                p.rename(self.home/"resumed")
+                return subprocess.CompletedProcess(argv,0)
+            return self.run_command(argv,**kw)
+        self.g["subprocess"].run=run
+        result=self.main(req+["readonly"])
+        self.assertTrue(result["readonly"])
+        self.assertEqual(result["session"],sid)
+        self.assertTrue(Path(result["cwd"]).is_dir())
+        self.assertIn("error",self.main(req+["readonly"]))
+
     def run_command(self, argv, **kwargs):
         self.calls.append(argv)
         if argv==["/usr/bin/crontab","-l"]:

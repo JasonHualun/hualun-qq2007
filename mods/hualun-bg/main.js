@@ -476,6 +476,7 @@ export default class HualunBg extends View {
       .child(line().child(div().id("ah-title-"+r.key).flex_1().min_w(0).truncate().tooltip(r.title||r.identifier||"").child(r.title||r.identifier||"归档对话"))
         .child(small(r.source+" · "+size(r.size)))
         .child(div().font_bold().child(!r.advice?"未分析":r.advice==="建议保留"?"保留":"清理"))
+        .when(this.canResume(r),b=>b.child(link("resume-"+r.key,this.resumeMissing===r.key?"只读续聊":"接着聊",cx=>this.resumeChat(r,cx))))
         .when(!!r.guard && (r.manual||r.can),b=>b.child(link("pin-"+r.key,r.manual?"解除保护":"保护",cx=>
           this.loadCenter(cx,{},r.manual?"unprotect":"protect",[r.guard])))))
       .when(!!r.why,b=>b.child(small(r.why)));
@@ -1052,6 +1053,51 @@ export default class HualunBg extends View {
     return this.loadCenter(cx,{days:Number(raw)});
   }
 
+  canResume(r) {
+    return r.status==="归档" && !this.centerBusy && !this.centerError && !this.job && !this.jobStarting &&
+      !this.resuming && (r.state==="归档" || (!r.state && r.source==="Codex归档" && !!r.identifier));
+  }
+
+  resumeChat(r,cx) {
+    if(!this.canResume(r))return;
+    if(r.state==="归档"){
+      setShared("hualun.archiveResume",{agent:r.agent,session:r.session});
+      run("hualun-agents.archive_resume");
+      cx.timer.after(2500,()=>{if(this.center==="history")this.loadCenter(cx,{},null,null,true);});
+      return;
+    }
+    const readonly=this.resumeMissing===r.key;
+    this.resuming=r.key;
+    this.resumeMissing=null;
+    cx.notify();
+    cx.spawn(async ctx=>{
+      let opened=false,unarchived=false;
+      try {
+        const res=await exec(home()+"/.local/bin/herdr-center",
+          ["resume-codex",r.key,r.identifier,readonly?"readonly":"original"],{timeout:50000});
+        const d=JSON.parse(res.stdout);
+        if(d.missing){
+          this.resumeMissing=r.key;
+          return notify({title:"原目录不存在，可点「只读续聊」在独立空目录打开",level:"warning"});
+        }
+        if(res.code!==0 || d.error || d.session!==r.identifier || !d.cwd || d.readonly!==readonly)
+          return notify({title:d.error||"无法核实归档，请刷新重试",level:"warning"});
+        unarchived=true;
+        const argv=["codex","--no-daemon","-C",d.cwd];
+        if(readonly)argv.push("--sandbox","read-only","--ask-for-approval","never");
+        argv.push("resume",d.session);
+        run("tab.new",{folder:d.cwd,argv,name:r.title||"Codex"});
+        opened=true;
+      } catch {
+        notify({title:unarchived?"已解除归档，打开失败，请在 Codex 历史中继续":"续聊状态未确认，请刷新检查",level:"warning"});
+      } finally {
+        this.resuming=null;
+        ctx.notify();
+        if((opened||unarchived) && this.center==="history")this.loadCenter(ctx,{},null,null,true);
+      }
+    });
+  }
+
   renderCenter(pal) {
     if(this.center==="history" && this.query.view==="value")return this.renderArchive(pal);
     const mode=this.center, hist=mode==="history", project=mode==="projects", recycle=mode==="recycle";
@@ -1272,9 +1318,7 @@ export default class HualunBg extends View {
           })
           .when(hist&&!this.centerError&&Boolean(r.guard),b=>b.child(chip("guard"+r.key,r.manual?"解除保护":"保护",cx=>
             this.loadCenter(cx,{page:q.page},r.manual?"unprotect":"protect",[r.guard]),r.manual)))
-          .when(hist&&r.state==="归档"&&r.status==="归档"&&!this.centerBusy&&!this.centerError,b=>b.child(chip("resume"+r.key,"接着聊",cx=>{
-            setShared("hualun.archiveResume",{agent:r.agent,session:r.session});run("hualun-agents.archive_resume");cx.timer.after(2500,()=>{if(this.center==="history")this.loadCenter(cx,{},null,null,true);});
-          })))
+          .when(hist&&this.canResume(r),b=>b.child(chip("resume"+r.key,this.resumeMissing===r.key?"只读续聊":"接着聊",cx=>this.resumeChat(r,cx))))
           .when(!project&&!this.centerError&&selectable(r),b=>b.child(chip(r.key,this.selected.has(r.key)?"已选":"选择",cx=>toggle(r,cx),this.selected.has(r.key)))))
         .child(muted(meta))
         .when(hist && !!r.advice,b=>b.child(div().text_size(11.5).text_color(pal.text).child(r.advice+" · "+r.why+"（"+r.via+"）")))

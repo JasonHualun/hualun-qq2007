@@ -439,33 +439,66 @@ export default class Chat extends View {
     return this.addr;
   }
 
-  // 上下文占比（给底部额度栏 hualun-quota 显示）：Claude Code 每次刷新状态栏，herdr-statusline 会把数据写进
-  // <数据文件夹>/sessions/<会话号>.json，这里按对话的会话号去读，10 秒读一次。
-  // 先按对话程序的进程号读 ctx/pid-<进程号>.json（herdr-statusline 写的，Gemini 也有）；没有再按会话号读：
-  // 会话号先看终端标签 revive.session（herdr-session-label 或 Revive 插件贴的），没有就按前台进程号查 ~/.claude/sessions/<进程号>.json。
-  ctxOf(addr, cx) {
-    const k = addr && terminals().find((t) => t.address === addr);
-    if (!k) return null;
-    const pid = k.foreground?.pid ?? k.pid;
-    const key = `${k.labels?.["revive.session"] ?? ""}|${pid}`;
-    const c = (this.ctxCache ??= new Map()).get(key);
-    if (!c || Date.now() - c.at > 10000) {
-      this.ctxCache.set(key, { at: Date.now(), pct: c?.pct ?? null });
-      (async () => {
-        // 界面给的终端信息里没有进程号（Gemini、DeepSeek 靠进程号找上下文文件），拿不到就问一次 hc get
-        const fp = pid || await exec("hc", ["get", addr, "--json"]).then((r) => JSON.parse(r.stdout)?.foreground?.pid).catch(() => null);
-        let sid = k.labels?.["revive.session"];
-        if (!sid && fp) sid = await readTextFile(`${home()}/.claude/sessions/${fp}.json`).then((x) => JSON.parse(x)?.sessionId).catch(() => null);
-        let pct = fp ? await dread(`ctx/pid-${fp}.json`)
-          .then((x) => { const v = JSON.parse(x)?.pct; return typeof v === "number" ? Math.round(v) : null; }).catch(() => null) : null;
-        if (pct == null && sid && /^[A-Za-z0-9-]+$/.test(sid)) {
-          pct = await dread(`sessions/${sid}.json`)
-            .then((x) => { const v = JSON.parse(x)?.context_window?.used_percentage; return typeof v === "number" ? Math.round(v) : null; }).catch(() => null);
-        }
-        if (pct !== c?.pct) { this.ctxCache.set(key, { at: Date.now(), pct }); cx.notify(); }
-      })();
+  // 终端可以反复启动不同的 CLI。以当前前台进程的出生时间核对秒级状态栏记录。
+  async contextStart(pid) {
+    if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+    if (isWin()) {
+      const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command",
+        "([DateTimeOffset](Get-Process -Id " + pid + " -ErrorAction Stop).StartTime).ToUnixTimeSeconds()"], {timeout:3000});
+      const seconds = Number(r.stdout);
+      return r.code === 0 && seconds > 0 ? seconds : null;
     }
-    return c?.pct ?? this.codexCtx?.get(addr) ?? this.piCtx?.get(addr) ?? null;
+    const r = await exec("/usr/bin/env", ["LC_ALL=C", "TZ=UTC", "/bin/ps", "-o", "lstart=", "-p", String(pid)], {timeout:3000});
+    if (r.code !== 0) return null;
+    const parts = r.stdout.trim().split(/\s+/);
+    const month = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ").indexOf(parts[1]);
+    if (parts.length !== 5 || month < 0 || !/^\d\d:\d\d:\d\d$/.test(parts[3])) return null;
+    const ms = Date.UTC(Number(parts[4]), month, Number(parts[2]), ...parts[3].split(":").map(Number));
+    return Number.isFinite(ms) ? ms / 1000 : null;
+  }
+
+  async statusContext(src) {
+    const {pid, created, provider, sid} = src;
+    const started = await this.contextStart(pid);
+    if (!started) return null;
+    const since = Math.max(started, Math.floor((created || 0) / 1000));
+    const fresh = at => Number.isFinite(at) && at >= since && at <= Date.now() / 1000;
+    const percent = n => Number.isFinite(n) && n >= 0 && n <= 100 ? Math.round(n) : null;
+    if (provider === "agy" || provider === "ds") {
+      try {
+        const row = JSON.parse(await dread(`ctx/pid-${pid}.json`));
+        const pct = fresh(row.at) ? percent(row.pct) : null;
+        if (pct != null || provider === "agy") return pct;
+      } catch { if (provider === "agy") return null; }
+    }
+    if (!sid || !/^[A-Za-z0-9-]+$/.test(sid)) return null;
+    const row = JSON.parse(await dread(`sessions/${sid}.json`));
+    if (row.session_id !== sid || !fresh(row.updated)) return null;
+    return percent(row.context_window?.used_percentage);
+  }
+
+  ctxOf(addr, cx) {
+    const k = addr && terminals().find(t => t.address === addr);
+    const src = this.ctxSource;
+    if (!k || !src || src.addr !== addr ||
+        (k.created_ms && src.created && k.created_ms !== src.created) ||
+        (k.foreground?.pid && src.pid && Number(k.foreground.pid) !== src.pid)) return null;
+    if (src.direct) return Number.isFinite(src.pct) ? src.pct : null;
+    const {pid, created, sid, provider} = src;
+    if (!["claude","agy","ds"].includes(provider)) return null;
+    const key = JSON.stringify([addr, provider, created, pid, sid]);
+    const cache = (this.ctxCache ??= new Map());
+    const c = cache.get(key);
+    if (!c || Date.now() - c.at > 10000) {
+      const entry = {at:Date.now(), pct:c?.pct ?? null};
+      cache.set(key, entry);
+      this.statusContext(src).catch(() => null).then(pct => {
+        if (cache.get(key) !== entry || pct === entry.pct) return;
+        entry.pct = pct;
+        cx.notify();
+      });
+    }
+    return c?.pct ?? null;
   }
 
   saveDraft(addr = this.draftAddr || this.addr) {
@@ -557,6 +590,7 @@ export default class Chat extends View {
       this.isCodex = Boolean(hit?.isCodex);
       this.codexTarget = null;
       this.codexUsage = null;
+      this.ctxSource = null;
       this.openProgress = new Set();
       if (hit) {
         this.stamp = hit.stamp;
@@ -597,6 +631,7 @@ export default class Chat extends View {
         this.working = busyOf(g) || noOscState(addr) === "working";
         this.asleep = asleepOf(g);
         this.bgNote = bgOnly(g) ? `这一轮已经停下等你了，后台还挂着 ${bgCount(g)} 个任务（计时、渲染之类），消息可以直接发；想看它在跑什么，点右下「聊天记录 / 终端」。` : "";
+        let contextSession = "";
         const isAgy = providerOf(g) === "agy";
         const isCodex = providerOf(g) === "codex";
         const isPi = isPiOf(app, g);
@@ -678,6 +713,7 @@ export default class Chat extends View {
         } else {
           const label = g.labels?.["revive.session"];
           const sid = label || await claudeSessionForPid(g);
+          contextSession = sid;
           if (myReq !== this.reqId) return;
           if (!sid && !isWin() && (isOllamaOf(app, g) || (g.status?.app && !asleepOf(g)))) {
             const fallback = await readTranscript(script, "terminal-panel", addr);
@@ -697,7 +733,7 @@ export default class Chat extends View {
           if (label && r.code === 0 && JSON.parse(r.stdout || "{}").stamp === "") {
             const live = await claudeSessionForPid(g);
             if (myReq !== this.reqId) return;
-            if (live && live !== label) r = await readClaude(live);
+            if (live && live !== label) { contextSession = live; r = await readClaude(live); }
           }
           // 复制老记录开的对话（--resume 老会话 --fork-session）：发第一句之前新记录文件还没写出来，先显示老的那份
           const argv = g.argv ?? [];
@@ -730,16 +766,16 @@ export default class Chat extends View {
         if (isCodex && g.foreground?.pid && !data.noread) {
           this.syncCodexQuestion(addr, g.foreground.pid, nextTitle, data);
         }
-        if (isCodex && typeof data.ctx !== "number") this.codexCtx?.delete(addr);
+        this.ctxSource = {addr, provider:providerOf(g), created:g.created_ms, pid:Number(g.foreground?.pid || g.pid),
+          sid:contextSession, direct:isCodex || isPi || isCodebuddy, pct:data.ctx};
         this.activity = data.activity || "思考回复";
-        // Codex 没有状态栏钩子，上下文占比由 talk.py 从它的会话记录里算出来
-        if (typeof data.ctx === "number") (this.codexCtx ??= new Map()).set(addr, data.ctx);
         // Pi 不写上下文文件，但底部状态栏自己显示「2.1%/1.0M」：读屏幕最后几行取这个数
         if (isPi) {
           try {
             const tail = String((await exec("hc", ["read", addr])).stdout || "").split("\n").slice(-6).join("\n");
             const mm = /(\d+(?:\.\d+)?)%\/\d+(?:\.\d+)?[kKmM]\b/.exec(tail);
-            if (mm) (this.piCtx ??= new Map()).set(addr, Math.round(Number(mm[1])));
+            if (myReq !== this.reqId) return;
+            if (mm) this.ctxSource.pct = Math.round(Number(mm[1]));
           } catch {}
         }
         this.agentLabel = nextLabel;
@@ -789,6 +825,7 @@ export default class Chat extends View {
       this.groupGrokSnapshots = new Map(hit?.grokSnapshots || []);
       this.shown = key;
       this.codexUsage = null;
+      this.ctxSource = null;
       this.setTaskPanel(key, null);
       this.title = grp.name || "QQ 群聊";
       this.agentLabel = `${grp.members?.length ?? 0} 人群聊`;
@@ -873,7 +910,7 @@ export default class Chat extends View {
               cbHint: isCodebuddy && g.labels?.["qq.agent"] === "codebuddy" ? g.labels["qq.session"] : "",
               pid: String(g.foreground?.pid ?? g.pid ?? ""),
               cwd: String(g.foreground?.cwd ?? g.cwd ?? ""),
-              created_ms: g.created_ms ?? 0,
+              created_ms: g.created_ms ?? 0, provider:providerOf(g),
             });
           } catch { failedMembers.push(m.name || m.addr); }
         }
@@ -958,12 +995,13 @@ export default class Chat extends View {
           return (memberOrder.get(a.memberAddr) ?? 1e6) - (memberOrder.get(b.memberAddr) ?? 1e6);
         });
         this.setTaskPanel(key, data.hostPlan, enriched.some((m) => m.isParent && m.blocked));
-        const host = enriched.find((m) => m.isParent && m.isCodex);
+        const parent = enriched.find(m => m.isParent);
+        this.ctxSource = parent ? {addr:grp.parent, provider:parent.provider, created:parent.created_ms,
+          pid:Number(parent.pid), sid:parent.sid, direct:parent.isCodex, pct:data.hostCodex?.ctx} : null;
+        const host = parent?.isCodex ? parent : null;
         if (host) {
           const usage = data.hostCodex;
           this.codexUsage = { addr: grp.parent, windows: usage?.windows ?? [] };
-          if (typeof usage?.ctx === "number") (this.codexCtx ??= new Map()).set(grp.parent, usage.ctx);
-          else this.codexCtx?.delete(grp.parent);
           if (usage && Number(host.pid)) this.syncCodexQuestion(grp.parent, Number(host.pid), host.name, usage);
         }
         const displayedIds = new Set(msgs.map(m => m.id).filter(Boolean));

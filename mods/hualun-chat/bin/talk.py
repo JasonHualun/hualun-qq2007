@@ -1207,7 +1207,7 @@ def run_codex(pid, cwd, created_ms=0, sid="", *, exact_file=None, card_only=Fals
             msgs.append(ai)
     # 新显示规则也要刷新已打开的旧对话，即使记录文件的修改时间未变。
     side = codex_side_pair(records)
-    return {"stamp": "codex-v2:" + str(os.path.getmtime(f)), "msgs": attach_media(msgs), "activity": tool_label(last_tool),
+    return {"stamp": f"codex-v2:{os.path.getmtime(f)}:{len(raw)}", "msgs": attach_media(msgs), "activity": tool_label(last_tool),
             "ctx": ctx, "windows": windows, "model": model, "question": question,
             "predictionSource": prediction_source if model and not question else None,
             "predictionFinishedAt": prediction_finished if prediction_source else None,

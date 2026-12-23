@@ -2960,7 +2960,11 @@ export default class Agents extends View {
           if (menuKind === "agy-quota" && !proof) throw Error("额度菜单已变化");
           const stableItems = its.map(x => ({...x, label:String(x.label).replace(CHECK_RE, "[ ] ")}));
           const token = identity ? JSON.stringify([a.address, menuKind || "", detail, stableItems, proof, identity]) : "";
-          next = { addr: a.address, token, items: its, cur: cur || 1, summary, detail, ...(explanation ? { explanation } : {}), ...(ask ? { claudeAsk: true } : {}), ...(menuKind ? { kind: menuKind, proof } : {}), rec: multi ? 0 : rec, since, deadline: since + AUTO_PICK_MS, multi };
+          if (token && shared("hualun.dismissedCardTokens")?.[a.address] === token) {
+            next = null;
+          } else {
+            next = { addr: a.address, token, items: its, cur: cur || 1, summary, detail, ...(explanation ? { explanation } : {}), ...(ask ? { claudeAsk: true } : {}), ...(menuKind ? { kind: menuKind, proof } : {}), rec: multi ? 0 : rec, since, deadline: since + AUTO_PICK_MS, multi };
+          }
         }
       } catch {}
       this.choiceBusy = false;
@@ -3182,7 +3186,8 @@ export default class Agents extends View {
         const st = String(g.status?.state ?? g.status ?? "").toLowerCase();
         if (!providerOf(g)) return notify({ title: "无法核验前台身份，请到终端查看；本次没有按键", level: "warning" });
         const isNoOsc = ["codebuddy", "doubao"].includes(cliKindOf(g.argv) || g.labels?.["qq.agent"]);
-        if (st !== "blocked" && !isNoOsc) return notify({ title: "它已经不在等你拍板了，这次没按键" });
+        // error 状态下弹出的菜单（如 Codex 限额切换模型弹窗）也允许在核验屏幕选项一致后按键。
+        if (st !== "blocked" && st !== "error" && !isNoOsc) return notify({ title: "它已经不在等你拍板了，这次没按键" });
         const r = await exec("hc", ["read", c.addr], { timeout: 5000 });
         const lines = (r.stdout ?? "").split("\n").slice(-50);
         const now = parseMenu(lines);
@@ -5113,6 +5118,38 @@ export default class Agents extends View {
         this.pollState = new Map();
         setShared("hualun.noOscStatus", {});
       }
+      // Antigravity (Gemini) 仅后台挂着定时器/任务时 Herdr 仍报 working；每 3 秒轻扫底栏，
+      // 已停在空输入框和 ? for shortcuts（无 esc to cancel）的在侧栏按 idle 显示，不再一直转圈。
+      const _agyWorking = list.filter((a) => a.status === "working" && /antigravity|agy|gemini/i.test(`${a.app || ""} ${a.program?.key || ""} ${a.program?.name || ""}`)).map((a) => a.address);
+      if (_agyWorking.length && !this.pollAgyBgBusy && Date.now() - (this.pollAgyBgAt ?? 0) > 3000) {
+        this.pollAgyBgBusy = true;
+        this.pollAgyBgAt = Date.now();
+        cx.spawn(async (cx) => {
+          const prev = this.agyBgIdle ?? new Set();
+          const next = new Set();
+          for (const addr of _agyWorking) {
+            try {
+              const r = await exec("hc", ["read", addr], { timeout: 4000 });
+              const lines = String(r.stdout ?? "").split("\n").map((s) => s.trimEnd()).filter((s) => s.trim() && !s.startsWith("[hc]"));
+              const tail = lines.slice(-10).join("\n");
+              if (/\?\s*for shortcuts/i.test(tail) && /(?:^|\n)\s*>(?:\s|$)/.test(tail) && !/esc to cancel|esc to interrupt/i.test(tail)) {
+                next.add(addr);
+              }
+            } catch {
+              if (prev.has(addr)) next.add(addr);
+            }
+          }
+          const changed = prev.size !== next.size || [...next].some((x) => !prev.has(x));
+          this.agyBgIdle = next;
+          this.pollAgyBgBusy = false;
+          if (changed) cx.notify();
+        });
+      } else if (!_agyWorking.length && this.agyBgIdle?.size) {
+        this.agyBgIdle = new Set();
+      }
+      if (this.agyBgIdle?.size) {
+        list = list.map((a) => (a.status === "working" && this.agyBgIdle.has(a.address) ? { ...a, status: "idle" } : a));
+      }
     }
     this.alert(this.alertList(list));
     const now = Date.now();
@@ -5190,6 +5227,10 @@ export default class Agents extends View {
     const q = cards.find((card) => card.id === this.activeCodexId)
       ?? cards.find((card) => viewingAddrs().has(card.addr)) ?? cards[0];
     if (q) this.activeCodexId = q.id;
+    if (this.choice && !this.choice.codex && this.choice.token && shared("hualun.dismissedCardTokens")?.[this.choice.addr] === this.choice.token) {
+      this.noMenuAt.set(this.choice.addr, Date.now());
+      this.choice = null;
+    }
     const holding = this.choice && !this.choice.codex ? blockedCands.find((a) => a.address === this.choice.addr) : null;
     const liveMenu = this.choice && !this.choice.codex && all.some((k) => k.address === this.choice.addr && k.state === "live")
       ? { address: this.choice.addr, status: "blocked", name: this.choice.name } : null;

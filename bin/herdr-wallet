@@ -214,18 +214,48 @@ def detect_claude_account_fp() -> str:
     return "claude:default"
 
 
-def detect_gemini_account_fp(weekly_reset_iso: str = "") -> str:
-    """Return anonymized short fingerprint for currently logged-in Gemini (agy) account."""
+def _find_agy_bin() -> str | None:
+    return shutil.which("agy") or next(
+        (p for p in (str(HOME / ".local" / "bin" / "agy"), "/opt/homebrew/bin/agy", "/usr/local/bin/agy") if os.access(p, os.X_OK)),
+        None,
+    )
+
+
+def _detect_gemini_email() -> str:
+    """Return lowercase email of currently signed-in Gemini (agy) account (in-memory only, never stored)."""
+    email_re = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+    agy = _find_agy_bin()
+    if agy:
+        try:
+            r = subprocess.run([agy, "login", "--status"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                m = email_re.search((r.stdout or "") + "\n" + (r.stderr or ""))
+                if m:
+                    return m.group(0).lower()
+        except Exception:
+            pass
     for cand in (HOME / ".gemini" / "antigravity-cli" / "auth.json", HOME / ".gemini" / "antigravity-cli" / "settings.json"):
         if cand.exists():
             try:
                 txt = cand.read_text(encoding="utf-8", errors="ignore")
-                m = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", txt)
+                m = email_re.search(txt)
                 if m:
-                    return "gemini:" + hashlib.sha1(m.group(0).lower().encode("utf-8")).hexdigest()[:8]
+                    return m.group(0).lower()
             except Exception:
                 pass
-    # Fallback: weekly reset day-of-week + hour is stable per account window
+    cli_log = HOME / ".gemini" / "antigravity-cli" / "cli.log"
+    if cli_log.exists():
+        try:
+            txt = cli_log.read_text(encoding="utf-8", errors="ignore")
+            matches = re.findall(r"(?:applyAuthResult:\s*email=|authenticated successfully as\s+)([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", txt)
+            if matches:
+                return matches[-1].lower()
+        except Exception:
+            pass
+    return ""
+
+
+def _legacy_gemini_fp(weekly_reset_iso: str = "") -> str:
     if weekly_reset_iso and not weekly_reset_iso.startswith("1970"):
         ts = parse_iso_ts(weekly_reset_iso)
         if ts:
@@ -233,6 +263,14 @@ def detect_gemini_account_fp(weekly_reset_iso: str = "") -> str:
             bucket = f"{dt.weekday()}-{dt.hour}"
             return "gemini:w" + hashlib.sha1(bucket.encode("utf-8")).hexdigest()[:6]
     return "gemini:default"
+
+
+def detect_gemini_account_fp(weekly_reset_iso: str = "", email: str | None = None) -> str:
+    """Return anonymized short fingerprint for currently logged-in Gemini (agy) account."""
+    em = _detect_gemini_email() if email is None else email.strip().lower()
+    if em:
+        return "gemini:" + hashlib.sha1(em.encode("utf-8")).hexdigest()[:8]
+    return _legacy_gemini_fp(weekly_reset_iso)
 
 
 def refresh_gemini_quota():
@@ -298,7 +336,24 @@ def sync_live_quotas(data_dir: Path, ledger: dict):
             w5 = wins.get("5小时") or {}
             w7 = wins.get("本周") or {}
             if w5 or w7:
-                aid = detect_gemini_account_fp(str(w7.get("resets_at") or ""))
+                weekly_iso = str(w7.get("resets_at") or "")
+                em = _detect_gemini_email()
+                aid = detect_gemini_account_fp(weekly_iso, email=em)
+                # 首次升级为真实邮箱指纹时，优先认领之前按重置时间生成的旧记录（保留原备注与到期日）
+                if em and aid not in by_id and aid not in detached:
+                    local_part = em.split("@", 1)[0].strip().lower()
+                    legacy_id = _legacy_gemini_fp(weekly_iso)
+                    is_legacy = lambda k: k == "gemini:default" or k.startswith("gemini:w")
+                    cand_id = next(
+                        (k for k, v in by_id.items() if v.get("provider") == "gemini" and is_legacy(k) and str(v.get("label") or "").strip().lower() == local_part),
+                        None,
+                    )
+                    if not cand_id and legacy_id in by_id and by_id[legacy_id].get("provider") == "gemini" and is_legacy(legacy_id):
+                        cand_id = legacy_id
+                    if cand_id:
+                        migrated = by_id.pop(cand_id)
+                        migrated["id"] = aid
+                        by_id[aid] = migrated
                 rec = live_account(aid, "gemini", "Gemini")
                 if rec is not None:
                     rec["active"] = True

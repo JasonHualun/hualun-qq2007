@@ -390,17 +390,23 @@ export default class Decide extends View {
         .tooltip("临时瞄一眼原始终端")
         .on_click(() => run("terminal.peek", { terminal: c.addr }))
         .child("终端"))
-      .when(!!c.codex && !c.busy, el => el.child(div().id("dc-dismiss").relative().flex_none().size(20)
+      .when(!c.busy, el => el.child(div().id("dc-dismiss").relative().flex_none().size(20)
         .flex().items_center().justify_center().rounded(4).cursor_pointer().text_color(qq ? skc("#14365a") : t.foreground)
-        .hover(s=>s.bg("#ffdddd")).tooltip("关闭这道拍板，不提交答案")
+        .hover(s=>s.bg("#ffdddd")).tooltip(c.codex ? "关闭这道拍板，不提交答案" : "暂时收起这张拍板卡（不按键，换新问题会再弹）")
         .on_click((_,cx)=>{
           const active=shared("hualun.choice");
-          if (active?.busy || active?.addr!==c.addr || active?.codex?.id!==c.codex.id || active.codex.pid!==c.codex.pid) return;
-          setShared("hualun.dismissedQuestions",{...shared("hualun.dismissedQuestions"),[c.addr]:c.codex.id});
-          const cards={...shared("hualun.codexQuestions")};
-          if(cards[c.addr]?.id===c.codex.id) delete cards[c.addr];
-          setShared("hualun.codexQuestions",cards);
-          setShared("hualun.choice",null);
+          if (active?.busy || active?.addr!==c.addr) return;
+          if (c.codex) {
+            if (active?.codex?.id!==c.codex.id || active.codex.pid!==c.codex.pid) return;
+            setShared("hualun.dismissedQuestions",{...shared("hualun.dismissedQuestions"),[c.addr]:c.codex.id});
+            const cards={...shared("hualun.codexQuestions")};
+            if(cards[c.addr]?.id===c.codex.id) delete cards[c.addr];
+            setShared("hualun.codexQuestions",cards);
+            setShared("hualun.choice",null);
+          } else {
+            if (c.token) setShared("hualun.dismissedCardTokens",{...shared("hualun.dismissedCardTokens"),[c.addr]:c.token});
+            setShared("hualun.choice",null);
+          }
           cx.notify();
         }).child("×")));
     const ctxBox = showCtx ? div().id("dc-ctx").relative().w_full().h(ctxH).px(10).py(7).rounded(4).border_1()

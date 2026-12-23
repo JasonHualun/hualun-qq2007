@@ -139,16 +139,38 @@ function currentChatTerm(g) {
 }
 // Gemini (agy) 写完 Artifact 后屏幕角落留着「1 artifact · /artifact to review」，
 // herdr-core 会误报 blocked (Approve plan)，其实底部已经是空闲的「>」输入框 +「? for shortcuts」，直接放行并带 --force。
+// Antigravity(agy) 这一轮已结束、停在空输入框，但后台还挂着定时器/任务（2 task(s) · /tasks）或状态未刷新时，
+// Herdr 仍报 state=working（且 status.msg 为空）。轻扫屏幕尾部区分「真在干活（esc to cancel）」和「已停下（? for shortcuts）」。
+async function agyBgOrIdle(addr, g) {
+  if (!addr || !busyOf(g) || !isAgyOf(g)) return null;
+  try {
+    const rd = await exec("hc", ["read", addr]);
+    if (rd.code !== 0) return null;
+    const lines = String(rd.stdout || "").split("\n").map((s) => s.trimEnd()).filter((s) => s.trim() && !s.startsWith("[hc]"));
+    const tail = lines.slice(-10).join("\n");
+    const hasPrompt = /(?:^|\n)\s*>(?:\s|$)/.test(tail);
+    const hasAgyFooter = /\?\s*for shortcuts/i.test(tail)
+      || /(?:auto|plan|accept[- ]edits)\s*·\s*Gemini/i.test(tail)
+      || /Interrupted\s*·\s*What should Antigravity CLI do instead/i.test(tail);
+    const hasActiveBar = /esc to cancel|esc to interrupt/i.test(tail);
+    if (!hasPrompt || !hasAgyFooter || hasActiveBar) return null;
+    const m = /(\d+)\s+task\(s\)\s*·\s*\/tasks/i.exec(tail);
+    return { idle: true, bgCount: m ? Number(m[1]) : 0 };
+  } catch { return null; }
+}
 async function isFalseAgyBlocked(addr, g) {
   if (!addr || stateOf(g) !== "blocked" || retryable(g) || !isAgyOf(g)) return false;
   try {
     const rd = await exec("hc", ["read", addr]);
     if (rd.code !== 0) return false;
     const lines = String(rd.stdout || "").split("\n").map((s) => s.trimEnd()).filter((s) => s.trim() && !s.startsWith("[hc]"));
-    const tail = lines.slice(-8).join("\n");
-    const hasIdlePrompt = /\?\s*for shortcuts/i.test(tail) && /(?:^|\n)\s*>(?:\s|$)/.test(tail);
+    const tail = lines.slice(-10).join("\n");
+    const hasPrompt = /(?:^|\n)\s*>(?:\s|$)/.test(tail);
+    const hasAgyFooter = /\?\s*for shortcuts/i.test(tail)
+      || /(?:auto|plan|accept[- ]edits)\s*·\s*Gemini/i.test(tail)
+      || /Interrupted\s*·\s*What should Antigravity CLI do instead/i.test(tail);
     const hasRealDialog = /enter to select|esc to cancel|to navigate|allow once|yes,\s*allow|deny|question\s+\d+\/\d+/i.test(tail);
-    return hasIdlePrompt && !hasRealDialog;
+    return hasPrompt && hasAgyFooter && !hasRealDialog;
   } catch { return false; }
 }
 const forceIfRetry = async (addr) => {
@@ -425,9 +447,10 @@ export default class Chat extends View {
         item.status = "failed";
         item.error = "重新加载后未确认送达，请先核对聊天记录";
       }
-      const list = this.pendingByAddr.get(item.addr) ?? [];
+      const key = item.queueKey || item.addr;
+      const list = this.pendingByAddr.get(key) ?? [];
       list.push(item);
-      this.pendingByAddr.set(item.addr, list);
+      this.pendingByAddr.set(key, list);
       this.pendingSeq = Math.max(this.pendingSeq, item.id);
     }
     this.codexSide = new Set();
@@ -741,9 +764,13 @@ export default class Chat extends View {
           await this.detectTrust(cx, addr, g);
           if (myReq !== this.reqId) return;
         }
-        this.working = busyOf(g) || noOscState(addr) === "working";
+        const agyIdle = await agyBgOrIdle(addr, g);
+        if (myReq !== this.reqId) return;
+        const isBg = bgOnly(g) || Boolean(agyIdle?.bgCount);
+        const bgN = bgOnly(g) ? bgCount(g) : (agyIdle?.bgCount || 0);
+        this.working = (busyOf(g) && !agyIdle?.idle) || noOscState(addr) === "working";
         this.asleep = asleepOf(g);
-        this.bgNote = bgOnly(g) ? `这一轮已经停下等你了，后台还挂着 ${bgCount(g)} 个任务（计时、渲染之类），消息可以直接发；想看它在跑什么，点右下「聊天记录 / 终端」。` : "";
+        this.bgNote = isBg ? `这一轮已经停下等你了，后台还挂着 ${bgN} 个任务（计时、渲染之类），消息可以直接发；想看它在跑什么，点右下「聊天记录 / 终端」。` : "";
         let contextSession = "";
         const isAgy = providerOf(g) === "agy";
         const isCodex = providerOf(g) === "codex";
@@ -881,11 +908,12 @@ export default class Chat extends View {
         const reconciled = this.reconcilePending(addr, msgs);
         const unchanged = !force && !switched && !reconciled && stamp === this.stamp && addr === this.shown;
         if (!unchanged) {
-          // Gemini 可续写末条回复，最近 30 轮滑动时条数也可能不变。
+          // 最近 30 轮滑动、或末条回复原地续写/从过程更新为正文时，消息条数不变但内容已增长。
           const tail = msgs[msgs.length - 1];
           const prevTail = this.msgs[this.msgs.length - 1];
           const grew = msgs.length !== this.msgs.length || switched || reconciled ||
-            (isAgy && tail && (tail.text !== prevTail?.text || tail.ts !== prevTail?.ts || tail.who !== prevTail?.who));
+            Boolean(tail && (tail.text !== prevTail?.text || tail.progress !== prevTail?.progress ||
+              tail.tools !== prevTail?.tools || tail.ts !== prevTail?.ts || tail.who !== prevTail?.who));
           const stick = switched || this.isNearBottom();
           this.stamp = stamp; this.shown = addr; this.msgs = msgs;
           this.note = data.noread
@@ -1040,7 +1068,11 @@ export default class Chat extends View {
         const reconciled = incomplete ? false : this.reconcilePending(key, msgs);
         if (data.unavailable?.length) this.note = `部分成员记录暂不可用：${data.unavailable.join("、")}`;
         if (!force && !switched && !reconciled && stamp === this.stamp && key === this.shown) return;
-        const grew = msgs.length !== this.msgs.length || switched || reconciled;
+        const tail = msgs[msgs.length - 1];
+        const prevTail = this.msgs[this.msgs.length - 1];
+        const grew = msgs.length !== this.msgs.length || switched || reconciled ||
+          Boolean(tail && (tail.text !== prevTail?.text || tail.progress !== prevTail?.progress ||
+            tail.tools !== prevTail?.tools || tail.ts !== prevTail?.ts || tail.who !== prevTail?.who));
         const stick = switched || this.isNearBottom();
         this.stamp = stamp; this.shown = key; this.msgs = msgs; this.note = data.unavailable?.length ? `部分成员记录暂不可用：${data.unavailable.join("、")}` : msgs.length ? "" : "群里还没人发言，发一句开场吧~";
         this.publishFiles(key, msgs);
@@ -1457,7 +1489,6 @@ export default class Chat extends View {
     const rows = [];
     for (const list of this.pendingByAddr.values()) {
       for (const item of list) {
-        if (!codexItem(item)) continue;
         const { errRaw, ...row } = item;
         rows.push(row);
       }
@@ -1653,7 +1684,7 @@ export default class Chat extends View {
         item.error = error;
       } else if (wake.agent === "codex" && !item.codexPid) item.codexPid = pid;
     }
-    if (wake.agent === "codex") this.saveCodexOutbox();
+    this.saveCodexOutbox();
     cx.notify();
     return true;
   }
@@ -1774,7 +1805,8 @@ export default class Chat extends View {
           if (this.expireStaleQueued(key, g)) cx.notify();
           // 睡着了 / 正等拍板时不自动发，继续排着
           const bgSt = stateOf(g) || noOscState(key);
-          if (!busyOf(g) && bgSt !== "working" && !asleepOf(g) && (bgSt !== "blocked" || retryable(g) || await isFalseAgyBlocked(key, g))) this.flushWaiting(cx, key);
+          const bgBusy = (busyOf(g) && !(await agyBgOrIdle(key, g))?.idle) || bgSt === "working" && !bgOnly(g) && !isAgyOf(g);
+          if (!bgBusy && !asleepOf(g) && (bgSt !== "blocked" || retryable(g) || await isFalseAgyBlocked(key, g))) this.flushWaiting(cx, key);
         } catch {}
       });
     }
@@ -1825,7 +1857,7 @@ export default class Chat extends View {
     item.cardWait = false;
     item.targetWait = false;
     item.trustDenied = false;
-    if (codexItem(item)) this.saveCodexOutbox();
+    this.saveCodexOutbox();
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -1846,7 +1878,7 @@ export default class Chat extends View {
               if (item.attempt !== attempt) return;
               item.status = "waiting";
               item.isCodexTarget = wakeOf(item.addr)?.agent === "codex";
-              if (codexItem(item)) this.saveCodexOutbox();
+              this.saveCodexOutbox();
               cx.notify();
               return;
             }
@@ -1922,7 +1954,7 @@ export default class Chat extends View {
         if (item.status === "sending" || item.codexPid) {
           item.status = "queued";
           item.queuedAt = Date.now();
-          if (codexItem(item)) this.saveCodexOutbox();
+          this.saveCodexOutbox();
         }
         if (String(item.queueKey || "").startsWith("grp:") && item.queueKey !== `grp:${item.addr}`) {
           this.dropPending(cx, item.queueKey, item.id);
@@ -2007,7 +2039,7 @@ export default class Chat extends View {
             if (!still2 || still2.attempt !== attempt || still2.status === "failed") return;
             still2.status = "failed";
             still2.error = "未确认送达，请核对聊天记录后再重试";
-            if (codexItem(still2)) this.saveCodexOutbox();
+            this.saveCodexOutbox();
             cx.notify();
           });
         });
@@ -2016,7 +2048,7 @@ export default class Chat extends View {
         if (item.attempt === attempt && (raw === "__card__" || /blocked|answer its dialog|refused/i.test(raw))) {
           item.status = "waiting";
           item.cardWait = true;
-          if (codexItem(item)) this.saveCodexOutbox();
+          this.saveCodexOutbox();
           cx.notify();
           return;
         }
@@ -2024,7 +2056,7 @@ export default class Chat extends View {
         // 报错一律给人话，原文只放进悬停提示，不糊屏幕上
         item.error = raw === "__asleep__" ? ASLEEP : raw === "Codex 会话已变化，请核对目标" ? raw : hcErr(raw);
         item.errRaw = raw === "__asleep__" ? "" : raw.slice(0, 300);
-        if (codexItem(item)) this.saveCodexOutbox();
+        this.saveCodexOutbox();
         notify({ title: "没发出去", body: item.error, level: "warning" });
         cx.notify();
       }
@@ -2238,7 +2270,7 @@ export default class Chat extends View {
         if (asleepOf(g)) throw new Error(ASLEEP);
         const falseBlocked = await isFalseAgyBlocked(targetAddr, g);
         if (stateOf(g) === "blocked" && !retryable(g) && !falseBlocked) throw new Error("它正等你在卡片里拍板，先把卡片点完再压缩");
-        if (busyOf(g)) throw new Error("它还在干活，等这轮停下来再压缩");
+        if (busyOf(g) && !(await agyBgOrIdle(targetAddr, g))?.idle) throw new Error("它还在干活，等这轮停下来再压缩");
         const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
         if (isOllamaOf(app, g)) {
           notify({ title: "本地模型不支持压缩上下文", body: "本地对话可用 /clear 新开一轮，不支持 /compact", level: "warning" });
@@ -2522,7 +2554,7 @@ export default class Chat extends View {
     };
     queue.push(item);
     this.pendingByAddr.set(queueKey, queue);
-    if (isCodexTarget) this.saveCodexOutbox();
+    this.saveCodexOutbox();
     if (raw == null) { this.input.set_value(""); this.saveDraft(); }
     if (queueKey === (this.shown || this.addr)) this.pinBottom(cx);
     else if (targetLabel) notify({ title: `已发给 ${targetLabel}` });
@@ -2642,7 +2674,7 @@ export default class Chat extends View {
     let body;
     if (hasAny) {
       const histItems = [];
-      const renderAiPart = (pt, i, j, fc) => pt.type === "code"
+      const renderAiPart = (pt, i, j, fc, ts = 0) => pt.type === "code"
         ? v_flex().rounded(5).border_1().border_color(pal.codeBorder).bg(pal.codeBg).overflow_hidden()
             .child(h_flex().px(10).h(26).items_center().justify_between().bg(pal.codeHead).border_b(1).border_color(pal.codeBorder)
               .child(div().text_size(11).text_color(pal.headSub).child(pt.lang || "code"))
@@ -2652,8 +2684,8 @@ export default class Chat extends View {
                 .on_click(() => this.copyText(pt.code, "已复制到剪贴板"))
                 .child("📋 复制")))
             .child(div().px(10).py(8).text_size(Math.max(11.5, this.size - 0.5)).text_color(pal.text)
-              .child(withFind(TextView.markdown(`cc-${sk}-${this.shown || "c"}-${i}-${j}`, pt.code).text_color(pal.text).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)), pt.code, fq, fc)))
-        : ((mk) => withFind(withMarks(TextView.markdown(`cm-${sk}-${this.shown || "c"}-${i}-${j}`, mk.text).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(true).on_link_click((url, cx) => this.openLink(cx, url)), mk.ranges), mk.text, fq, fc))(markU(pt.text));
+              .child(withFind(TextView.markdown(`cc-${sk}-${this.shown || "c"}-${i}-${j}-${ts}-${pt.code.length}`, pt.code).text_color(pal.text).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)), pt.code, fq, fc)))
+        : ((mk) => withFind(withMarks(TextView.markdown(`cm-${sk}-${this.shown || "c"}-${i}-${j}-${ts}-${mk.text.length}`, mk.text).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(true).on_link_click((url, cx) => this.openLink(cx, url)), mk.ranges), mk.text, fq, fc))(markU(pt.text));
 
       this.msgs.forEach((m, i) => {
         const isLiveAi = !grp?.parent && this.working && i === lastIdx && m.who === "ai";
@@ -2710,16 +2742,16 @@ export default class Chat extends View {
           if (open || (fq && m.progress.toLowerCase().includes(fq.toLowerCase()))) {
             histItems.push(headEl);
             this.splitParts(m.progress).forEach((part, j) => histItems.push(
-              div().pl(14).text_size(this.size - 1).text_color(skc("#527291")).child(renderAiPart(part, i, `progress-${j}`, fc))));
+              div().pl(14).text_size(this.size - 1).text_color(skc("#527291")).child(renderAiPart(part, i, `progress-${j}`, fc, m.ts || 0))));
             headEl = v_flex().gap(3);
           }
         }
         if (m.who === "me" && meChunks.length > 0) {
           headEl = headEl.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
-            .child(withFind(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}-0`, meChunks[0]).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)), meChunks[0], fq, fc)));
+            .child(withFind(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}-0-${m.ts || 0}-${meChunks[0].length}`, meChunks[0]).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)), meChunks[0], fq, fc)));
         } else if (m.who === "ai" && parts.length > 0) {
           headEl = headEl.child(div().pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
-            .child(renderAiPart(parts[0], i, 0, fc)));
+            .child(renderAiPart(parts[0], i, 0, fc, m.ts || 0)));
         }
         histItems.push(headEl);
 
@@ -2727,14 +2759,14 @@ export default class Chat extends View {
           for (let j = 1; j < meChunks.length; j++) {
             histItems.push(div().mt(6).pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
               .when(isFindHit, (el) => el.bg("#ffcf6630").rounded(4))
-              .child(withFind(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}-${j}`, meChunks[j]).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)), meChunks[j], fq, fc)));
+              .child(withFind(TextView.markdown(`me-${sk}-${this.shown || "c"}-${i}-${j}-${m.ts || 0}-${meChunks[j].length}`, meChunks[j]).text_color(txtColor).when(this.bold, (b) => b.font_weight(700)).selectable(!petDragging()).raw_html(false).on_link_click((url, cx) => this.openLink(cx, url)), meChunks[j], fq, fc)));
           }
         }
         if (m.who === "ai" && parts.length > 1) {
           for (let j = 1; j < parts.length; j++) {
             histItems.push(div().mt(6).pl(14).text_size(this.size).text_color(txtColor).when(this.bold, (b) => b.font_bold())
               .when(isFindHit, (el) => el.bg("#ffcf6630").rounded(4))
-              .child(renderAiPart(parts[j], i, j, fc)));
+              .child(renderAiPart(parts[j], i, j, fc, m.ts || 0)));
           }
         }
         if (m.who === "ai" && docPaths(m.text).length > 0) {

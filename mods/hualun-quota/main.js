@@ -41,8 +41,6 @@ export default class Quota extends View {
     Object.defineProperty(this, "dir", { get: () => `${DATA}` });
     this.data = null;
     this.gemini = null;
-    this.grok = null;
-    this.grokStatus = "unavailable";
     this.expiring = [];
     this.gemBusy = false;
     this.lastAddr = null;
@@ -51,12 +49,10 @@ export default class Quota extends View {
     this.lastGemRefreshAt = 0;
     this.load(cx);
     this.refreshGemini(cx, false);
-    // Wait for the configured provider list before querying Grok.
     // 每分钟刷新本地文件与倒计时，每 2 分钟后台刷新一次 Gemini 实时额度；并在任意 Gemini 对话刚聊完一轮（working -> idle）时自动强刷。
     cx.timer.every(60000, (cx) => this.load(cx));
     cx.timer.every(2 * 60000, (cx) => this.refreshGemini(cx, false));
     cx.timer.every(3000, (cx) => this.watchGeminiTurns(cx));
-    cx.timer.every(60000, (cx) => this.refreshGrok(cx));
     cx.spawn(async (cx) => {
       await DATA_READY;
       await exec("mkdir", ["-p", this.dir]);
@@ -76,30 +72,33 @@ export default class Quota extends View {
     const a = agents().find((x) => x.address === addr) ?? panes().find((p) => p.terminal === addr);
     const k = terminals().find((x) => x.address === addr);
     const kind = providerOf({ ...(a || {}), ...(k || {}), program: a?.program || k?.program });
-    return kind === "agy" ? "gemini" : ["codex", "grok", "claude"].includes(kind) ? kind : "both";
+    return kind === "agy" ? "gemini" : ["codex", "claude"].includes(kind) ? kind : "both";
   }
 
   load(cx) {
     cx.spawn(async (cx) => {
+      const ltext = await dread(`quota-accounts.json`).catch(() => "");
+      let ledger = null;
+      try { ledger = ltext ? JSON.parse(ltext) : null; } catch {}
+      const detached = Array.isArray(ledger?.detachedProviders) ? ledger.detachedProviders : [];
       const text = await dread(`quota.json`).catch(() => "");
-      try { this.data = text ? JSON.parse(text) : null; } catch {}
+      try { this.data = text && !detached.includes("claude") ? JSON.parse(text) : null; } catch {}
       const mtext = await dread(`models.json`).catch(() => "");
       try {
         const ids = (JSON.parse(mtext)?.providers ?? []).map((x) => x?.id);
-        const firstGrok = !this.installed?.grok && ids.includes("grok");
-        this.installed = { claude: ids.includes("claude") || ids.includes("deepseek"), gemini: ids.includes("gemini"), grok: ids.includes("grok") };
-        setShared("hualun.grokInstalled", this.installed.grok);
-        if (firstGrok) this.refreshGrok(cx);
+        this.installed = { claude: ids.includes("claude") || ids.includes("deepseek"), gemini: ids.includes("gemini") };
       } catch {}
       const desk = await dread(`hualun-desk.json`).catch(() => "");
       try { this.today = desk ? JSON.parse(desk).today : null; } catch {}
       const gtext = await dread(`gemini-quota.json`).catch(() => "");
       try {
-        const g = gtext ? JSON.parse(gtext) : null;
-        if (g?.windows?.length) this.gemini = g;
+        if (detached.includes("gemini")) this.gemini = null;
+        else {
+          const g = gtext ? JSON.parse(gtext) : null;
+          if (g?.windows?.length) this.gemini = g;
+        }
       } catch {}
-      const ltext = await dread(`quota-accounts.json`).catch(() => "");
-      try { this.checkExpiryAlerts(ltext ? JSON.parse(ltext) : null); } catch {}
+      this.checkExpiryAlerts(ledger);
       this.warn();
       cx.notify();
     });
@@ -179,27 +178,6 @@ export default class Quota extends View {
     });
   }
 
-  refreshGrok(cx) {
-    if (!this.installed?.grok || this.grokBusy) return;
-    this.grokBusy = true;
-    cx.spawn(async (cx) => {
-      try {
-        const r = await exec(`${home()}/.local/bin/herdr-wallet`, ["grok-week"], { timeout: 25000 });
-        const data = JSON.parse(r.stdout || "null");
-        this.grok = data && Number.isFinite(data.used) && Number.isFinite(data.reset) ? data : null;
-        this.grokStatus = this.grok ? "ok" : data?.status || "unavailable";
-        if (this.grok && cx.timer?.after) {
-          const resetAt = resetMs(this.grok.reset);
-          cx.timer.after(Math.max(0, resetAt - Date.now()) + 50, (cx) => {
-            if (resetMs(this.grok?.reset) !== resetAt || resetAt > Date.now()) return;
-            this.grok = null; this.grokStatus = "expired"; cx.notify(); this.refreshGrok(cx);
-          });
-        }
-      } catch { this.grok = null; this.grokStatus = "unavailable"; }
-      this.grokBusy = false;
-      cx.notify();
-    });
-  }
 
   // 快见底提醒：任何一格到 90% 提醒一次（同一个重置周期只提醒一次）。
   warn() {
@@ -252,8 +230,8 @@ export default class Quota extends View {
     const now = Date.now();
     const provider = this.activeProvider();
     // Codex 只显示当前会话提供的窗口，不能回退到其他订阅。
-    const showClaude = provider !== "codex" && provider !== "grok" && this.has("claude") && (provider === "claude" || provider === "both" || !this.has("gemini"));
-    const showGemini = provider !== "codex" && provider !== "grok" && this.has("gemini") && (provider === "gemini" || provider === "both" || !this.has("claude"));
+    const showClaude = provider !== "codex" && this.has("claude") && (provider === "claude" || provider === "both" || !this.has("gemini"));
+    const showGemini = provider !== "codex" && this.has("gemini") && (provider === "gemini" || provider === "both" || !this.has("claude"));
     const rl = this.data?.rate_limits;
     const shown = WINDOWS.filter(([k]) => rl?.[k]);
     const age = this.data?.updated ? now - this.data.updated * 1000 : 0;
@@ -274,14 +252,6 @@ export default class Quota extends View {
       bar = windows.length
         ? bar.children(windows.map(([label, w], i) => this.item(t, label, w, now, `codex-${i}`)))
         : bar.child(div().text_color(t.dim).child("暂未获取"));
-    }
-    if (provider === "grok") {
-      const reset = resetMs(this.grok?.reset);
-      const used = this.grok?.used;
-      bar = bar.child(div().text_color(t.foreground).child("Grok"));
-      bar = used == null || reset == null || reset <= now
-        ? bar.child(div().text_color(t.dim).tooltip("从 Grok CLI 的 grok usage 读取周额度").child(this.grokBusy ? "正在查询额度…" : this.grokStatus === "not-installed" ? "未安装 Grok" : this.grokStatus === "expired" || (reset != null && reset <= now) ? "额度已重置，等待更新" : "额度暂不可用"))
-        : bar.child(div().tooltip(`Grok 周额度已用 ${Math.round(used)}%，${reset > now ? `约 ${span(reset-now)} 后重置` : "等待下次额度更新"}`).text_color(used >= 85 ? (t.blocked ?? "#e5534b") : t.foreground).child(`本周 ${Math.round(used)}% · ↻${reset > now ? span(reset-now) : "更新中"}`));
     }
     if (showClaude) {
       bar = bar.child(div().text_color(t.foreground).child("Claude"));

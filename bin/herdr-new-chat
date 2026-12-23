@@ -16,22 +16,23 @@ import sys
 import time
 
 
-def _hq_data():
-    """Hualun QQ2007 的数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。"""
-    import json as _j, os as _o
+# 所有入口都从同一份管家配置读取接替关系。配置损坏时不能退回默认目录启动。
+import runpy
+try:
+    _switch = runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "herdr-model-switch"))
+    normalize = _switch["normalize"]
+    HQ_DATA = str(_switch["data_dir"]())
+except (KeyError, OSError, ValueError, TypeError, AttributeError) as exc:
+    print(json.dumps({"ok": False, "error": f"无法读取管家模型管理：{exc}"}, ensure_ascii=False))
+    sys.exit(1)
+
+
+def route(source, bot=None):
     try:
-        with open(_o.path.expanduser("~/.config/herdr-app/hualun-qq2007.json"), encoding="utf-8") as fh:
-            d = _j.load(fh).get("dataDir")
-        if isinstance(d, str) and d.startswith("~/"):
-            d = _o.path.expanduser("~") + d[1:]
-        if isinstance(d, str) and _o.path.isabs(d):
-            return _o.path.normpath(d)
-    except Exception:
-        pass
-    return _o.path.expanduser("~/.claude/herdr-quota")
+        return _switch["routed"](HQ_DATA, source, bot)
+    except (ValueError, TypeError, OSError) as exc:
+        raise CliError(f"管家无法接替：{exc}") from None
 
-
-HQ_DATA = _hq_data()
 
 HOME = os.path.expanduser("~")
 FRIENDS_FILE = os.path.join(HQ_DATA, "friends.json")
@@ -39,10 +40,10 @@ MODELS_FILE = os.path.join(HQ_DATA, "models.json")
 HERDR_APP = os.path.join(HOME, ".local/bin/herdr-app")
 HC_BIN = "hc"
 
-SUPPORTED_PROVIDERS = ("claude", "gemini", "codex", "pi", "ollama", "deepseek", "codebuddy", "doubao", "grok")
+SUPPORTED_PROVIDERS = ("claude", "gemini", "codex", "pi", "ollama", "deepseek", "codebuddy", "doubao")
 # 每家 provider 实际要启动的命令（检查有没有装用）
 # deepseek：用 Claude Code 外壳跑 DeepSeek 的 deepseek-code 启动器（单独配置目录，见 docs/INSTALL.md）
-PROVIDER_CMD = {"claude": "claude", "gemini": "agy", "codex": "codex", "pi": "pi", "ollama": "ollama", "deepseek": "deepseek-code", "codebuddy": "codebuddy", "doubao": "doubao", "grok": "grok"}
+PROVIDER_CMD = {"claude": "claude", "gemini": "agy", "codex": "codex", "pi": "pi", "ollama": "ollama", "deepseek": "deepseek-code", "codebuddy": "codebuddy", "doubao": "doubao"}
 SHELL_NAMES = {"zsh", "bash", "fish", "sh", "dash", "-zsh", "-bash", "-sh", "login"}
 # ollama 模型名只许这些字符（如 qwen3:8b、library/llama3.2:latest），不许以 - 开头
 OLLAMA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -151,7 +152,7 @@ def build_launch_argv(pv, submodel=None, level=None, persona=""):
             full = "gemini-4-neon-medium"
         return ["agy", "--model", full]
     if pid == "codex":
-        argv = ["codex", "--no-daemon"]
+        argv = ["codex", "--no-daemon", "-c", "notice.hide_rate_limit_model_nudge=true"]
         if m:
             argv += ["--model", m]
         if lv:
@@ -194,9 +195,6 @@ def build_launch_argv(pv, submodel=None, level=None, persona=""):
         return argv
     if pid == "doubao":
         return ["doubao", *(["--model", m] if m else []), *(["--effort", lv] if lv else [])]
-    if pid == "grok":
-        import uuid
-        return ["grok", *(["--model", m] if m else []), "--no-auto-update", "--session-id", str(uuid.uuid4())]
     if pid == "ollama":
         model_name = m or pv.get("defaultModel") or ""
         if not model_name:
@@ -385,6 +383,8 @@ def send_first(addr, text, provider):
             if (g.get("address") != addr or g.get("state") != "live" or
                     fg_name(g).split("/")[-1] != PROVIDER_CMD.get(provider) or state != "idle"):
                 return result
+        if route(provider) != provider:
+            raise CliError("新对话的模型已暂停，未发送首条消息", address=addr, prompt_sent=False)
         args = ["--if", "idle"] if attempt else []
         result = run_cmd([HC_BIN, "send", *args, addr, text], timeout=15)
         if result.returncode == 0:
@@ -410,8 +410,11 @@ def wait_agent_ready(addr, pid, timeout):
     while time.time() < deadline:
         g = hc_get(addr)
         if g:
-            fg = fg_name(g)
+            fg = os.path.basename(fg_name(g))
             is_shell = fg in SHELL_NAMES
+            active = normalize(fg)
+            if active in SUPPORTED_PROVIDERS and active != pid and not (pid == "deepseek" and active == "claude"):
+                return False, "前台模型已变，未发送消息"
             if g.get("status") is not None and fg and not is_shell:
                 return True, ""
             # 本地模型 Herdr 不报 status，看前台进程是不是 ollama 且稳定了一会儿
@@ -441,7 +444,7 @@ def main():
     ap.add_argument("--project", help="目标项目名（已有 Space 名）或项目文件夹绝对路径")
     ap.add_argument("--cwd", help="工作目录（可选，覆盖项目默认目录或 Bot 默认目录）")
     ap.add_argument("--bot", help="Bot 的 id（如 f_clip_01）或名称关键词（只读 friends.json）")
-    ap.add_argument("--model", choices=list(SUPPORTED_PROVIDERS), help="模型提供商（不传则跟 Bot，再不行用 models.json 的 defaultProvider）")
+    ap.add_argument("--model", type=normalize, choices=list(SUPPORTED_PROVIDERS), help="模型提供商（不传则跟 Bot，再不行用 models.json 的 defaultProvider）")
     ap.add_argument("--submodel", help="子模型版本（可选）")
     ap.add_argument("--level", choices=["low", "medium", "high"], help="思考等级（可选）")
     ap.add_argument("--title", help="标签页标题；带 --bot 时只写编号（如 2号），会显示成「2号·<Bot 本名>」，本名不会被替换；不写就自动排下一个空着的编号")
@@ -471,19 +474,18 @@ def main():
         prompt_text = args.prompt.strip()
 
     models_cfg = load_models()
-    provider = args.model or (bot.get("model") if bot else None) or models_cfg.get("defaultProvider")
-    if os.path.exists(os.path.join(HQ_DATA, "model-switch.json")):
-        import runpy
-        resolve = runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "herdr-model-switch"))["routed"]
-        try:
-            target = resolve(HQ_DATA, provider, bot)
-        except ValueError as exc:
-            raise CliError(str(exc))
-        if target != provider:
-            provider = target
-            args.submodel = args.level = None
-            if bot:
-                bot = dict(bot, model=target, submodel=None, level=None)
+    original = normalize((bot or {}).get("model") or models_cfg.get("defaultProvider") or "")
+    source = args.model or original
+    if bot and bot.get("requiresMedia") and bot.get("model") and original != source:
+        raise CliError("音视频岗位不能覆盖原模型")
+    provider = route(source, bot)
+    if provider != source:
+        args.submodel = args.level = None
+        if bot:
+            bot = dict(bot, model=provider, submodel=None, level=None)
+    elif bot and original != source:
+        # --model 已切换提供商时，不能把旧 Bot 的型号和档位带给新程序。
+        bot = dict(bot, model=provider, submodel=None, level=None)
     pv = resolve_provider(models_cfg, provider)
     provider = pv["id"]
     submodel = args.submodel if args.submodel is not None else (bot.get("submodel") if bot else None)
@@ -550,6 +552,8 @@ def main():
             payload["tab"] = tab_title
 
     trust_folder(provider, folder or (space or {}).get("folder") or "")
+    if route(source, bot) != provider:
+        raise CliError("管家接替已变化，未创建对话，请重新确认")
     r_do = run_cmd([find_herdr_app(), "do", cmd_name, json.dumps(payload, ensure_ascii=False)], timeout=15)
     if r_do.returncode != 0:
         if inline:

@@ -118,11 +118,11 @@ test("归档详情和查找对话都能续聊，原目录缺失要再点只读�
  data["resume-codex"]={session:"abc",cwd:"/mock/safe",readonly:true};
  await h.click("ah-resume-c");
  assert.equal(h.commands[2][0],"tab.new");
- assert.deepEqual([...h.commands[2][1].argv],["codex","--no-daemon","-C","/mock/safe","--sandbox","read-only","--ask-for-approval","never","resume","abc"]);
+ assert.deepEqual([...h.commands[2][1].argv],["codex","--no-daemon","-c", "notice.hide_rate_limit_model_nudge=true","-C","/mock/safe","--sandbox","read-only","--ask-for-approval","never","resume","abc"]);
  await h.click("ah-back");
  await h.click("ah-find");
  await h.click("center-groupx");
  data["resume-codex"]={session:"abc",cwd:"/mock/project",readonly:false};
  await h.click("center-resumec");
- assert.deepEqual([...h.commands[3][1].argv],["codex","--no-daemon","-C","/mock/project","resume","abc"]);
+ assert.deepEqual([...h.commands[3][1].argv],["codex","--no-daemon","-c", "notice.hide_rate_limit_model_nudge=true","-C","/mock/project","resume","abc"]);
 });

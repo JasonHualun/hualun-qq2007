@@ -2,9 +2,9 @@
 // 支持跨上下文随时点击或按 ⌘1/2/3 直选；自动汉化常见英文权限选项，配色融入 QQ 2007 冰蓝主题。
 // 跨对话拍板时自动拉取对方 AI 拍板前的完整说明，就地滚动阅读，不再逼着去终端看。
 import { View, div } from "gpui-kit";
-import { providerOf, grokSessionOf } from "./provider-identity.js";
+import { providerOf } from "./provider-identity.js";
 import { h_flex, v_flex, InputState, Input, TextView } from "gpui-base";
-import { shared, setShared, theme, run, exec, home, focused, panes } from "herdr";
+import { shared, setShared, theme, run, exec, home, focused, panes, settings } from "herdr";
 
 // 换皮肤：下面代码里写的是冰蓝配色，显示时按当前皮肤换成对应颜色（皮肤表在 hualun-agents 的 SKINS）
 const SKIN_KEY = {"#ffffff": "msgBg", "#5b9ad5": "border", "#d4e9fc": "secBot", "#5aaaf5": "barTop", "#2475c9": "primary", "#2f84d4": "barBot", "#17579d": "barBorder", "#175599": "primaryDark", "#15569c": "primaryDark", "#14365a": "btnText", "#5b7898": "headSub", "#6f8aa4": "headSub", "#79a7d4": "border", "#7aaed8": "border", "#8abae8": "border", "#4b8bc5": "btnBorder", "#e6f2ff": "navBg", "#e8f3ff": "navBg", "#e4f2fd": "navBg", "#9cc3e6": "borderSoft", "#b8d4ee": "borderSoft", "#a9cbea": "borderSoft", "#b5d4f0": "borderSoft", "#a6c9e8": "secBorder", "#0b2c52": "headText", "#f3f9ff": "headTop", "#f7fbff": "headTop", "#f6fbff": "toolTop", "#dbeeff": "btnBot", "#d4e8fa": "btnBot", "#f5faff": "btnTop", "#fbfdff": "btnTop", "#f3f8fd": "btnTop", "#174370": "navText", "#eff7fe": "chatBg", "#eef7ff": "codeBg", "#eef5fc": "secTop", "#e1f0fc": "secTop", "#cde2f5": "secBot", "#cce4f8": "secBot", "#e2f0fc": "toolBot", "#dceefc": "codeHead", "#d7ebfb": "headBot", "#0b5cb8": "aiColor"};
@@ -45,27 +45,25 @@ function zhChoice(raw) {
   return prefix + (zhCore(body) || body);
 }
 
-function zhGrokCommandChoice(raw) {
-  const l = String(raw ?? "").trim().toLowerCase();
-  if (/^always allow\s*:/.test(l)) return "始终允许此命令";
-  if (/^yes,\s*proceed$/.test(l)) return "本次允许";
-  if (/^no,\s*reject\b/.test(l)) return "拒绝本次命令";
-  if (/^never allow\s*:/.test(l)) return "始终拒绝此命令";
-  if (/^yes,\s*and don['’]t ask again for anything/.test(l)) return "始终批准所有操作";
-  return raw;
+
+// 「同一道题」：同一个对话、同一个题目、同一串选项（勾选框状态不算），不看屏幕指纹。Codex 异步题不走这里。
+function sameQuestionKey(c) {
+  if (!c || c.codex || !c.addr) return "";
+  return JSON.stringify([c.addr, c.summary || "", (c.items || []).map((x) => String(x.label).replace(/^\[[ xX✔✓☑]\]\s*/, ""))]);
 }
 
-// 切到该对话的 QQ 聊天窗；找不到对应 pane 时才兜底弹终端小窗。
-function openChat(addr) {
-  const p = panes().find((x) => x.terminal === addr);
-  if (p) {
-    setShared("hualun.group", null);
+// 切到该对话的 QQ 聊天窗，做法同侧栏点对话：有自己窗格的按终端聚焦；
+// 没有窗格的（子对话、后台开的对话）直接把聊天窗指过去，不再按窗格号聚焦（会报 no such pane）。
+function openChat(addr, name = "") {
+  if (!addr) return;
+  setShared("hualun.group", null);
+  if (panes().some((x) => x.terminal === addr)) {
     setShared("hualun.chatTarget", null);
-    run("pane.focus", { pane: p.id });
-    run("layout.select", { stack: "main-stack", child: "chat" });
-    return;
+    run("pane.focus", { terminal: addr });
+  } else {
+    setShared("hualun.chatTarget", { addr, name: name || addr, parent: "" });
   }
-  run("terminal.peek", { terminal: addr });
+  run("layout.select", { stack: "main-stack", child: "chat" });
 }
 
 export default class Decide extends View {
@@ -75,12 +73,19 @@ export default class Decide extends View {
     this.ctxOpen = false;
     this.ctxManual = false;
     this.ctxLoading = false;
+    this.cardW = 0;
+    this.headH = 0;
+    this.btnsH = 0;
+    this.layoutKey = "";
     cx.timer.every(500, (cx) => {
       this.syncContext(cx);
       cx.notify();
     });
     // 多选题「改口 / 自己说」：在卡片上直接打字，点「勾好了，下一题」时一起填进去
     this.say = InputState.new({ placeholder: "在这里写你想说的，写完按回车" });
+    this.sayFocused = false;
+    this.say.on("focus", () => { this.sayFocused = true; });
+    this.say.on("blur", () => { this.sayFocused = false; });
     this.say.on("submit", () => {
       if (!this.sayOn) return;
       const active = shared("hualun.choice");
@@ -102,7 +107,8 @@ export default class Decide extends View {
       return;
     }
     const isOther = focused()?.terminal !== c.addr;
-    const key = `${c.addr}\0${c.token || c.summary || ""}`;
+    // 同一道题屏幕指纹变了不算换题：不重拉说明、不改展开状态，免得卡片跳动。
+    const key = `${c.addr}\0${sameQuestionKey(c) || c.token || c.summary || ""}`;
     if (key === this.ctxKey) {
       // 用户没手动点过收起/展开时，切到别的对话自动展开，切回本对话自动收起
       if (!this.ctxManual && this.ctxText) this.ctxOpen = isOther;
@@ -125,7 +131,6 @@ export default class Decide extends View {
         const isPi = kind === "pi";
         const isCodebuddy = kind === "codebuddy";
         const isDoubao = kind === "doubao";
-        const isGrok = kind === "grok";
         const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
         const pid = String(g.foreground?.pid ?? g.pid ?? "");
         const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
@@ -138,10 +143,6 @@ export default class Decide extends View {
         else if (isPi) args = [script, "pi", pid, cwd, cms, ...sessArgs];
         else if (isCodebuddy) args = [script, "codebuddy", pid, cwd, cms, ...sessArgs];
         else if (isDoubao) args = [script, "doubao", pid, cwd, cms, ...sessArgs];
-        else if (isGrok) {
-          const bound = grokSessionOf(g);
-          args = [script, "grok", pid, cwd, cms, JSON.stringify([g.foreground?.argv || []]), bound, addr];
-        }
         else {
           const sid = g.labels?.["revive.session"] || hint;
           args = sid ? [script, sid] : null;
@@ -150,10 +151,6 @@ export default class Decide extends View {
         const tr = await exec("python3", args);
         if (this.ctxKey !== key || tr.code !== 0) return;
         const data = JSON.parse(tr.stdout || "{}");
-        if (isGrok && data.noread) {
-          this.ctxText = data.reason === "busy" ? "Grok 记录正忙，请稍后再试。" : data.reason === "missing" ? "Grok 会话记录尚未就绪。" : "无法核验当前 Grok 会话记录。";
-          return;
-        }
         const msgs = Array.isArray(data.msgs) ? data.msgs : [];
         let txt = "";
         for (let i = msgs.length - 1; i >= 0; i--) {
@@ -185,6 +182,14 @@ export default class Decide extends View {
     const batch = c?.codex ? JSON.stringify([c.addr, c.codex.pid, c.codex.id]) : "";
     const key = this.syncKey(c);
     if (batch === this.batch && key === this.editorKey && mode === undefined) return;
+    // 屏幕抓取每轮会有细小变化（窗格大小、光标位置），卡片指纹跟着变。只要还是同一个对话的同一道题，
+    // 而大哥已经点开了「改口 / 自己说」，就绝不清空、不收起，只把卡片换成最新的那张。
+    const q = sameQuestionKey(c);
+    if (mode === undefined && !batch && !this.batch && q && q === this.editorQ && this.sayOn) {
+      this.editorKey = key;
+      this.editorCard = c;
+      return;
+    }
     // InputState 比输入框本身活得久，切题、收起或撤卡时不能让隐藏输入框继续接收回车。
     if (this.sayOn) this.say.blur();
     if (this.batch && this.editorKey != null) {
@@ -210,6 +215,7 @@ export default class Decide extends View {
       if (batch) paused.delete(c.addr);
     }
     this.editorKey = key;
+    this.editorQ = sameQuestionKey(c);
     const saved = this.editors.get(key);
     this.mode = mode ?? saved?.mode ?? "";
     this.sayOn = Boolean(this.mode);
@@ -268,7 +274,12 @@ export default class Decide extends View {
       this.editorAddr === c.addr && this.editorKey === c.step && this.sayOn;
     this.retry = c?.retry;
     this.syncEditor(c);
-    if (!c) return div();
+    if (!c) {
+      this.headH = 0;
+      this.btnsH = 0;
+      this.layoutKey = "";
+      return div();
+    }
     if (retry && !c.busy && this.sayOn) {
       const batch = this.batch, mode = this.mode;
       cx.timer.after(30, () => {
@@ -278,14 +289,26 @@ export default class Decide extends View {
           this.say.focus();
       });
     }
-    // 按按钮文字估算要几排，自动调卡片高度（问题区约 50，每排按钮 32）。
-    const est = c.items.map((x) => Math.min(260, 50 + [...(c.codex ? x.label : zhChoice(x.label))].reduce((w, ch) => w + (ch.charCodeAt(0) > 255 ? 12 : 7), 0)));
-    let rows = 1, line = 0;
-    for (const w of est) { if (line && line + 6 + w > 700) { rows++; line = w; } else line += (line ? 6 : 0) + w; }
     // 多选题最后一个带勾的选项就是「Type something」打字框
     // 单选题：认翻译成「改口 / 自己说」的那项（Claude 的 Type something、Gemini 的 Write-in）
     const otherN = c.codex ? 0 : c.multi ? Math.max(0, ...c.items.filter((x) => /^\[[ xX✔✓☑]\]/.test(x.label)).map((x) => x.n))
       : (c.items.find((x) => zhChoice(x.label) === "改口 / 自己说")?.n ?? 0);
+    // 题目或按钮内容变化时清空旧的实测高度，首帧按真实宽度估算，渲染后由 on_size_change 精确修正。
+    const layoutKey = `${c.addr}\0${c.summary || ""}\0${c.items.map((x) => x.label).join("|")}\0${c.multi ? 1 : 0}\0${this.sayOn ? 1 : 0}\0${Math.round(this.cardW || 0)}`;
+    if (layoutKey !== this.layoutKey) {
+      this.layoutKey = layoutKey;
+      this.headH = 0;
+      this.btnsH = 0;
+    }
+    // 按实际可用宽度估算按钮排数（不再硬编码 700px，避免窄窗口折行后底部的改口输入框被 overflow_hidden 裁掉）。
+    const availW = Math.max(240, (this.cardW || 520) - 22);
+    const est = c.items.map((x) => {
+      const txt = c.codex ? x.label : (x.n === otherN && this.sayOn ? (c.multi ? "☑ 改口 / 自己说 ✍" : "✍ 改口 / 自己说") : zhChoice(x.label));
+      return Math.min(260, 50 + [...txt].reduce((w, ch) => w + (ch.charCodeAt(0) > 255 ? 12 : 7), 0));
+    });
+    if (c.multi) est.push(124);
+    let rows = 1, line = 0;
+    for (const w of est) { if (line && line + 6 + w > availW) { rows++; line = w; } else line += (line ? 6 : 0) + w; }
     if (c.explanation && this.explanation !== c.explanation) {
       this.ctxOpen = true;
       this.ctxManual = true;
@@ -294,14 +317,30 @@ export default class Decide extends View {
     const context = c.explanation || this.ctxText;
     const showCtx = Boolean(context && (this.ctxOpen || (c.explanation && !this.ctxManual)));
     const ctxH = showCtx ? Math.min(200, Math.max(88, Math.ceil(context.length / 44) * 20 + 22)) : 0;
-    const px = 50 + rows * 32 + (c.codex ? 32 : 0) + ((c.codex || otherN) && this.sayOn ? 32 : 0) + (showCtx ? ctxH + 6 : 0);
+    const headH = this.headH > 0 ? this.headH : 34;
+    const btnsH = this.btnsH > 0 ? this.btnsH : (rows * 26 + Math.max(0, rows - 1) * 6);
+    const px = 18 + headH + (showCtx ? ctxH + 6 : 0) + (6 + btnsH) + (c.codex ? 32 : 0) + ((c.codex || otherN) && this.sayOn ? 32 : 0) + 2;
     if (px !== this.px) { this.px = px; run("layout.resize", { id: "decide", px }); }
     // 上面是「等你拍板 + 哪个对话 + 问的什么 + 看说明开关」，中间是可滚动的 AI 说明（按需展开），下面一排按钮放不下就换行。
-    const card = v_flex().size_full().px(10).py(8).gap(6).rounded(qq ? 6 : 10).border_1().overflow_hidden();
+    const card = v_flex().id("dc-card").size_full().px(10).py(8).gap(6).rounded(qq ? 6 : 10).border_1().overflow_hidden()
+      .on_size_change((size, cx) => {
+        const w = Math.round(size.width / (settings()?.zoom || 1));
+        if (w > 0 && Math.abs(w - (this.cardW || 0)) >= 2) {
+          this.cardW = w;
+          cx.notify();
+        }
+      });
     const box = qq
       ? gloss(card.border_color(skc("#5b9ad5")), skc("#eef7ff"), skc("#d4e9fc"), 40)
       : card.bg(t.blocked + "14").border_color(t.blocked + "55");
-    const head = h_flex().relative().w_full().gap(8).items_start()
+    const head = h_flex().id("dc-head").relative().flex_none().w_full().gap(8).items_start()
+      .on_size_change((size, cx) => {
+        const h = Math.ceil(size.height / (settings()?.zoom || 1));
+        if (h > 0 && Math.abs(h - (this.headH || 0)) >= 2) {
+          this.headH = h;
+          cx.notify();
+        }
+      })
       .child(div().relative().flex_none().px(7).h(20).flex().items_center().rounded(4)
         .bg(qq ? "#e5534b" : t.blocked).text_size(11.5).font_bold().text_color("#ffffff")
         .child("⚡ 等你拍板"))
@@ -311,8 +350,16 @@ export default class Decide extends View {
         .text_size(11).text_color(qq ? skc("#14365a") : t.muted)
         .hover((s) => s.opacity(0.85))
         .tooltip("点击切到这个对话的 QQ 聊天窗")
-        .on_click(() => openChat(c.addr))
+        .on_click(() => openChat(c.addr, c.name))
         .child(c.name)))
+      // Claude 选择题：这一轮正文在聊天窗里也临时显示了一份，给个直达按钮。
+      .when(Boolean(c.claudeAsk), (el) => el.child(div().id("dc-chat-full").relative().flex_none().px(6).h(20).flex().items_center().rounded(3).cursor_pointer()
+        .bg(qq ? skc("#ffffff") : t.background).border_1().border_color(qq ? skc("#9cc3e6") : t.border)
+        .text_size(11).text_color(qq ? skc("#175599") : t.accent)
+        .hover((s) => s.opacity(0.85))
+        .tooltip("切到这个对话的 QQ 聊天窗，看这一轮的完整正文和题目")
+        .on_click(() => openChat(c.addr, c.name))
+        .child("去聊天窗看全文")))
       .when(Boolean(c.rec && c.deadline), (el) => {
         const left = Math.max(0, Math.ceil((c.deadline - Date.now()) / 1000));
         const mm = Math.floor(left / 60), ss = String(left % 60).padStart(2, "0");
@@ -325,7 +372,7 @@ export default class Decide extends View {
       .child(div().id("dc-sum").relative().flex_1().min_w(0).max_h(34).overflow_hidden().whitespace_normal()
         .cursor_pointer().text_size(11.5).text_color(qq ? skc("#14365a") : t.foreground)
         .tooltip((c.detail || c.summary || "点击切到这个对话") + "\n\n（点击切到对应 QQ 聊天窗）")
-        .on_click(() => openChat(c.addr))
+        .on_click(() => openChat(c.addr, c.name))
         // Gemini 题头带「Question 1/2: 」：只有一题就去掉，多题翻成「第 1/2 题：」
         .child(String(c.summary || "点击查看详情后再拍板").replace(/^question\s+(\d+)\s*\/\s*(\d+)\s*[:：]\s*/i, (_m, i, n) => n === "1" ? "" : `第 ${i}/${n} 题：`)))
       .when(Boolean(context), (el) => el.child(div().id("dc-ctx-btn").relative().flex_none().px(7).h(20).flex().items_center().rounded(3).cursor_pointer()
@@ -342,31 +389,37 @@ export default class Decide extends View {
         .hover((s) => s.opacity(0.85))
         .tooltip("临时瞄一眼原始终端")
         .on_click(() => run("terminal.peek", { terminal: c.addr }))
-        .child("终端"));
+        .child("终端"))
+      .when(!!c.codex && !c.busy, el => el.child(div().id("dc-dismiss").relative().flex_none().size(20)
+        .flex().items_center().justify_center().rounded(4).cursor_pointer().text_color(qq ? skc("#14365a") : t.foreground)
+        .hover(s=>s.bg("#ffdddd")).tooltip("关闭这道拍板，不提交答案")
+        .on_click((_,cx)=>{
+          const active=shared("hualun.choice");
+          if (active?.busy || active?.addr!==c.addr || active?.codex?.id!==c.codex.id || active.codex.pid!==c.codex.pid) return;
+          setShared("hualun.dismissedQuestions",{...shared("hualun.dismissedQuestions"),[c.addr]:c.codex.id});
+          const cards={...shared("hualun.codexQuestions")};
+          if(cards[c.addr]?.id===c.codex.id) delete cards[c.addr];
+          setShared("hualun.codexQuestions",cards);
+          setShared("hualun.choice",null);
+          cx.notify();
+        }).child("×")));
     const ctxBox = showCtx ? div().id("dc-ctx").relative().w_full().h(ctxH).px(10).py(7).rounded(4).border_1()
       .bg(qq ? skc("#ffffff") : t.background).border_color(qq ? skc("#a9cbea") : t.border)
       .font_family("PingFang SC").text_size(12).text_color(qq ? skc("#14365a") : t.foreground)
       .overflow_y_scrollbar()
       .child(TextView.markdown(`dc-md-${c.addr}-${c.step ?? 0}-${context.length}`, context)
         .text_color(qq ? skc("#14365a") : t.foreground).selectable(true).raw_html(false)) : null;
-    const grokTerminalOnly = ["grok-command", "grok-trust"].includes(c.kind);
-    const btns = h_flex().relative().w_full().flex_wrap().gap(6)
-      .when(grokTerminalOnly, el => {
-        // Grok 没有按请求编号确认的接口，卡片无法保证点到的就是这一条，只能去终端核对。
-        const btn = div().id("dc-grok-terminal").relative().h(26).px(12).flex().items_center().rounded(qq ? 4 : 7)
-          .cursor_pointer().flex_none().text_size(11.5).font_semibold().border_1()
-          .tooltip("打开终端后请在终端里选择，选完这张卡片会自动消失。\nGrok 没有提供按请求编号确认的接口，卡片无法保证点到的就是这一条，所以不能在卡片上直接选。")
-          .hover((s) => s.opacity(0.88))
-          .on_click(() => run("terminal.peek", {terminal:c.addr}));
-        return el.child(qq
-          ? gloss(btn.border_color(skc("#15569c")), skc("#5aaaf5"), skc("#2475c9"), 26).child(div().relative().text_color("#ffffff").child("去终端处理"))
-          : btn.bg(t.accent).border_color(t.accent).text_color("#ffffff").child("去终端处理"))
-          .child(div().id("dc-grok-hint").relative().h(26).flex().items_center().text_size(11)
-            .text_color(qq ? skc("#5b7898") : t.muted).child("在终端里选，选完卡片自动消失"));
+    const btns = h_flex().id("dc-btns").relative().flex_none().w_full().flex_wrap().gap(6)
+      .on_size_change((size, cx) => {
+        const h = Math.ceil(size.height / (settings()?.zoom || 1));
+        if (h > 0 && Math.abs(h - (this.btnsH || 0)) >= 2) {
+          this.btnsH = h;
+          cx.notify();
+        }
       })
-      .children((grokTerminalOnly ? [] : c.items).map((x) => {
+      .children(c.items.map((x) => {
         // 接了 API 网关（DeepSeek、中转站等）的对话里，「切到自动模式」选了就会卡住（安全检查只认 Anthropic 官方接口），标出来
-        const cn = c.codex ? x.label : c.kind === "grok-command" ? zhGrokCommandChoice(x.label)
+        const cn = c.codex ? x.label
           : (x.n === otherN && this.sayOn ? (c.multi ? "☑ 改口 / 自己说 ✍" : "✍ 改口 / 自己说") : zhChoice(x.label)) + (c.gw && /auto mode/i.test(x.label) ? `（${c.gw} 上用不了，别选）` : "");
         const isNo = /^(?:拒绝|取消|始终拒绝|不信任)/.test(cn);
         const primary = x.n === c.cur;
@@ -383,8 +436,10 @@ export default class Decide extends View {
             }
             this.sayOn = !this.sayOn;
             this.editorCard = this.sayOn ? c : null;
-            if (this.sayOn) this.say.focus();
-            else this.say.blur();
+            if (this.sayOn) {
+              this.say.focus();
+              cx?.timer?.after?.(30, () => { if (this.sayOn) this.say.focus(); });
+            } else this.say.blur();
             cx?.notify?.();
           });
         const label = (color, bold) => [
@@ -425,13 +480,13 @@ export default class Decide extends View {
         cx?.notify?.();
       }).child(title);
     const last = !c.codex?.questions || c.step + 1 === c.codex.questions.length;
-    const controls = c.codex ? h_flex().relative().w_full().h(26).gap(6).items_center()
+    const controls = c.codex ? h_flex().relative().flex_none().w_full().h(26).gap(6).items_center()
       .when(c.step > 0, (el) => el.child(control("back", "← 上一题")))
       .child(control("write", "其他 / 自己填写"))
       .child(control("ask", "先问清楚"))
       .child(div().relative().truncate().text_size(11).text_color(qq ? skc("#5b7898") : t.muted)
         .child(c.busy ? "处理中…" : this.mode === "ask" ? "只追问，不提交答案" : last ? "选定后提交" : "选定后进入下一题")) : null;
-    const sayRow = (c.codex || otherN) && this.sayOn ? h_flex().relative().w_full().h(26).px(8).gap(6).items_center().rounded(4).border_1()
+    const sayRow = (c.codex || otherN) && this.sayOn ? h_flex().relative().flex_none().w_full().h(26).px(8).gap(6).items_center().rounded(4).border_1()
       .bg(qq ? skc("#ffffff") : t.background).border_color(qq ? skc("#9cc3e6") : t.border)
       .child(div().relative().flex_none().text_size(11.5).font_semibold().text_color(qq ? skc("#175599") : t.accent).child(c.codex ? (this.mode === "ask" ? "想问什么？" : "我的回答") : "✍ 改口 / 自己说："))
       .child(Input.new(this.say).flex_1().text_size(11.5).text_color(qq ? skc("#14365a") : t.foreground))

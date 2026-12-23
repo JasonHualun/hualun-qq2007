@@ -300,3 +300,14 @@ test("核验中同址替换为新问题，不发旧答案",async()=>{
   release();await settle();
   assert.equal(sent.length,0);assert.equal(warnings.length,1);
 });
+
+test("手动撤卡不提交、不重复弹出，也不影响下一题",()=>{
+  const {show,click,sent,asked,store,card}=fixture(1);
+  show(); click("dismiss");
+  assert.equal(store["hualun.choice"],null);
+  store["hualun.codexQuestions"]={t1:card};
+  assert.equal(show(),null);
+  store["hualun.codexQuestions"]={t1:{...card,id:"next"}};
+  assert.equal(show().codex.id,"next");
+  assert.deepEqual([sent,asked],[[],[]]);
+});

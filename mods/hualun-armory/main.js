@@ -25,6 +25,46 @@ const matchQuery = (q, ...fields) => {
   return tokens.length > 1 && tokens.every((t) => hayCompact.includes(t));
 };
 
+// ---- Skill 页的纯函数（测试直接取这一段）----
+// 每家 Agent 装了几个 Skill（链接 + 自有都算）。
+function agentCounts(skills, agents) {
+  const out = {};
+  for (const ag of agents || []) out[ag] = (skills || []).filter((s) => (s.presentAgents || []).includes(ag)).length;
+  return out;
+}
+
+// 选中某家时：它自己的（没进共享）排最前，部分共享其次，全员共享最后；同组保持原顺序。
+function sortForAgent(skills, ag) {
+  if (!ag || ag === "all") return skills;
+  const rank = (s) => (!s.inShared ? 0 : s.scope === "partial_shared" ? 1 : 2);
+  return skills.map((s, i) => [s, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([s]) => s);
+}
+
+// 行里 Agent 小按钮的悬停说明。
+function agentToggleTip(s, ag, hasIt) {
+  if (s.inShared) return hasIt ? `已接入 ${ag}，点击解除接入（仅断开链接，不删原件）` : `未接入 ${ag}，点击立即接入`;
+  return hasIt
+    ? `这是 ${ag} 自己的，没进共享，先点「↗ 设为共享」才能按 Agent 开关`
+    : `这个 Skill 没进共享，${ag} 没有它；先点「↗ 设为共享」才能按 Agent 开关`;
+}
+
+// 垃圾桶确认文字：写清影响哪几家、删的是哪份、剩哪些。
+function deleteLabel(s) {
+  const linked = s.linkedAgents || [], own = s.exclusiveAgents || [];
+  const join = (xs) => xs.join("、");
+  if (s.inShared) {
+    const parts = [`确认删除共享 Skill「${s.name}」？`];
+    parts.push(linked.length ? `会断开 ${join(linked)} 的链接，并把共享原件移进废纸篓。` : "目前没有 Agent 接入，只把共享原件移进废纸篓。");
+    if (own.length) parts.push(`${join(own)} 有自己的同名副本，不是链接，这次不删，会保留。`);
+    return parts.join("");
+  }
+  const who = own[0] || "";
+  const rest = own.slice(1);
+  return `确认删除 ${who} 自己的 Skill「${s.name}」？只把 ${who} 那份移进废纸篓` +
+    (rest.length ? `；${join(rest)} 也各有一份，这次不删，会保留。` : "，其他 Agent 没有这个 Skill。");
+}
+// ---- 纯函数结束 ----
+
 const SCOPE_META = {
   all_shared: { label: "全员共享", bg: "#e6f9ec", fg: "#1f7a34", bd: "#8fd19e" },
   partial_shared: { label: "部分共享", bg: "#eef5ff", fg: "#1d5ca8", bd: "#a6c8f0" },
@@ -159,18 +199,31 @@ export default class HualunArmory extends View {
       .child(label);
   }
 
-  renderAgentToggle(pal, id, agentName, hasIt, clickable, disabled, onClick, mcp = false) {
+  renderConfirm(pal, isDel, key) {
+    const act = this.confirmAct;
+    return h_flex().id(`arm-cfm-${key}`).w_full().px(12).py(8).gap(8).items_center()
+      .bg(isDel ? (pal.dark ? "#4a1b1b" : "#fff1f0") : (pal.dark ? "#3b2f10" : "#fff8d6"))
+      .border_color(isDel ? "#e58c86" : "#d4a017")
+      .child(div().flex_1().text_size(12).font_semibold().text_color(isDel ? "#cf1322" : (pal.dark ? "#fde68a" : "#7a4d00"))
+        .child(act.label))
+      .child(this.renderActionBtn(pal, `arm-cfm-yes-${key}`, "确认执行", isDel ? "danger" : "green", false, (cx) => this.runAction(cx, this.confirmAct)))
+      .child(this.renderActionBtn(pal, `arm-cfm-no-${key}`, "取消", "normal", false, (cx) => { this.confirmAct = null; cx.notify(); }));
+  }
+
+  renderAgentToggle(pal, id, agentName, hasIt, clickable, disabled, onClick, mcp = false, tipText = "") {
     const tip = mcp ? (hasIt ? "仅解除 " + agentName + " 的关联" : "关联到 " + agentName) : clickable
       ? (hasIt ? `已接入 ${agentName}，点击解除接入（仅断开链接，不删原件）` : `未接入 ${agentName}，点击立即接入`)
       : (hasIt ? `${agentName} 独有（设为全员共享后可按 Agent 开关）` : `未接入 ${agentName}`);
     return div().id(id).px(6).h(20).flex().items_center().rounded(3)
       .when(clickable, (el) => el.cursor_pointer().hover((s) => s.opacity(0.82)))
+      // 点不了的（没进共享）：虚线框 + 变淡，悬停说明原因。
+      .when(!clickable && !mcp, (el) => el.cursor_not_allowed().border_dashed().opacity(0.55))
       .border_1().border_color(hasIt ? "#8fd19e" : pal.borderSoft)
       .bg(hasIt ? (pal.dark ? "#1b3a24" : "#e6f9ec") : pal.secTop)
       .text_size(10.5).font_semibold()
       .text_color(hasIt ? "#1f7a34" : pal.headSub)
       .when(disabled, (el) => el.opacity(0.45))
-      .tooltip(tip)
+      .tooltip(tipText || tip)
       .on_click((_e, cx) => { if (clickable && !disabled) onClick(cx); })
       .child(hasIt ? `✓ ${agentName}` : `+ ${agentName}`);
   }
@@ -219,12 +272,16 @@ export default class HualunArmory extends View {
     const agents = this.data.agents || [];
     const q = (this.searchIn.value() || "").trim().toLowerCase();
 
-    const skills = (this.data.skills || []).filter((s) => {
+    const counts = agentCounts(this.data.skills, agents);
+    const skills = sortForAgent((this.data.skills || []).filter((s) => {
       if (this.scopeFilter !== "all" && s.scope !== this.scopeFilter) return false;
       if (this.agentFilter !== "all" && !(s.presentAgents || []).includes(this.agentFilter)) return false;
       if (q && !matchQuery(q, s.name, s.title, s.desc)) return false;
       return true;
-    });
+    }), this.agentFilter);
+    // Skill 的确认条出现在所点那一行下面；只有那一行不在当前列表里时才放到顶部。
+    const inlineConfirm = this.tab === "skills" && /^skill-/.test(this.confirmAct?.kind || "") &&
+      skills.some((s) => s.name === this.confirmAct.name);
 
     const mcps = (this.data.mcps || []).filter((m) => {
       if (q && !matchQuery(q, m.name, m.title, m.detail)) return false;
@@ -330,7 +387,7 @@ export default class HualunArmory extends View {
           .child(this.renderChip(pal, "arm-s-excl", `单家独有 (${sum.skillExclusive ?? 0})`, this.scopeFilter === "exclusive", (_e, cx) => { this.scopeFilter = "exclusive"; cx.notify(); }))
           .child(div().w(1).h(14).bg(pal.borderSoft).mx(2))
           .child(this.renderChip(pal, "arm-a-all", "全部 Agent", this.agentFilter === "all", (_e, cx) => { this.agentFilter = "all"; cx.notify(); }))
-          .children(agents.map((ag) => this.renderChip(pal, `arm-a-${ag}`, ag, this.agentFilter === ag, (_e, cx) => { this.agentFilter = ag; cx.notify(); }))))
+          .children(agents.map((ag) => this.renderChip(pal, `arm-a-${ag}`, `${ag} (${counts[ag] ?? 0})`, this.agentFilter === ag, (_e, cx) => { this.agentFilter = ag; cx.notify(); }))))
         // Drag-to-share drop zone (only shown while dragging to keep UI airy)
         .when(Boolean(this.draggingSkill), (z) => z.child(div().id("arm-drop-zone").mx(10).mb(6).px(10).h(34).flex().items_center().justify_center().rounded(4)
           .border_1().border_color(this.dropHover ? "#1f7a34" : "#5cb85c")
@@ -354,14 +411,8 @@ export default class HualunArmory extends View {
         .child(this.renderChip(pal, "arm-tl-all", `全部本地工具 (${sum.toolTotal ?? 0})`, !this.onlyLinkedTools, (_e, cx) => { this.onlyLinkedTools = false; cx.notify(); }))
         .child(div().flex_1())
         .child(div().text_size(11).text_color(pal.headSub).child("点击绿色/灰色 Agent 徽章即可手动加入或移出共享名单"))))
-      // Confirmation banner
-      .when(Boolean(this.confirmAct), (el) => el.child(h_flex().w_full().px(12).py(8).gap(8).items_center()
-        .bg(isDelConfirm ? (pal.dark ? "#4a1b1b" : "#fff1f0") : (pal.dark ? "#3b2f10" : "#fff8d6"))
-        .border_b(1).border_color(isDelConfirm ? "#e58c86" : "#d4a017")
-        .child(div().flex_1().text_size(12).font_semibold().text_color(isDelConfirm ? "#cf1322" : (pal.dark ? "#fde68a" : "#7a4d00"))
-          .child(this.confirmAct.label))
-        .child(this.renderActionBtn(pal, "arm-cfm-yes", "确认执行", isDelConfirm ? "danger" : "green", false, (cx) => this.runAction(cx, this.confirmAct)))
-        .child(this.renderActionBtn(pal, "arm-cfm-no", "取消", "normal", false, (cx) => { this.confirmAct = null; cx.notify(); }))))
+      // Confirmation banner（Skill 行的确认条在行内显示）
+      .when(Boolean(this.confirmAct) && !inlineConfirm, (el) => el.child(this.renderConfirm(pal, isDelConfirm, "top").border_b(1)))
       // Error banner
       .when(Boolean(this.error), (el) => el.child(div().w_full().px(12).py(8).bg("#fff1f0").border_b(1).border_color("#ffa39e")
         .text_size(12).text_color("#cf1322").child(this.error)))
@@ -376,7 +427,7 @@ export default class HualunArmory extends View {
             const busy = this.busyKey === s.name;
             const isDraggingThis = this.draggingSkill?.name === s.name;
             const firstExclAgent = (s.exclusiveAgents || [])[0] || "";
-            return h_flex().id(`arm-sk-${i}`).w_full().px(9).py(7).gap(8).items_center().rounded(4)
+            const row = h_flex().id(`arm-sk-${i}`).w_full().px(9).py(7).gap(8).items_center().rounded(4)
               .bg(isDraggingThis ? "#eefdf1" : pal.msgBg)
               .border_1().border_color(isDraggingThis ? "#5cb85c" : pal.borderSoft)
               .when(s.scope === "exclusive" && Boolean(firstExclAgent), (row) => row.child(
@@ -417,7 +468,7 @@ export default class HualunArmory extends View {
                       } else {
                         this.runAction(cx, { kind: "skill-toggle", name: s.name, agent: ag, enable: true, busyKey: s.name });
                       }
-                    });
+                    }, false, agentToggleTip(s, ag, hasIt));
                   }))))
               .child(this.renderActionBtn(pal, `arm-ins-${i}`, "📎 用这个", "normal", busy, () => {
                 const label = s.title && s.title !== s.name ? `「${s.title}」（${s.name}）` : `「${s.name}」`;
@@ -432,13 +483,16 @@ export default class HualunArmory extends View {
               .when(s.name !== "skill-share", (t) => t.child(
                 this.renderActionBtn(pal, `arm-sdel-${i}`, "🗑", "danger", busy, (cx) => {
                   if (s.inShared) {
-                    this.confirmAct = { kind: "skill-delete", name: s.name, scope: "shared", label: `确认删除共享 Skill「${s.name}」？会解除各 Agent 链接并把原件移进废纸篓` };
+                    this.confirmAct = { kind: "skill-delete", name: s.name, scope: "shared", label: deleteLabel(s) };
                   } else {
-                    this.confirmAct = { kind: "skill-delete", name: s.name, scope: "agent", agent: firstExclAgent, label: `确认删除 ${firstExclAgent} 独有 Skill「${s.name}」？（移进废纸篓）` };
+                    this.confirmAct = { kind: "skill-delete", name: s.name, scope: "agent", agent: firstExclAgent, label: deleteLabel(s) };
                   }
                   cx.notify();
                 }).tooltip("安全删除（移进废纸篓）")
               ));
+            if (!(inlineConfirm && this.confirmAct?.name === s.name)) return row;
+            return v_flex().id(`arm-skw-${i}`).w_full().gap(0).child(row)
+              .child(this.renderConfirm(pal, isDelConfirm, `row-${i}`).rounded(4).border_1());
           })))
         // 1.5 Candidate Skills list
         .when(this.tab === "candidates", (el) => el

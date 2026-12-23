@@ -3,12 +3,14 @@ const src=fs.readFileSync(process.env.BG_UI_SOURCE||__dirname+"/../mods/hualun-b
 function mount(){
  const click={},labels={},calls=[],commands=[],cx={notify(){}},replies=[],texts=[];
  const el=()=>new Proxy({},{get:(t,k,o)=>(...args)=>{
+   if(k==="id")t.id=args[0];
+   if(k==="on_click"&&String(t.id).startsWith("ah-"))click[t.id]=()=>args[0](null,cx);
    if(k==="when"&&args[0])args[1](o);
    if(k==="child"&&typeof args[0]==="string")texts.push(args[0]);
    return o;
  }});
  const View=Function("div","h_flex","v_flex","Input","notify","home","exec","fmtMem","run",
-  "return class {"+src.slice(src.indexOf("  async loadCenter("),src.indexOf("  render(cx) {"))+"}")(el,el,el,{new:el},()=>{},()=>"/mock",
+  "return class {"+src.slice(src.indexOf("  archiveHome("),src.indexOf("  render(cx) {"))+"}")(el,el,el,{new:el},()=>{},()=>"/mock",
   async (bin,args)=>{calls.push(args);return{code:0,stdout:JSON.stringify(replies.shift())}},String,cmd=>commands.push(cmd));
  const v=new View();
  Object.assign(v,{center:"history",query:{term:"",page:0},selected:new Set(),findCenter:{value:()=>"",set_value(){}},
@@ -540,7 +542,7 @@ test("接回已结束清单恢复原按钮，未返回时切走不自动取消�
  // clean-plan 未返回时切走：绝不自动发 clean-cancel
  let release1=null;
  const View=Function("div","h_flex","v_flex","Input","notify","home","exec","fmtMem",
-  "return class {"+src.slice(src.indexOf("  async loadCenter("),src.indexOf("  render(cx) {"))+"}")(
+  "return class {"+src.slice(src.indexOf("  archiveHome("),src.indexOf("  render(cx) {"))+"}")(
    ()=>new Proxy({},{get:(t,k,o)=>(...a)=>{if(k==="when"&&a[0])a[1](o);return o;}}),
    ()=>new Proxy({},{get:(t,k,o)=>(...a)=>{if(k==="when"&&a[0])a[1](o);return o;}}),
    ()=>new Proxy({},{get:(t,k,o)=>(...a)=>{if(k==="when"&&a[0])a[1](o);return o;}}),
@@ -616,4 +618,42 @@ test("旧blocked清单点重新检查走clean-plan换新id，刷新列表覆盖�
  replies.push({done:1,message:"已取消"},{rows:[{key:"p1",title:"旧阻项目",source:"test",path:"/mock/p1",category:"未分类",detail:[]}]});
  await tap("clean-cancel");
  assert.deepEqual(calls[3],["clean-cancel","new-rdy"]);
+});
+
+test("上下文首页先确认收费范围，查看建议和确认回收各自独立",async()=>{
+ const {v,draw,click,calls,replies}=mount();
+ Object.assign(v.query,{view:"value",only:false,days:0,source:"",old:false});
+ v.centerData={online:true,total:4,eligible:3,pending:2,suggested:1,pendingScope:"scope",groups:[],statusCounts:{"历史":3,"使用中":1}};
+ const jobs=[];
+ v.startJob=(kind,keys)=>jobs.push([kind,keys]);
+ draw();click["ah-analyze"]();assert.deepEqual(jobs,[]);
+ draw();click["ah-analyze"]();assert.deepEqual(jobs,[["smart-clean",["scope"]]]);
+ replies.push({online:true,rows:[{key:"a",can:true,advice:"建议清理",source:"Claude",size:3,status:"历史"}],total:1});
+ draw();await click["ah-suggestions"]();assert.equal(JSON.parse(calls[0][1]).suggestedOnly,true);
+ draw();click["ah-pick-a"]();draw();click["ah-move"]();assert.equal(jobs.length,1);
+ draw();await click["ah-move"]();assert.deepEqual(jobs[1],["put-advised",["a"]]);
+});
+
+test("首页分两组展示，点击已归档和待分析进入相应列表",async()=>{
+ for(const [label,view] of [["已归档",""],["待分析","value"]]){
+  const {v,draw,click,replies,calls,texts}=mount();
+  Object.assign(v.query,{view:"value",status:""});
+  v.centerData={total:7,online:true,statusCounts:{"当前打开":1,"休眠":1,"已归档":5},pending:2,kept:1,suggested:0,protected:2};
+  draw();
+  for(const name of ["当前打开","休眠","已归档","待分析","建议保留","建议清理","不参与清理"])assert.ok(click["ah-state-"+name]);
+  assert(!texts.some(x=>/历史|可分析|未分析|保护或只读|已保留/.test(x)));
+  replies.push({rows:[]});await click["ah-state-"+label]();
+  const q=JSON.parse(calls[0][1]);
+  assert.equal(q.status,label);assert.equal(q.view,view);assert.equal(q.simpleStates,true);
+ }
+});
+test("项目页一键清理不传任意路径，防止重复启动并显示结果",async()=>{
+ const {v,cx,replies,tap,calls,texts,draw}=mount();
+ v.center="projects";v.centerData={rows:[]};
+ replies.push({id:"junk1"});
+ await tap("project-junk");await tap("project-junk");
+ assert.deepEqual(calls,[["job-start","project-junk"]]);
+ v.afterJob=()=>{};
+ v.applyJobs([{id:"junk1",kind:"project-junk",status:"done",message:"已移入系统废纸篓 2 个文件"}],cx);
+ draw();assert.ok(texts.includes("已移入系统废纸篓 2 个文件"));
 });

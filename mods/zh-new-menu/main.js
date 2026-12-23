@@ -1,8 +1,8 @@
 // 基于 Herdr 自带的 new-menu 插件修改（Herdr 0.1.18），原代码 Apache-2.0，见 licenses/Herdr-Apache-2.0.txt。
-// 改动：汉化界面文字。本文件不适用本项目的 PolyForm 非商用许可，仍按 Apache-2.0。
+// 改动：汉化界面文字，按管家开关启动 Agent。本文件不适用本项目的 PolyForm 非商用许可，仍按 Apache-2.0。
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, spaces, panes, knownAgents, run, openOverlay, closeOverlay, props, window, keys, shared, setShared } from "herdr";
+import { exec, home, notify, theme, spaces, panes, knownAgents, run, openOverlay, closeOverlay, props, window, keys, shared, setShared } from "herdr";
 
 // The last agents each machine reported, shown at once while knownAgents() checks again.
 const KNOWN = "new-menu.agents";
@@ -40,11 +40,37 @@ export default class NewMenu extends View {
       cx.notify();
     });
   }
-  row(id, icon, name, action, hint = "", enabled = true) {
+  launchAgent(agent, space, cx) {
+    if (this.launching) return;
+    this.launching = true;
+    const overlay = props().overlay;
+    cx.spawn(async () => {
+      try {
+        const r = await exec(home()+"/.local/bin/herdr-model-switch", ["guard-argv", "--", ...agent.run]);
+        const argv = JSON.parse(r.stdout);
+        if (r.code !== 0 || !Array.isArray(argv) || !argv[0] || !argv.every(x => typeof x === "string")) {
+          notify({title:argv?.error || "无法核实管家启动命令，已停止",level:"warning"});
+          return;
+        }
+        const changed = JSON.stringify(argv) !== JSON.stringify(agent.run);
+        if (space?.machine && changed) {
+          notify({title:"无法核实远端接替模型，已停止",level:"warning"});
+          return;
+        }
+        run("tab.new", { name: changed ? argv[0] : agent.name, space: space?.id, argv });
+        closeOverlay(overlay);
+      } catch {
+        notify({title:"无法核实管家启动命令，已停止",level:"warning"});
+      } finally {
+        this.launching = false;
+      }
+    });
+  }
+  row(id, icon, name, action, hint = "", enabled = true, deferClose = false) {
     const t = theme();
     return h_flex().id(id).h(31).px(9).gap(10).rounded(7).items_center().flex_none()
       .text_color(enabled ? t.foreground : t.dim).when(enabled, el => el.hover(s => s.bg(t.selected)))
-      .on_click(() => { if (enabled) { closeOverlay(props().overlay); action(); } })
+      .on_click((_e, cx) => { if (enabled) { if (!deferClose) closeOverlay(props().overlay); action(cx); } })
       .child(icon).child(div().flex_1().child(name)).child(div().text_size(11).text_color(t.dim).child(hint));
   }
   render() {
@@ -54,18 +80,17 @@ export default class NewMenu extends View {
     const choices = this.failed ? installed : [...installed, ...this.agents.filter(a => !a.installed).slice(0, 2)];
     return v_flex().min_h(0).w_full().h(Math.min(491, 167 + Math.max(1, choices.length + (this.failed ? 1 : 0)) * 31)).bg(t.popover).p(5).text_size(12.8)
       .id("new-menu").track_focus(this.handle)
-      .on_key_down((e) => {
+      .on_key_down((e, cx) => {
         if (e.modifiers.control || e.modifiers.platform || e.modifiers.alt) return;
         const agent = /^[1-9]$/.test(e.key) ? installed[Number(e.key) - 1] : null;
         if (!agent) return;
-        closeOverlay(props().overlay);
-        run("tab.new", { name: agent.name, space: space?.id, argv: agent.run });
+        this.launchAgent(agent, space, cx);
       })
       .child(this.row("terminal", svg("icons/shell.svg").size(14), "终端", () => run("tab.new", { space: space?.id }), shortcut("tab.new")))
       .child(div().px(9).pt(8).pb(4).text_size(11).text_color(t.dim).child("开一个 Agent"))
       .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar()
         .children(choices.map((a, i) => this.row(a.key, a.tint ? svg(a.icon).size(14).text_color(t.foreground) : image(a.icon).size(14), a.name,
-          () => run("tab.new", { name: a.name, space: space?.id, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : "") : "未安装", a.installed)))
+          cx => this.launchAgent(a, space, cx), a.installed ? (i < 9 ? String(i + 1) : "") : "未安装", a.installed, true)))
         .when(this.failed || this.agents.length === 0, el => el.child(div().px(9).py(6).text_color(t.dim).child(this.failed ? "没能检查已装的 Agent" : "正在检查已装的 Agent…"))))
       .child(div().h(1).mx(4).my(5).bg(t.border))
       .child(this.row("space", div().w(14).child("+"), "新项目", () => run("space.new"), shortcut("space.new")))

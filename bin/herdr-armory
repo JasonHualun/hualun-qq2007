@@ -91,6 +91,7 @@ def load_agents(shared_dir: Path, include_workbuddy: bool = False) -> list:
     if not agents:
         for disp, p in DEFAULT_AGENT_DIRS:
             if p.exists():
+                seen_dirs.add(str(p))
                 agents.append({"name": disp, "rawName": disp, "dir": str(p)})
     return agents
 
@@ -502,11 +503,13 @@ def skill_share_script(shared_dir: Path) -> Path:
     return shared_dir / "skill-share" / "scripts" / "skill_share.sh"
 
 
-def run_skill_share(shared_dir: Path, *args) -> str:
+def run_skill_share(shared_dir: Path, *args, agent: str = "") -> str:
     sc = skill_share_script(shared_dir)
     if not sc.exists():
         raise RuntimeError("找不到 skill_share.sh 脚本")
-    r = subprocess.run(["bash", str(sc), *args], capture_output=True, text=True)
+    # 没登记的 Agent 目录由脚本按 SKILL_SHARE_AGENT 认名字；已登记的照旧用登记名。
+    env = {**os.environ, "SKILL_SHARE_AGENT": agent.lower()} if agent else None
+    r = subprocess.run(["bash", str(sc), *args], capture_output=True, text=True, env=env)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or r.stdout.strip() or f"skill_share 执行失败 ({r.returncode})")
     return r.stdout.strip()
@@ -611,7 +614,7 @@ def do_skill_toggle(name: str, agent_name: str, enable: bool, include_workbuddy:
     agents = load_agents(shared_dir, include_workbuddy=include_workbuddy)
     ag = find_agent_obj(agents, agent_name)
     cmd = "link" if enable else "unlink"
-    run_skill_share(shared_dir, cmd, ag["dir"], name)
+    run_skill_share(shared_dir, cmd, ag["dir"], name, agent=ag["rawName"])
     run_skill_share(shared_dir, "sync")
     print(json.dumps({"ok": True, "message": f"已为 {ag['name']} {'接入' if enable else '解除'} Skill「{name}」"}, ensure_ascii=False))
 
@@ -631,7 +634,7 @@ def do_skill_promote(name: str, agent_name: str, include_workbuddy: bool = False
     for other in agents:
         if other["dir"] != ag["dir"]:
             try:
-                run_skill_share(shared_dir, "link", other["dir"], name)
+                run_skill_share(shared_dir, "link", other["dir"], name, agent=other["rawName"])
             except Exception:
                 pass
     run_skill_share(shared_dir, "sync")

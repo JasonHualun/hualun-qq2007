@@ -23,22 +23,23 @@ import sys
 import time
 
 
-def _hq_data():
-    """Hualun QQ2007 的数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。"""
-    import json as _j, os as _o
+# 所有入口都从同一份管家配置读取接替关系。配置损坏时不能退回默认目录启动。
+import runpy
+try:
+    _switch = runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "herdr-model-switch"))
+    normalize = _switch["normalize"]
+    HQ_DATA = str(_switch["data_dir"]())
+except (KeyError, OSError, ValueError, TypeError, AttributeError) as exc:
+    print(json.dumps({"ok": False, "error": f"无法读取管家模型管理：{exc}"}, ensure_ascii=False))
+    sys.exit(1)
+
+
+def route(source, bot=None):
     try:
-        with open(_o.path.expanduser("~/.config/herdr-app/hualun-qq2007.json"), encoding="utf-8") as fh:
-            d = _j.load(fh).get("dataDir")
-        if isinstance(d, str) and d.startswith("~/"):
-            d = _o.path.expanduser("~") + d[1:]
-        if isinstance(d, str) and _o.path.isabs(d):
-            return _o.path.normpath(d)
-    except Exception:
-        pass
-    return _o.path.expanduser("~/.claude/herdr-quota")
+        return _switch["routed"](HQ_DATA, source, bot)
+    except (ValueError, TypeError, OSError) as exc:
+        raise CliError(f"管家无法接替：{exc}") from None
 
-
-HQ_DATA = _hq_data()
 
 HOME = os.path.expanduser("~")
 FRIENDS_FILE = os.path.join(HQ_DATA, "friends.json")
@@ -46,10 +47,10 @@ MODELS_FILE = os.path.join(HQ_DATA, "models.json")
 NEW_CHAT_BIN = os.path.join(HOME, ".local/bin/herdr-new-chat")
 HC_BIN = "hc"
 
-SUPPORTED_PROVIDERS = ("claude", "gemini", "codex", "pi", "ollama", "deepseek", "codebuddy", "doubao", "grok")
+SUPPORTED_PROVIDERS = ("claude", "gemini", "codex", "pi", "ollama", "deepseek", "codebuddy", "doubao")
 # 每家 provider 实际要启动的命令（检查有没有装用）
 # deepseek：用 Claude Code 外壳跑 DeepSeek 的 deepseek-code 启动器（单独配置目录，见 docs/INSTALL.md）
-PROVIDER_CMD = {"claude": "claude", "gemini": "agy", "codex": "codex", "pi": "pi", "ollama": "ollama", "deepseek": "deepseek-code", "codebuddy": "codebuddy", "doubao": "doubao", "grok": "grok"}
+PROVIDER_CMD = {"claude": "claude", "gemini": "agy", "codex": "codex", "pi": "pi", "ollama": "ollama", "deepseek": "deepseek-code", "codebuddy": "codebuddy", "doubao": "doubao"}
 SHELL_NAMES = {"zsh", "bash", "fish", "sh", "dash", "-zsh", "-bash", "-sh", "login"}
 # ollama 模型名只许这些字符（如 qwen3:8b、library/llama3.2:latest），不许以 - 开头
 OLLAMA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -178,8 +179,11 @@ def send_when_ready(addr, text, pid, wait=25.0):
     while time.time() < deadline:
         g = hc_get(addr)
         if g:
-            fg = fg_name(g)
+            fg = os.path.basename(fg_name(g))
             is_shell = fg in SHELL_NAMES
+            active = normalize(fg)
+            if active in SUPPORTED_PROVIDERS and active != pid and not (pid == "deepseek" and active == "claude"):
+                return False, "前台模型已变，未发送消息"
             if state_of(g) in ("idle", "done") and not is_shell:
                 ready = True
                 break
@@ -198,6 +202,11 @@ def send_when_ready(addr, text, pid, wait=25.0):
         time.sleep(0.5)
     if not ready:
         return False, why
+    try:
+        if route(pid) != pid:
+            return False, "该模型已暂停，未发送消息"
+    except CliError as exc:
+        return False, str(exc)
     r = run_cmd([HC_BIN, "send", addr, text], timeout=15)
     if r.returncode != 0:
         return False, human_err(r.stderr or r.stdout)
@@ -264,7 +273,7 @@ def build_launch_argv(pv, submodel=None, level=None, persona=""):
             full = "gemini-4-neon-medium"
         return ["agy", "--model", full]
     if pid == "codex":
-        argv = ["codex", "--no-daemon"]
+        argv = ["codex", "--no-daemon", "-c", "notice.hide_rate_limit_model_nudge=true"]
         if m:
             argv += ["--model", m]
         if lv:
@@ -307,9 +316,6 @@ def build_launch_argv(pv, submodel=None, level=None, persona=""):
         return argv
     if pid == "doubao":
         return ["doubao", *(["--model", m] if m else []), *(["--effort", lv] if lv else [])]
-    if pid == "grok":
-        import uuid
-        return ["grok", *(["--model", m] if m else []), "--no-auto-update", "--session-id", str(uuid.uuid4())]
     if pid == "ollama":
         model_name = m or pv.get("defaultModel") or ""
         if not model_name:
@@ -388,23 +394,28 @@ def main():
         member_bots.append(b)
 
     models_cfg = load_models()
-    if os.path.exists(os.path.join(HQ_DATA, "model-switch.json")):
-        import runpy
-        resolve = runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "herdr-model-switch"))["routed"]
-        try:
-            for i, member in enumerate(member_bots):
-                previous = member.get("model") or models_cfg.get("defaultProvider")
-                target = resolve(HQ_DATA, previous, member)
-                if target != previous:
-                    member_bots[i] = dict(member, model=target, submodel=None, level=None)
-        except ValueError as exc:
-            raise CliError(str(exc))
+    sources = [normalize(b.get("model") or models_cfg.get("defaultProvider") or "") for b in member_bots]
     # 谁能改文件：序号或 Bot id
     edit_keys = {x.strip() for x in str(args.can_edit or "").split(",") if x.strip()}
     can_edit = {i for i, b in enumerate(member_bots, 1) if str(i) in edit_keys or str(b.get("id") or "") in edit_keys}
     bad_keys = edit_keys - {str(i) for i in can_edit} - {str(member_bots[i - 1].get("id")) for i in can_edit}
     if bad_keys:
         fail("--can-edit 里有对不上的：%s（写成员序号或 Bot id）" % "、".join(sorted(bad_keys)))
+    # 先检查所有接替目标，再开群主。不能将只读成员接替成实际可写的客户端。
+    for i, (source, bot) in enumerate(zip(sources, member_bots), 1):
+        target = route(source, bot)
+        if target == source:
+            member_bots[i - 1] = dict(bot, model=target)
+            continue
+        pv = resolve_provider(models_cfg, target)
+        argv = build_launch_argv(pv)
+        if i not in can_edit:
+            if target == "claude":
+                if not os.access(os.path.expanduser("~/.local/bin/herdr-readonly-guard"), os.X_OK):
+                    raise CliError("接替目标缺少只读门卫，未建群")
+            elif target != "codex" and os.path.basename(argv[0]) != "herdr-local-dsh":
+                raise CliError(f"接替目标 {target} 无法保证只读，未建群")
+        member_bots[i - 1] = dict(bot, model=target, submodel=None, level=None)
     if args.mode == "free" and any(i not in can_edit and (b.get("model") or models_cfg.get("defaultProvider")) == "codex"
                                    for i, b in enumerate(member_bots, 1)):
         fail("只读 Codex 成员不能互发消息，请选主持人模式")
@@ -453,6 +464,19 @@ def main():
         host_cwd = host_cwd or (g_host.get("foreground") or {}).get("cwd") or g_host.get("cwd") or os.getcwd()
         where = (g_host.get("labels") or {}).get("where") or ""
         host_name = where.split(" / ")[-1] if " / " in where else (g_host.get("title") or host_addr)
+
+    if not host_provider:
+        host_argv = g_host.get("argv") or []
+        host_cmd = os.path.basename(str(host_argv[0])) if host_argv else ""
+        status = g_host.get("status")
+        app = status.get("app") if isinstance(status, dict) else ""
+        for name in (host_cmd, os.path.basename(fg_name(g_host)), app):
+            candidate = normalize(name or "")
+            if candidate in SUPPORTED_PROVIDERS:
+                host_provider = candidate
+                break
+    if host_provider and route(host_provider) != host_provider:
+        raise CliError("当前群主模型已暂停，请先由接替模型开群", host_addr=host_addr)
 
     group_name = args.name or f"{host_name} 协作群"
 
@@ -525,6 +549,8 @@ def main():
                 argv.append("--read-only")
             elif codex_read:
                 argv[2:2] = ["--sandbox", "read-only", "--ask-for-approval", "never"]
+            elif not editable and provider == "ollama" and provider != sources[i - 1]:
+                raise CliError("接替目标缺少只读启动器，未启动")
             elif not editable and provider in ("claude", "deepseek"):
                 # 门卫不在时 Claude Code 会把钩子出错当成放行，所以先确认它在，不在就不拉这个成员
                 if not os.access(os.path.expanduser("~/.local/bin/herdr-readonly-guard"), os.X_OK):
@@ -553,7 +579,12 @@ def main():
             "--", *argv,
         ]
         try:
+            if route(sources[i - 1], bot) != provider:
+                raise CliError("管家接替已变化，未启动该成员")
             rr = run_cmd(hc_cmd, timeout=15)
+        except CliError as exc:
+            failed.append({"bot": bot.get("id"), "name": bot.get("name"), "error": str(exc)})
+            continue
         except subprocess.TimeoutExpired:
             failed.append({"bot": bot.get("id"), "name": bot.get("name"), "error": "hc run 超时没回应"})
             continue

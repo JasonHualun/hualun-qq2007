@@ -6,7 +6,7 @@ description: 在 Herdr 里开一个 Gemini（Antigravity 的 agy 命令行）子
 # Herdr 的 Gemini 子对话
 
 开子对话、等待、收尾的通用做法见 `herdr-subchat`，本文件只写 Gemini 的不同之处。
-本机没装 `agy`（`command -v agy` 找不到）就告诉__CALLNAME__，不要改用别的模型顶替。
+先按 `herdr-subchat` 核实 `herdr-model-switch resolve gemini`。只有返回 gemini 才探测或使用 agy，缺少命令就停。若已暂停，普通文字任务由下方受管入口转换；涉及音视频、专用工具、账号、会话续接等不能等价转交时停，不直接运行 agy。
 
 ## 红线（用的是__CALLNAME__自己的 Gemini 账号，被风控了很麻烦）
 
@@ -18,13 +18,14 @@ description: 在 Herdr 里开一个 Gemini（Antigravity 的 agy 命令行）子
 ## 启动
 
 ```
-hc run --bg --json --name <英文名> --label "qq.nick=<中文名>" --cwd <目录> agy --model gemini-4-neon-medium -i "<任务>"
+herdr-model-switch run --bg --json --keep --name <英文名> --label "qq.nick=<中文名>" --cwd <目录> agy --model gemini-4-neon-medium -i "<任务>"
 ```
 
 - 任务必须跟在 `-i` 后面；直接放在命令末尾会报 `unexpected argument` 退出。
-- 模型默认 `gemini-4-neon-medium`；__CALLNAME__点名别的模型时，用 `agy models` 查准确名字。
+- 实际使用 Gemini 时模型默认 `gemini-4-neon-medium`；__CALLNAME__点名别的模型时，用 `agy models` 查准确名字。
 - Gemini 会自动读它自己的规则文件（`~/.gemini/` 下的 `GEMINI.md`，有就读），不用把你的规矩再写一遍，只写任务本身。
 - `--name` 只能用英文、数字、`-`、`_`；中文名放 `qq.nick` 标签里，界面上显示中文名。
+- 一次性纯文字小活按 `herdr-subchat`「无状态临时工」给脚本传 gemini，保留上面的隐私和频率限制。
 
 ## 任务写法
 

@@ -10,27 +10,47 @@ import tempfile
 
 # models.json chooses which providers appear. Only native launchers are eligible.
 BINS = {"claude": "claude", "codex": "codex", "gemini": "agy", "pi": "pi",
-        "ollama": "ollama", "codebuddy": "codebuddy", "doubao": "doubao", "grok": "grok"}
+        "ollama": "ollama", "codebuddy": "codebuddy", "doubao": "doubao"}
+
+
+def normalize(provider):
+    return {"claude-code":"claude", "claude-real":"claude", "agy":"gemini",
+            "antigravity":"gemini","cbc":"codebuddy", "herdr-local-dsh":"ollama"}.get(provider,provider)
+
+
+def present(path):
+    # Only a genuinely absent file permits the original unconfigured behavior.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def data_dir():
     pointer = Path.home() / ".config/herdr-app/hualun-qq2007.json"
-    if pointer.exists():
-        configured = Path(json.loads(pointer.read_text()).get("dataDir") or ".").expanduser()
-        if configured.is_absolute():
-            return configured
+    if present(pointer):
+        data = json.loads(pointer.read_text())
+        value = data.get("dataDir") if isinstance(data,dict) else None
+        if not isinstance(value,str) or not value.startswith(("/","~/")):
+            raise ValueError("管家 dataDir 无效，未派发")
+        configured = Path(value).expanduser()
+        if not configured.is_dir():
+            raise ValueError("管家数据目录不可用，未派发")
+        return configured
     return Path.home() / ".claude/herdr-quota"
 
 
 def read_routes(root):
     file = Path(root) / "model-switch.json"
-    routes = json.loads(file.read_text()) if file.exists() else {}
+    routes = json.loads(file.read_text()) if present(file) else {}
     if not isinstance(routes, dict) or any(k not in BINS or v not in BINS or v in routes for k, v in routes.items()):
         raise ValueError("接替设置有误，请先检查 model-switch.json")
     return routes
 
 
 def routed(root, provider, bot=None):
+    provider = normalize(provider)
     target = read_routes(root).get(provider, provider)
     if target != provider and bot and bot.get("requiresMedia"):
         raise ValueError("原音视频岗位暂停，不能自动转交")
@@ -138,7 +158,142 @@ def update(root, args):
     return result
 
 
+# hc run is also used for arbitrary programs. Only interpret its option prefix;
+# never split a user's task, re-evaluate a shell fragment or retry a launch.
+def split_run(args):
+    labels = {}
+    i = 0
+    while i < len(args):
+        opt, sep, value = args[i].partition("=")
+        if opt == "--":
+            return i+1, labels
+        if not opt.startswith("-") or opt in ("-h","--help"):
+            break
+        i += 1
+        if opt in ("--name","--cwd","--on","--label","--parent","--timeout"):
+            if not sep:
+                if i == len(args):
+                    raise ValueError("hc run 缺少参数")
+                value = args[i]
+                i += 1
+            if opt == "--label":
+                k, _, v = value.partition("=")
+                labels[k] = v
+            if opt == "--on":
+                labels["_remote"] = True
+        elif opt not in ("--json","--no-parent","--no-notify","--outlive-parent","--rm","--keep","--bg"):
+            raise ValueError("无法识别 hc run 选项，请核实后再派活")
+    return i, labels
+
+
+def replacement(source, target, tail, labels):
+    # Only translate a plain first turn. Session IDs, custom prompts, permissions,
+    # role metadata and model flags are not interchangeable between providers.
+    if source not in ("claude","codex","gemini") or target not in ("claude","codex","gemini"):
+        raise ValueError("该模型不能安全接替普通子对话")
+    if any(k in labels for k in ("qq.group","qq.bot","qq.session","qq.flags","qq.agent",
+                                  "qq.model","qq.requiresMedia","revive.agent","herdr.launcher")):
+        raise ValueError("原模型暂停，带角色或会话配置的任务请从专用入口重新派发")
+    if labels.get("qq.perm","edit") not in ("read","edit"):
+        raise ValueError("无法确认原对话权限")
+    if labels.get("qq.perm") == "read" and target != "codex":
+        raise ValueError("接替方不能保证只读")
+    tail = list(tail)
+    while tail and tail[0].startswith("-"):
+        flag = tail.pop(0)
+        if flag in ("--model","--effort","-m") and tail and not tail[0].startswith("-"):
+            tail.pop(0)
+        elif flag.startswith(("--model=","--effort=")):
+            continue
+        elif source == "gemini" and flag in ("-i","--prompt-interactive") and len(tail)==1:
+            break
+        elif flag == "--":
+            break
+        else:
+            raise ValueError("原模型暂停，无法安全转交原参数或权限，请使用专用入口")
+    if len(tail)>1 or (tail and (tail[0].startswith("-") or
+            (source=="codex" and tail[0] in ("resume","fork","exec","review","login","logout")))):
+        raise ValueError("原模型暂停，仅支持转交独立文字任务")
+    cmd = [BINS[target]]
+    if target == "codex" and labels.get("qq.perm") == "read":
+        cmd += ["--sandbox","read-only","--ask-for-approval","never"]
+    if target in ("claude","codex") and tail:
+        # A literal prompt such as "resume" must never be interpreted as a subcommand.
+        cmd.append("--")
+    if target == "gemini" and tail:
+        cmd.append("-i")
+    return cmd + tail
+
+
+def run_argv(args, strict=True):
+    import re
+    pos, labels = split_run(args)
+    if pos >= len(args) or args[pos] in ("-h","--help"):
+        return args
+    program = args[pos]
+    source = normalize(Path(program).name)
+    root = data_dir()
+    routes = read_routes(root)
+    # Template contents are expanded by the core, after this check.
+    template = (Path.home()/".config/herdr-core/templates"/(program+".md")
+                if re.fullmatch(r"[\w.-]+",program) else None)
+    if template and template.is_file():
+        if routes:
+            raise ValueError("存在暂停模型，无法保证角色模板的启动命令安全，请直接指定模型")
+        return args
+    if source not in BINS:
+        if strict:
+            raise ValueError("不支持的派活模型，请检查管家")
+        # Legacy shell strings are opaque. Never rewrite a quoted command.
+        if routes and (source in ("sh","zsh","bash","fish","env","command","exec") or
+                       any(c.isspace() for c in program)):
+            command = " ".join(args[pos:])
+            if any(normalize(w) in routes for w in re.findall(r"[a-zA-Z][\w-]*",command)):
+                raise ValueError("命令中含暂停模型，不能安全转交，请直接指定模型")
+        return args
+    target = routed(root, source)
+    if target == source:
+        return args
+    if labels.get("_remote"):
+        raise ValueError("不能核实远端的接替能力，已停止派活")
+    check_target(root, target)
+    result = args[:pos] + replacement(source, target, args[pos+1:], labels)
+    print(f"管家已暂停 {source}，由 {target} 接替",file=sys.stderr)
+    return result
+
+
+def check_target(root, target):
+    binary = BINS[target]
+    cfg = Path(root)/"models.json"
+    if present(cfg):
+        providers = json.loads(cfg.read_text())["providers"]
+        if not any(p["id"] == target for p in providers):
+            raise ValueError("接替模型未在管家配置，已停止派活")
+    local = Path.home()/".local/bin"/binary
+    if not shutil.which(binary) and not (local.is_file() and os.access(local,os.X_OK)):
+        raise ValueError("管家接替命令不可用，已停止派活")
+
+
+def launch(args, strict):
+    checked = run_argv(args,strict)
+    core = Path.home()/".local/bin/herdr-core"
+    if core.is_file():
+        os.execv(core, ["hc","run",*checked])
+    # Some installations only expose hc and do not use the optional compatibility shim.
+    hc = shutil.which("hc")
+    if strict and hc and Path(hc).resolve().name != "herdr-hc":
+        os.execv(hc, ["hc","run",*checked])
+    raise ValueError("找不到 herdr-core，未启动子对话")
+
+
 def main(args):
+    if args[:1] == ["guard-argv"]:
+        if len(args)<3 or args[1]!="--" or not args[2] or args[2].startswith("-"):
+            raise ValueError("无法核实启动参数，未派发")
+        print(json.dumps(run_argv(args[1:],False)[1:],ensure_ascii=False))
+        return
+    if args[:1] in (["run"],["guard-run"]):
+        return launch(args[1:],args[0]=="run")
     root = data_dir()
     if args[:1] == ["handover"]:
         import runpy
@@ -150,8 +305,16 @@ def main(args):
         handover = runpy.run_path(str(Path(__file__).resolve().with_name("herdr_model_handover.py")))["handover"]
         print(json.dumps(handover(root, *args[1:], read_routes, fresh=fresh), ensure_ascii=False))
         return
+    if args[:1] == ["resolve"] and len(args) != 2:
+        raise ValueError("用法：resolve 来源")
     if args[:1] == ["resolve"] and len(args) == 2:
-        print(routed(root, args[1]))
+        source = normalize(args[1])
+        if source not in BINS:
+            raise ValueError("未知模型")
+        target = routed(root,source)
+        if target != source:
+            check_target(root,target)
+        print(target)
         return
     if args == ["status"]:
         result = update(root, args)

@@ -25,7 +25,6 @@ SOURCES = {
     "Codex": (".codex/sessions","*/*/*/rollout-*.jsonl*"),
     "Codex归档": (".codex/archived_sessions","rollout-*.jsonl*"),
     "Gemini": (".gemini/antigravity-cli/brain","*/.system_generated/logs/transcript.jsonl"),
-    "Grok": (".grok/sessions","*/prompt_history.jsonl"),
     "Pi": (".pi/agent/sessions","*/*.jsonl"),
     "Hermes": (".hermes/sessions","*.json*"),
 }
@@ -39,8 +38,8 @@ SOURCES.update({
     "Antigravity 桌面": (".gemini/antigravity/brain","*/.system_generated/logs/transcript.jsonl"),
 })
 SOURCE_AGENT={"Gemini":"agy","Codex归档":"codex","DeepSeek Code":"ds",
-              "DeepSeek Harness":"dsh","Antigravity 桌面":"antigravity-desktop","Qoder CN":"qoder","Grok":"grok"}
-PROVIDER={"agy":"gemini","ds":"deepseek","doubao-cli":"doubao","claude-code":"claude","antigravity":"gemini","grok":"grok"}
+              "DeepSeek Harness":"dsh","Antigravity 桌面":"antigravity-desktop","Qoder CN":"qoder"}
+PROVIDER={"agy":"gemini","ds":"deepseek","doubao-cli":"doubao","claude-code":"claude","antigravity":"gemini"}
 EXTRA_ROOTS={"workbuddy":"Documents/Workbuddy/Projects","qoder":"Documents/Qoder/项目","dsh":"Documents/Deepseek harness","antigravity-desktop":"Documents/Antigravity/项目"}
 ROOTS.extend(HOME/path for path in EXTRA_ROOTS.values())
 DAYS = 86400
@@ -149,17 +148,6 @@ def mask_archives(entries,hide):
         os.replace(temp,DATA/"center-archive-hidden.json")
     finally:temp.unlink(missing_ok=True)
 
-def grok_title(title):
-    """Grok 终端标题「⚠ Action required - ⠙ - 当前动作 - 会话名 - grok」只取稳定的会话名；与 scripts/provider-identity.js 的 grokTitleOf 同一规则。
-    不是这种格式返回 None，拿不准返回空字符串。"""
-    segs=[x.strip() for x in re.split(r"\s+-\s+",str(title or ""))]
-    if len(segs)<2 or segs[-1].lower()!="grok":return None
-    last=max([i for i,x in enumerate(segs[:-1]) if x and "\u2800"<=x[0]<="\u28ff"],default=-1)
-    at=len(segs)-2
-    if last>=0 and at<=last+1:return ""
-    if re.fullmatch(r"(?:⚠\uFE0F?\s*)?Action required",segs[at],re.I):return ""
-    return re.sub(r"^[\W_]+","",segs[at]).strip()
-
 def records(include_hidden=False):
     hidden=[] if include_hidden else archive_masks()
     if bad_pointer:raise ValueError("管家目录设置不可读")
@@ -174,7 +162,6 @@ def records(include_hidden=False):
             session=str(z["session"])
             if kind=="归档" and [agent,session,z.get("at")] in hidden:continue
             title=z.get("title") or ""
-            if grok_title(title) is not None:title=grok_title(title) or ""
             yield dict(agent=agent,session=session,title=title,path=z.get("cwd") or "",
                        state=kind,archiveAt=z.get("at"),pinned=bool(z.get("pinned")))
 
@@ -189,7 +176,6 @@ def sid(source,p):
 def files():
     safe_parents={}
     for source,(folder,pattern) in SOURCES.items():
-        if source=="Grok":continue  # prompt_history 是命令索引，不是逐会话记录文件；由 grok_cli_sessions() 只读展开。
         for p in (HOME/folder).glob(pattern):
             if not p.name.endswith((".jsonl",".jsonl.zst",".json",".zstd")): continue
             try:
@@ -203,6 +189,10 @@ def files():
 
 def fingerprint(p,st):
     return digest(str(p),st.st_ino,st.st_dev,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+
+def review_fingerprint(p,st):
+    # 仅用于分析复用。挂载设备编号可能改变，移动文件仍用完整 fingerprint。
+    return digest("review-file-v2",str(p),st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
 
 def index_codex(*, pins_only=False):
     db=HOME/".codex/state_5.sqlite"
@@ -343,7 +333,7 @@ def file_facts(source,p,st):
     agent=SOURCE_AGENT.get(source,source.lower())
     parent=p.parents[2].name if source=="Cursor" else p.parent.name
     return (source,session,parent,p.parent.name,st.st_dev,st.st_ino,st.st_nlink,
-            st.st_mtime,st.st_size,eligible(source,p,session),digest(agent,session))
+            st.st_mtime,st.st_size,eligible(source,p,session),digest(agent,session),review_fingerprint(p,st))
 
 def raw_index():
     for source,p,st in files():
@@ -377,8 +367,14 @@ def read_index(mode):
             db=None
             return read_index("refresh")
         prev={k:json.loads(row) for k,row in db.execute("SELECT k,row FROM files")}
-        if any(not isinstance(x,list) or len(x)!=11 or x[0] not in SOURCES for x in prev.values()):
+        if any(not isinstance(x,list) or len(x) not in (11,12) or x[0] not in SOURCES for x in prev.values()):
             raise ValueError()
+        if mode in ("peek","read") and any(len(x)==11 for x in prev.values()):
+            if mode=="peek":return [],{"miss":True}
+            db.rollback()
+            db.close()
+            db=None
+            return read_index("refresh")
         if mode in ("peek","read"):
             return list(prev.items()),dict(cached=True,asOf=stamp[0])
         rows=[]
@@ -387,7 +383,7 @@ def read_index(mode):
             key=fingerprint(p,st)
             facts=prev.pop(key,None)
             # 同名附件目录的增删不会更新记录本身的时间。
-            if facts is None or facts[9]!=eligible(source,p,facts[1]):
+            if facts is None or len(facts)==11 or facts[9]!=eligible(source,p,facts[1]):
                 facts=file_facts(source,p,st)
                 changed.append((key,json.dumps(facts,ensure_ascii=False)))
             rows.append((key,facts))
@@ -419,7 +415,7 @@ def terminal_state(info):
     # Current foreground identity wins; a label can only supply a session for the same process and provider.
     aliases={"claude-code":"claude","claude-real":"claude","deepseek-code":"ds","deepseek":"ds",
              "gemini":"agy","antigravity":"agy","cbc":"codebuddy","herdr-local-dsh":"ollama","hualun-dsh":"ollama"}
-    valid={"claude","ds","agy","codex","grok","pi","codebuddy","doubao","ollama"}
+    valid={"claude","ds","agy","codex","pi","codebuddy","doubao","ollama"}
     def identity(value):
         word=str(value or "").replace("\\","/").rsplit("/",1)[-1].lower()
         word=re.sub(r"\.(?:exe|cmd)$","",word)
@@ -432,12 +428,6 @@ def terminal_state(info):
     verified=bool(pid and labels.get("qq.pid") and str(pid)==str(labels["qq.pid"]))
     if not agent and verified:agent=labelled
     session=labels.get("qq.session") if verified and labelled==agent else None
-    if agent=="grok":
-        for i,word in enumerate(argv[1:],1):
-            if word in ("--session-id","--resume","-s","-r") and i+1<len(argv):
-                session=argv[i+1];break
-            if any(str(word).startswith(flag+"=") for flag in ("--session-id","--resume","-s","-r")):
-                session=str(word).split("=",1)[1];break
     if agent in ("claude","ds") and labels.get("revive.session"):
         session=labels["revive.session"]
     if not session and agent=="claude" and str(pid).isdigit():
@@ -477,7 +467,7 @@ def add_status(rows,live):
     for row in rows:
         key=(row["provider"],row.get("identifier") or row.get("session"))
         state=live.get(key)
-        row["status"]=state or ("历史" if row.get("source")=="Grok" else row.get("state")) or ("归档" if row.get("archived") else "历史")
+        row["status"]=state or row.get("state") or ("归档" if row.get("archived") else "历史")
         if state:
             row["can"]=False
             if row["reason"] not in ("手动保护","置顶"):row["reason"]="使用中保护"
@@ -517,7 +507,7 @@ def history(index=None,ownership=None):
     seen=set()
     resolved_cwd={}
     for key,facts in entries:
-        source,session,parent,fallback,dev,ino,links,mtime,size,possible,guard=facts
+        source,session,parent,fallback,dev,ino,links,mtime,size,possible,guard,review_file=facts
         agent=SOURCE_AGENT.get(source,source.lower())
         ref=refs.get((agent,session),{})
         matched.add((agent,session))
@@ -553,46 +543,12 @@ def history(index=None,ownership=None):
         if not protected:reason="空记录" if not size else "待判断"
         yield dict(**{**ref,"title":ref.get("title") or label or session,"identifier":session,"path":ref.get("path") or cwd or project or fallback},
                    provider=PROVIDER.get(agent,agent),key=key,source=source,updated=latest,days=days,size=0 if duplicate else size,
-                   guard=guard,manual=guard in saved,reason=reason,can=not protected,archived=archived)
+                   guard=guard,reviewFile=review_file,manual=guard in saved,reason=reason,can=not protected,archived=archived)
     for k,ref in refs.items():
         if k in matched:continue
         guard=digest(ref["agent"],ref["session"])
         yield dict(**{**ref,"title":ref["title"] or ref["session"]},key=guard,guard=guard,manual=guard in saved,
                    provider=PROVIDER.get(ref["agent"],ref["agent"]),source="Herdr",reason="手动保护" if guard in saved else ref["state"],size=0,days=None,can=False)
-    for sid_,path,updated in grok_cli_sessions():
-        if ("grok",sid_) in refs or ("grok",sid_) in matched:continue
-        guard=digest("grok",sid_)
-        latest=max(updated,0)
-        yield dict(agent="grok",session=sid_,title="Grok 会话",identifier=sid_,path=path,
-                   state="空闲",provider="grok",key=guard,source="Grok",updated=latest,
-                   days=max(0,int((time.time()-latest)//DAYS)) if latest else None,size=0,guard=guard,
-                   manual=guard in saved,reason="仅查看",can=False,archived=False)
-
-def grok_cli_sessions():
-    """Expand the CLI's prompt index into read-only session rows; never read prompt text or app databases."""
-    root=HOME/".grok/sessions"
-    if not root.is_dir() or root.is_symlink():return []
-    grouped={}
-    for p in root.glob("*/prompt_history.jsonl"):
-        try:
-            st=p.lstat()
-            if not stat.S_ISREG(st.st_mode) or p.resolve()!=p or p.parent.resolve()!=p.parent:continue
-            workspace=unquote(p.parent.name)
-            if not workspace.startswith("/"):workspace=""
-            with p.open(encoding="utf-8") as stream:
-                for line in stream:
-                    try: item=json.loads(line)
-                    except (json.JSONDecodeError,TypeError):continue
-                    sid_=str(item.get("session_id") or "")
-                    if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",sid_):continue
-                    raw_stamp=str(item.get("timestamp") or "")
-                    try:stamp=datetime.fromisoformat(raw_stamp.replace("Z","+00:00")).timestamp()
-                    except (ValueError,OverflowError):stamp=0
-                    old=grouped.get(sid_)
-                    if old is None or stamp>old[1]:grouped[sid_]=(workspace,stamp)
-        except (OSError,RuntimeError,ValueError):continue
-    return [(sid_,path,stamp) for sid_,(path,stamp) in grouped.items()]
-
 def verify_file(path,source):
     if path.resolve()!=path or not valid_record(source,path,sid(source,path)):
         raise ValueError("位置不匹配")
@@ -744,7 +700,12 @@ def recycle():
             verify_file(p,z["source"])
             f=base/"content"
             st=f.lstat()
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or z["stamp"]!=[st.st_dev,st.st_ino,st.st_mtime_ns] or z["size"]!=st.st_size:continue
+            # 旧记录的设备编号只在当次挂载有效。核对当前同卷、原 inode、时间和大小。
+            stamp=z["stamp"]
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or z["size"]!=st.st_size or
+                not isinstance(stamp,list) or len(stamp)!=3 or any(type(x) is not int for x in stamp) or
+                stamp[1:]!=[st.st_ino,st.st_mtime_ns] or st.st_dev!=base.stat().st_dev or
+                st.st_dev!=BIN.stat().st_dev or st.st_dev!=HOME.stat().st_dev):continue
             yield dict(title=p.name,path=str(p),source=z["source"],key=base.name,size=z["size"],
                        disk=sum(x.lstat().st_blocks*512 for x in (base,meta,f)),**retention(z["at"]))
         except (OSError,KeyError,ValueError,TypeError):continue
@@ -803,7 +764,7 @@ def act(action,keys):
         if action=="put-advised":
             project_advice(candidates)
             attach_advice(candidates)
-            candidates=[r for r in candidates if r["status"]=="归档" and r.get("advice")=="建议清理"]
+            candidates=[r for r in candidates if reviewable(r) and r.get("advice")=="建议清理"]
         allowed={x["key"] for x in candidates if x["can"]} & keys
         active=live_sessions() if allowed else set()
         batch=[(source,p,fingerprint(p,st)) for source,p,st in files() if fingerprint(p,st) in allowed]
@@ -1435,6 +1396,18 @@ def read_advice(completions=False):
 
 
 # 先按完整列表确定项目归属；筛选日期、来源或翻页不能改变项目活跃度。
+def display_state(row):
+    if row["status"] in ("归档","历史"):return "已归档"
+    return "休眠" if row["status"]=="休眠" else "当前打开"
+
+def review_bucket(row):
+    if display_state(row)!="已归档":return ""
+    if not row["can"]:return "不参与清理"
+    return row.get("advice") or "待分析"
+
+def reviewable(r):
+    return r["status"] in ("归档","历史") and r["can"]
+
 def project_advice(rows):
     roots={p.resolve() for _,p in project_dirs()}
     finished=read_advice(True)
@@ -1482,9 +1455,11 @@ def project_advice(rows):
             state="已完结"
         for r in members:
             r.update(reviewPath=path,reviewState=state)
-            if r["status"]!="归档":continue
+            if r["status"] not in ("归档","历史"):continue
             # 不复用旧版三分类；项目状态变更需重新判断。文件变动也会改变 key。
-            r["reviewKey"]=digest("archive-binary-1",r["key"],path,state,r.get("archiveAt"))
+            tag="archive-binary-1" if r["status"]=="归档" else "history-binary-1"
+            r["reviewKey"]=digest(tag,r.get("reviewFile",r["key"]),path,state,r.get("archiveAt"))
+            r["legacyReviewKey"]=digest(tag,r["key"],path,state,r.get("archiveAt"))
             if not r["can"]:r.update(advice="建议保留",via="保护",why=r["reason"])
             elif not r["size"]:r.update(advice="建议清理",via="本机",why="会话文件为空")
 
@@ -1535,8 +1510,9 @@ def semantic_verdict(scores,item):
 def attach_advice(rows):
     saved=read_advice()
     for r in rows:
-        if r["status"]!="归档" or not r["can"]:continue
+        if not reviewable(r):continue
         key=r["reviewKey"]
+        if key not in saved:key=r.get("legacyReviewKey")
         if not r.get("advice") and key in saved:
             code,via=saved[key]
             r.update(advice=ai_label(code),why=AI_REASON[code],via=via)
@@ -1611,9 +1587,9 @@ def process_review_items(q,progress):
         add_status(rows,live)
         project_advice(rows)
         attach_advice(rows)
-        return {r["key"]:r for r in rows if r["status"]=="归档" and r["can"] and
+        return {r["key"]:r for r in rows if reviewable(r) and
                 not r.get("advice") and r["key"] in keys}
-    progress("核对归档",0,len(keys),0)
+    progress("核对对话",0,len(keys),0)
     pending=candidates()
     if not pending:return dict(done=0,cloud=0,remaining=0)
     paths={fingerprint(p,st):(s,p) for s,p,st in files() if s in RECYCLE_SOURCES}
@@ -1630,7 +1606,7 @@ def process_review_items(q,progress):
             write_advice(saved)
             done+=len(valid)
         result.clear()
-    stage="读取归档"
+    stage="读取对话"
     try:
         for i,k in enumerate(pending,1):
             progress(stage,i,len(pending),done)
@@ -1644,9 +1620,9 @@ def process_review_items(q,progress):
         stage="保存本机判断"
         commit()
         if send:
-            stage="核对归档"
+            stage="核对对话"
             current=candidates()
-            send={k:item for k,item in send.items() if k in current}
+            send={k:item for k,item in send.items() if k in current and current[k]["reviewKey"]==pending[k]["reviewKey"]}
             stage="Jev 判断"
             for i,(k,item) in enumerate(send.items(),1):
                 progress(stage,i,len(send),done+len(result))
@@ -1700,11 +1676,11 @@ def group_history(rows,view):
         if view=="value":
             g["reviewState"]=r["reviewState"]
             for name,condition in (("pending",not r.get("advice")),("suggested",r.get("advice")=="建议清理"),("kept",r.get("advice")=="建议保留")):
-                g[name]=g.get(name,0)+int(bool(condition) and (name=="kept" or r["can"]))
+                g[name]=g.get(name,0)+int(bool(condition) and reviewable(r))
         if r["days"] is not None and (g["days"] is None or r["days"]<g["days"]):
             g["days"]=r["days"]
         r["group"]=g["key"]
-        g["states"][r.get("status","历史")]+=1
+        g["states"][r.get("displayState",r.get("status","历史"))]+=1
         g["count"]+=1
         g["size"]+=r["size"]
         g["available"]+=int(r["can"])
@@ -1726,7 +1702,7 @@ def cleanup_api():
 # 管家界面点「一键」后由 job-start 起一个脱离界面的后台进程，关掉弹窗也继续跑。
 # 进度写在 jobs.json，标题栏「管家」按钮和管家弹窗只读这个文件。
 JOBS=DATA/"jobs.json"
-JOB_KINDS={"smart-clean":"智能清理","clean-apply":"项目清理","clean-restore":"恢复项目",
+JOB_KINDS={"project-junk":"清理项目垃圾","smart-clean":"智能分析","clean-apply":"项目清理","clean-restore":"恢复项目",
            "put":"移入回收站","put-advised":"移入回收站","restore":"恢复对话","unprotect":"取消保护"}
 UI_CONFIRMED=False
 
@@ -1798,12 +1774,13 @@ def job_stop(jid):
 
 def job_start(kind,args):
     import secrets
+    if kind=="project-junk" and args:return dict(error="不接受指定路径")
     if kind not in JOB_KINDS:return dict(error="不支持的任务")
     if kind in ("clean-apply","clean-restore") and not (len(args)==1 and re.fullmatch(r"[\w.-]{1,80}",args[0])):
         return dict(error="任务参数无效")
     if kind in ("put","put-advised","restore","unprotect") and not (args and all(re.fullmatch("[a-f0-9]{64}",a) for a in args)):
         return dict(error="任务参数无效")
-    if kind=="smart-clean" and args:return dict(error="任务参数无效")
+    if kind=="smart-clean" and (len(args)!=1 or not re.fullmatch("[a-f0-9]{64}",args[0])):return dict(error="请刷新并确认待分析范围")
     api=cleanup_api()
     try:api["require_ui_confirmation"]()
     except api["Stop"] as e:return dict(error=str(e))
@@ -1854,34 +1831,24 @@ def run_smart_clean(jid,args,stopped):
     import fcntl
     q=dict(view="value",page=0,days=0,source="",term="",only=True,old=False,reviewMode="archive-all-v1")
     analyzed=0
-    for _ in range(4):
-        data=main(["history",json.dumps(dict(q,index="refresh",preview=True,reviewPending=True))])
-        if not data.get("online"):return dict(error="无法核实终端状态，本次未回收")
-        keys=[r["key"] for r in data.get("rows",[]) if r.get("key")]
-        if not keys:break
-        total=analyzed+len(keys)
-        for off in range(0,len(keys),10):
-            if stopped():return dict(stopped=True,message=f"已停止：分析了 {analyzed} 条，未回收")
-            batch=keys[off:off+10]
-            def progress(stage,n,count,done,base=analyzed):
-                job_update(jid,stage=stage,n=base+min(n,count),total=total)
-            with os.fdopen(os.open(DATA/".session-advice.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600),"r+") as lock:
-                fcntl.flock(lock,fcntl.LOCK_EX)
-                r=process_review_items(dict(q,batchKeys=batch),progress)
-            analyzed+=r.get("done",0)
-            job_update(jid,stage="分析中",n=analyzed,total=total)
-            if r.get("error"):return dict(error=r["error"]+f"（已分析 {analyzed} 条，未回收）")
-    if stopped():return dict(stopped=True,message=f"已停止：分析了 {analyzed} 条，未回收")
-    job_update(jid,stage="复核清理名单")
-    plan=main(["history",json.dumps(dict(q,index="refresh",preview=True))])
-    if not plan.get("online") or not re.fullmatch("[a-f0-9]{64}",plan.get("archiveScope") or ""):
-        return dict(error="无法核实清理名单，本次未回收")
-    if not plan.get("total"):return dict(message=f"分析了 {analyzed} 条，没有需要清理的归档")
-    job_update(jid,stage="移入管家回收站",n=0,total=plan["total"])
-    res=main(["finish-review",plan["archiveScope"]])
-    if res.get("error"):return dict(error=res["error"])
-    skip=f"；{res['skipped']} 条还在用，先跳过" if res.get("skipped") else ""
-    return dict(message=f"已移入管家回收站 {res.get('done',0)} 条，腾出 {human_size(res.get('size',0))}，30 天内可恢复{skip}")
+    data=main(["history",json.dumps(dict(q,index="refresh",preview=True,reviewPending=True))])
+    if not data.get("online"):return dict(error="无法核实终端状态，未开始分析")
+    if not data.get("pendingScope") or args!=[data["pendingScope"]]:
+        return dict(error="待分析范围已变化，请刷新后重新确认，未产生分析费用")
+    keys=[r["key"] for r in data.get("rows",[]) if r.get("key")]
+    total=analyzed+len(keys)
+    for off in range(0,len(keys),10):
+        if stopped():return dict(stopped=True,message=f"已停止：分析了 {analyzed} 条，未回收")
+        batch=keys[off:off+10]
+        def progress(stage,n,count,done,base=analyzed):
+            job_update(jid,stage=stage,n=base+min(n,count),total=total)
+        with os.fdopen(os.open(DATA/".session-advice.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600),"r+") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            r=process_review_items(dict(q,batchKeys=batch),progress)
+        analyzed+=r.get("done",0)
+        job_update(jid,stage="分析中",n=analyzed,total=total)
+        if r.get("error"):return dict(error=r["error"]+f"（已分析 {analyzed} 条，未回收）")
+    return dict(message=f"已分析 {analyzed} 条，未移动任何对话。请查看清理建议。")
 
 def run_clean(jid,args,stopped,kind):
     job_update(jid,stage="处理中")
@@ -1897,7 +1864,131 @@ def run_act(jid,args,stopped,kind):
     if res.get("skipped"):msg+=f"，跳过 {res['skipped']} 条（"+("、".join(res.get("reasons") or {}) or "来源或文件已经变化")+"）"
     return dict(message=msg)
 
-JOB_RUNNERS={"smart-clean":run_smart_clean,
+# 只处理可重建缓存和有独立原件的临时副本。普通空目录可能是工作流入口。
+JUNK_TEMP={"tmp","temp",".tmp","临时文件","临时渲染","临时素材","临时帧"}
+JUNK_MEDIA={".png",".jpg",".jpeg",".webp",".gif",".mov",".mp4",".webm",".mkv",".wav",".mp3",".m4a"}
+JUNK_SKIP={".git",".hg",".svn","node_modules","vendor",".venv","venv","site-packages","Pods"}
+
+def junk_snapshot(p):
+    if p.resolve(strict=True)!=p:raise ValueError()
+    st=p.lstat()
+    if not (stat.S_ISREG(st.st_mode) and st.st_nlink==1):raise ValueError()
+    return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+
+def junk_original(p):
+    # 临时副本必须在上一级有同名原件，且原件自身不属于任何候选。
+    if p.parent.name.casefold() not in JUNK_TEMP:return
+    if any(a.name.casefold() in JUNK_TEMP for a in p.parent.parents):return
+    name=p.name
+    if name.endswith(".tmp"):name=name[:-4]
+    elif p.suffix.lower() not in JUNK_MEDIA:return
+    if name and not name.startswith(".") and not name.endswith(".tmp"):
+        return p.parent.parent/name
+
+def junk_cache(p):
+    if p.parent.name=="__pycache__":
+        match=re.fullmatch(r"(.+)\.cpython-\d+(?:\.opt-\d+)?\.pyc",p.name)
+        if match:
+            source=p.parent.parent/(match[1]+".py")
+            if source.is_file() and not source.is_symlink():
+                with p.open("rb") as f:
+                    header=f.read(16)
+                return len(header)==16 and header[2:4]==b"\r\n" and header[4:8] in (bytes(4),b"\x01\0\0\0",b"\x03\0\0\0")
+    if p.parts[-4:-1]==(".pytest_cache","v","cache") and p.name in {"nodeids","lastfailed","stepwise"}:
+        tag=p.parents[2]/"CACHEDIR.TAG"
+        return not tag.is_symlink() and tag.is_file() and tag.stat().st_size<4096 and tag.read_bytes().startswith(b"Signature: 8a477f597d28d172789f06886806bc55")
+    return False
+
+def junk_candidates(project,cutoff):
+    candidates=[]
+    def fail(e):raise e
+    device=project.stat().st_dev
+    for base,dirs,files in os.walk(project,onerror=fail):
+        folder=Path(base)
+        dirs[:]=[n for n in dirs if n not in JUNK_SKIP and not n.endswith((".app",".bundle",".photoslibrary",".fcpbundle"))
+                 and not (folder/n).is_symlink() and (folder/n).stat().st_dev==device]
+        if folder==project:continue
+        if folder.name=="__pycache__" and not any(folder.iterdir()) and folder.stat().st_mtime<cutoff:
+            candidates.append((folder,None,None))
+        if folder.name.casefold() not in JUNK_TEMP and folder.name not in ("__pycache__","cache"):continue
+        for name in files:
+            p=folder/name
+            if p.is_symlink():continue
+            original=junk_original(p)
+            if not original and folder.name.casefold() in JUNK_TEMP:continue
+            try:
+                snap=junk_snapshot(p)
+                if snap[3]/1e9>=cutoff or snap[0]!=device:continue
+                if original:
+                    if not snap[2] or junk_snapshot(original)[2]!=snap[2]:continue
+                elif not junk_cache(p):continue
+                candidates.append((p,snap,original))
+            except (OSError,RuntimeError,ValueError):continue
+    return candidates
+
+def junk_identical(p,original):
+    before=junk_snapshot(original)
+    with p.open("rb") as a,original.open("rb") as b:
+        while True:
+            chunk=a.read(1024*1024)
+            if chunk!=b.read(1024*1024):return False
+            if not chunk:break
+    return before if junk_snapshot(original)==before else None
+
+def run_project_junk(jid,args,stopped):
+    if args or not UI_CONFIRMED or bad_pointer:return dict(error="仅限管家发起清理")
+    projects=[p for _,p in project_dirs() if p.resolve()==p and p!=DATA and DATA not in p.parents
+              and p not in DATA.parents and not p.name.endswith((".app",".bundle",".photoslibrary",".fcpbundle"))]
+    busy,ok=_occupied_projects([str(p) for p in projects])
+    if not ok:return dict(error="无法核实项目占用，未移动文件")
+    batches={}
+    skipped=len(busy)
+    cutoff=time.time()-7*DAYS
+    for i,project in enumerate(projects,1):
+        job_update(jid,stage="检查全部项目",n=i,total=len(projects))
+        if str(project) in busy:continue
+        try:
+            items=junk_candidates(project,cutoff)
+            if items:batches[project]=items
+        except (OSError,RuntimeError,ValueError):skipped+=1
+    # 复用管家的跨项目引用检查，含本项目，未查全时保留临时副本和空目录。
+    targets={p for batch in batches.values() for p,snap,original in batch if original or not snap}
+    targets.update(p.parent for p in list(targets) if p.name!="__pycache__")
+    job_update(jid,stage="核对引用",n=0,total=0)
+    hits=cleanup_api()["external_hits"](globals(),None,targets) if targets else set()
+    busy,ok=_occupied_projects([str(p) for p in batches])
+    if not ok:return dict(error="无法复核项目占用，未移动文件")
+    skipped+=len(busy)
+    count=folders=size=failed=skipped_items=0
+    for i,(project,items) in enumerate(batches.items(),1):
+        job_update(jid,stage="移入系统废纸篓",n=i,total=len(batches))
+        if str(project) in busy:continue
+        for p,snap,original in items:
+            if p in hits or p.parent in hits:skipped_items+=1;continue
+            try:
+                if p.resolve(strict=True)!=p:continue
+                repo=next((a for a in p.parents if os.path.lexists(a/".git")),None)
+                if repo and git(repo,"--literal-pathspecs","ls-files","-z","--",str(p.relative_to(repo))):continue
+                if original:
+                    kept=junk_identical(p,original)
+                    if not kept:continue
+                check_handles([p])
+                if original and junk_snapshot(original)!=kept:continue
+                if snap:
+                    if junk_snapshot(p)!=snap or (not original and not junk_cache(p)):continue
+                elif p.resolve(strict=True)!=p or p.stat().st_mtime>=cutoff or any(p.iterdir()):continue
+                subprocess.run(["/usr/bin/trash",str(p)],check=True,capture_output=True,timeout=30)
+                if os.path.lexists(p):failed+=1
+                elif snap:count+=1;size+=snap[2]
+                else:folders+=1
+            except (OSError,RuntimeError,ValueError,subprocess.SubprocessError):failed+=1
+    msg=f"已移入系统废纸篓 {count} 个文件、{folders} 个空目录，共 {human_size(size)}"
+    if skipped:msg+=f"。跳过 {skipped} 个在用或无法核实的项目"
+    if skipped_items:msg+=f"。保留 {skipped_items} 项引用未排除的内容"
+    if failed:msg+=f"。{failed} 项占用或处理失败"
+    return dict(message=msg)
+
+JOB_RUNNERS={"project-junk":run_project_junk,"smart-clean":run_smart_clean,
              "clean-apply":lambda j,a,s:run_clean(j,a,s,"clean-apply"),
              "clean-restore":lambda j,a,s:run_clean(j,a,s,"clean-restore"),
              **{k:(lambda kk:lambda j,a,s:run_act(j,a,s,kk))(k) for k in ("put","put-advised","restore","unprotect")}}
@@ -2006,7 +2097,8 @@ def main(args):
                 raise ValueError("全量归档操作不接受筛选条件")
             project_advice(rows)
             scope=archive_scope(rows)
-            rows=[r for r in rows if r["status"]=="归档"]
+            if q.get("preview"):
+                rows=[r for r in rows if reviewable(r)]
             if q.get("scopeGroup"):
                 if q.get("scopeView") not in ("project","agent"):raise ValueError("无效分组")
                 group_history(rows,q["scopeView"])
@@ -2024,26 +2116,37 @@ def main(args):
         if q.get("view")=="value":
             attach_advice(rows)
             if q.get("suggestedOnly"):rows=[r for r in rows if r.get("advice")=="建议清理"]
+        simple=q.get("simpleStates") and not q.get("preview")
+        if simple:
+            for r in rows:r["displayState"]=display_state(r)
+        bucket=q.get("status") if q.get("view")=="value" and simple else None
+        if bucket:
+            rows=[r for r in rows if review_bucket(r)==bucket]
         grouped=q.get("view") in ("project","agent","value")
         if grouped and q.get("group"):
             group_history(rows,q["view"])
             rows=[r for r in rows if r["group"]==q["group"]]
-        meta.update(statusCounts=Counter(r["status"] for r in rows),online=online)
-        if q.get("status"):rows=[r for r in rows if r["status"]==q["status"]]
+        state_key="displayState" if simple else "status"
+        meta.update(statusCounts=Counter(r[state_key] for r in rows),online=online)
+        if q.get("status") and not bucket:rows=[r for r in rows if r[state_key]==q["status"]]
         rows.sort(key=lambda r:(r["days"] is None,(1 if q["old"] else -1)*r.get("updated",0),r["key"]))
         if q.get("view")=="value":
             if q.get("group") and rows:meta["reviewState"]=rows[0]["reviewState"]
             suggested=[r for r in rows if r["can"] and r.get("advice")=="建议清理"]
-            waiting=sorted((r for r in rows if r["can"] and not r.get("advice")),key=review_order)
-            meta.update(kept=sum(r.get("advice")=="建议保留" for r in rows),protected=sum(not r["can"] for r in rows))
+            waiting=sorted((r for r in rows if reviewable(r) and not r.get("advice")),key=review_order)
+            meta.update(kept=sum(reviewable(r) and r.get("advice")=="建议保留" for r in rows),
+                        eligible=sum(reviewable(r) for r in rows),
+                        protected=sum(not r["can"] and r["status"] in ("归档","历史") for r in rows),
+                        excluded=sum(r["status"] not in ("归档","历史") for r in rows))
             if q.get("preview") and not q.get("reviewPending") and waiting:
                 raise ValueError("归档分析未完成")
+            meta["pendingScope"]=digest("pending-v1",sorted(r["reviewKey"] for r in waiting))
             meta.update(suggested=len(suggested),suggestedBytes=sum(r["size"] for r in suggested),pending=len(waiting))
             if q.get("preview"):rows=waiting if q.get("reviewPending") else suggested
         if q.get("preview") and q["only"]:
             return dict(rows=[dict(key=r["key"],size=r["size"],can=True,status=r["status"]) for r in rows],
-                        page=0,total=len(rows),online=online,archiveScope=scope if q.get("view")=="value" else None,progressFile=str(REVIEW_PROGRESS) if q.get("reviewPending") else None,suggestedOnly=q.get("view")=="value" and not q.get("reviewPending"),archivedCount=sum(r["status"]=="归档" for r in rows))
-        if grouped and not q.get("group"):
+                        page=0,total=len(rows),online=online,pendingScope=meta.get("pendingScope"),archiveScope=scope if q.get("view")=="value" else None,progressFile=str(REVIEW_PROGRESS) if q.get("reviewPending") else None,suggestedOnly=q.get("view")=="value" and not q.get("reviewPending"),archivedCount=sum(r["status"]=="归档" for r in rows))
+        if grouped and not bucket and not q.get("group") and not (q.get("view")=="value" and q.get("suggestedOnly")):
             groups=group_history(rows,q["view"])
             return dict(rows=[],groups=groups,page=0,total=len(rows),counts=counts,size=sum(r["size"] for r in rows),**meta)
         page=max(0,min(q["page"],(len(rows)-1)//30))

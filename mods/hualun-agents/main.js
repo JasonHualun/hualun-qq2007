@@ -5,7 +5,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import * as win from "./windows.js";
-import { argvProvider, providerOf, grokTitleOf, termTitle } from "./provider-identity.js";
+import { argvProvider, providerOf, termTitle } from "./provider-identity.js";
 import { trustAgent, folderScreen, sameTrust } from "./trust-screen.js";
 import { checking, exec, home, readTextFile, watchFolder, agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, nextCommand, notify, writeTextFile, pickFolder } from "herdr";
 // 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
@@ -57,9 +57,8 @@ const DEFAULT_MODELS_CFG = {
   defaultProvider: "claude",
   providers: [
     { id: "claude", label: "Claude", defaultModel: "opus", defaultLevel: "medium", models: [{ id: "opus", label: "Opus 5.5" }, { id: "sonnet", label: "Sonnet" }, { id: "haiku", label: "Haiku" }], levels: ["low", "medium", "high"] },
-    { id: "gemini", label: "Gemini", defaultModel: "gemini-4-neon", defaultLevel: "medium", models: [{ id: "gemini-4-neon", label: "4 Neon" }, { id: "gemini-4-carbon", label: "4 Carbon" }, { id: "gemini-3.8-flash", label: "3.8 Flash" }], levels: ["low", "medium", "high"] },
+    { id: "gemini", label: "Gemini", defaultModel: "gemini-4-neon", defaultLevel: "medium", models: [{ id: "gemini-4-neon", label: "4 Neon" }, { id: "gemini-4-carbon", label: "4 Carbon" }, { id: "gemini-helium", label: "Helium", levels: ["low", "medium", "high", "xhigh"] }, { id: "gemini-4-hydrogen", label: "4 Hydrogen", levels: ["low", "medium", "high", "xhigh"] }, { id: "gemini-3.8-flash", label: "3.8 Flash" }], levels: ["low", "medium", "high"] },
     { id: "codex", label: "Codex", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
-    { id: "grok", label: "Grok", defaultModel: "grok-4.7", defaultLevel: "", models: [{ id: "grok-4.7", label: "Grok 4.7" }, { id: "grok-4.6", label: "Grok 4.6" }], levels: [] },
     { id: "pi", label: "Pi", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
     { id: "codebuddy", label: "CodeBuddy", defaultModel: "hy4flash-free", defaultLevel: "medium", models: [{ id: "hy4flash-free", label: "Hy4 Flash (免费)" }, { id: "glm-5.4", label: "GLM-5.4" }, { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash" }, { id: "kimi-k3.1-pro", label: "Kimi K3.1 Pro" }, { id: "minimax-m4", label: "MiniMax M4" }], levels: ["low", "medium", "high"] },
     { id: "doubao", label: "豆包", defaultModel: "seed-lite-7b", defaultLevel: "medium", models: [{ id: "seed-lite-7b", label: "豆包 2.1 Lite" }, { id: "4", label: "Doubao 2.1 Turbo" }, { id: "9", label: "Auto" }, { id: "person-deepseek-v4-1-flash-261017", label: "DeepSeek V4.1 Flash" }, { id: "person-glm-5-4", label: "GLM 5.4" }, { id: "person-qwen4-max", label: "Qwen 4 Max" }, { id: "person-kimi-k3-1-pro-261111", label: "Kimi K3.1 Pro" }, { id: "person-minimax-m4", label: "MiniMax M4" }], levels: ["low", "medium", "high"] },
@@ -67,7 +66,7 @@ const DEFAULT_MODELS_CFG = {
     { id: "ollama", label: "本地模型", defaultModel: "", defaultLevel: "", models: [], levels: [] },
   ],
 };
-const LEVEL_LABELS = { low: "低", medium: "中", high: "高" };
+const LEVEL_LABELS = { low: "低", medium: "中", high: "高", xhigh: "超高" };
 
 // Bot 记忆本（参考 Orca 的 MEMORY.md）：每个 Bot 一个文件夹，开场白里告诉它自己读、自己记。
 // QQ 群「只能看」成员：整类禁掉写文件、改文件，跑命令先过门卫 herdr-readonly-guard（只放行 hc 传话命令）。
@@ -179,6 +178,10 @@ function codexPicker(pv, cache) {
 }
 
 function pickerModel(pv, id) {
+  if (pv.id === "gemini") {
+    const model = pv.models?.find((m) => m.id === (id || pv.defaultModel));
+    return { ...pv, levels: model?.levels ?? pv.levels };
+  }
   if (pv.id !== "codex") return pv;
   const picker = shared("hualun.codexPicker");
   if (!picker?.models?.length) return pv;
@@ -190,10 +193,39 @@ function pickerModel(pv, id) {
 // 只在启动时解析，不改名片或偏好。接班使用目标自己的型号和等级。
 const switchSource = (kind) => kind === "agy" ? "gemini" : kind;
 const switchRoutes = () => shared("hualun.routes") ?? {};
-function switchedFriend(f, cfg) {
-  const target = switchRoutes()[f.model || cfg.defaultProvider];
+// 菜单里的缓存只供展示。每次派活用同一份管家快照，准备参数后再核对来源和目标。
+async function launchRoutes() {
+  try {
+    const r = await exec(home()+"/.local/bin/herdr-model-switch", ["status"]);
+    const state = JSON.parse(r.stdout);
+    if (r.code !== 0 || !state.routes || typeof state.routes !== "object" || Array.isArray(state.routes) || !Array.isArray(state.available)) throw Error();
+    return state;
+  } catch {
+    notify({title:"无法核实管家模型状态，未启动",level:"warning"});
+    return null;
+  }
+}
+function launchTarget(state, source) {
+  const target = state.routes[source];
+  if (target && (!state.available.includes(target) || state.routes[target])) throw Error("管家接替模型不可用");
+  return target || source;
+}
+async function routesUnchanged(state, sources) {
+  const now = await launchRoutes();
+  if (!now) return false;
+  try {
+    if (sources.every(source => launchTarget(now, source) === launchTarget(state, source))) return true;
+  } catch {}
+  notify({title:"管家接替设置已变化，未启动，请重新选择",level:"warning"});
+  return false;
+}
+function switchedFriend(f, cfg, state, readOnly = false) {
+  const source = f.model || cfg.defaultProvider;
+  const target = state ? launchTarget(state, source) : switchRoutes()[source];
+  if (target === source) return f;
   if (!target) return f;
   if (f.requiresMedia) throw Error("原音视频岗位暂不能转交");
+  if (readOnly && !canSwitchReadOnly(target)) throw Error("接替模型不能保证群成员只读");
   return {...f, model:target, submodel:null, level:null};
 }
 
@@ -212,9 +244,9 @@ const OLLAMA_NAME = /^[A-Za-z0-9._:\/-]+$/;
 
 // 根据提供商 + 子模型 + 等级（低/中/高）+ 可选系统人设，拼出实际启动命令行 argv。
 // 提供商不在 models.json、本地模型名为空或不合法时抛出 Error（message 是给用户看的人话）。
-function buildLaunchArgv(cfg, providerId, submodel, level, persona = "") {
+function buildLaunchArgv(cfg, providerId, submodel, level, persona = "", routes = switchRoutes()) {
   const source = providerId || cfg?.defaultProvider || DEFAULT_MODELS_CFG.defaultProvider;
-  const dest = switchRoutes()[source];
+  const dest = routes[source];
   if (dest) { submodel = null; level = null; }
   const pv = resolvePv(cfg, dest || providerId);
   if (!pv) throw new Error(`models.json 里没有「${providerId || "默认大模型"}」，先重新运行安装脚本或改 <数据文件夹>/models.json`);
@@ -227,7 +259,7 @@ function buildLaunchArgv(cfg, providerId, submodel, level, persona = "") {
   if (pv.id === "codex") {
     const model = pickerModel(pv, m).models?.find((x) => x.id === m);
     if (lv && model?.levels?.length && !model.levels.includes(lv)) throw new Error("这个 Codex 型号不支持所选等级，请重新选择等级");
-    const argv = ["codex", "--no-daemon"];
+    const argv = ["codex", "--no-daemon", "-c", "notice.hide_rate_limit_model_nudge=true"];
     if (m) argv.push("--model", m);
     if (lv) argv.push("-c", `model_reasoning_effort="${lv}"`);
     return argv;
@@ -262,12 +294,6 @@ function buildLaunchArgv(cfg, providerId, submodel, level, persona = "") {
     if (lv) argv.push("--effort", lv);
     return argv;
   }
-  if (pv.id === "grok") {
-    const argv = ["grok"];
-    if (m) argv.push("--model", m);
-    argv.push("--no-auto-update", "--session-id", uuid4());
-    return argv;
-  }
   if (pv.id === "ollama") {
     const modelName = String(m || pv.defaultModel || "").trim();
     if (!modelName) throw new Error("没指定本地模型：先 ollama pull 一个模型，再重新运行安装脚本");
@@ -278,6 +304,7 @@ function buildLaunchArgv(cfg, providerId, submodel, level, persona = "") {
     const start = String(PERSONAL.ollama?.startCmd ?? "").replace(/[\r\n]/g, " ").slice(0, 200);
     return ["/bin/sh", "-lc", 'if [ -n "$2" ]; then sh -c "$2" >/dev/null 2>&1 || true; else ollama list >/dev/null 2>&1 || { (ollama serve >/dev/null 2>&1 &) ; sleep 2; }; fi; exec ollama run "$1"', "sh", modelName, start];
   }
+  if (pv.id !== "claude" && pv.id !== "deepseek") throw Error("不支持这个模型，未启动");
   // 默认 claude：始终带上 Herdr 聊天口吻（有人设则与人设拼在一起）
   // DeepSeek 用同一个 Claude Code 外壳跑（deepseek-code 启动器：单独配置、不带用户的私人记忆）
   const argv = [pv.id === "deepseek" ? "deepseek-code" : "claude"];
@@ -333,9 +360,6 @@ const CLI_KINDS = {
   doubao: { bin: "doubao", exit: "/exit", resume: (id) => ["--resume", id],
     vals: ["--model", "--effort", "--permission-mode", "-C"],
     bools: ["--dangerously-bypass-approvals-and-sandbox"] },
-  grok: { bin: "grok", exit: "/exit", resume: (id) => ["--resume", id],
-    vals: ["--model", "--reasoning-effort", "--cwd", "--permission-mode", "--sandbox"],
-    bools: ["--no-auto-update", "--no-subagents", "--no-memory"] },
 };
 
 const TALK = () => `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
@@ -369,8 +393,13 @@ function hasReadSandbox(flags = []) {
 
 // 只读群成员不沿用历史授权开关、配置文件和可写目录，只继承型号及推理档位。
 function codexResumeFlags(flags, read) {
-  if (!read) return flags.includes("--no-daemon") ? flags : ["--no-daemon", ...flags];
-  const out = ["--no-daemon", "--sandbox", "read-only", "--ask-for-approval", "never"];
+  const guard = "notice.hide_rate_limit_model_nudge=true";
+  if (!read) {
+    const args = flags.includes("--no-daemon") ? [...flags] : ["--no-daemon", ...flags];
+    if (!args.includes(guard)) args.push("-c", guard);
+    return args;
+  }
+  const out = ["--no-daemon", "-c", guard, "--sandbox", "read-only", "--ask-for-approval", "never"];
   for (let i = 0; i < flags.length; i++) {
     const arg = flags[i];
     if (/^--model=[a-zA-Z0-9_.-]+$/.test(arg)) out.push(arg);
@@ -413,24 +442,11 @@ const canSwitchReadOnly = target => target === "codex" || (target === "ollama" &
 function recOfLabels(k) {
   const L = k?.labels ?? {};
   const kind = cliKindOf(k?.argv);
-  const shell = SHELLS.includes(String(k?.foreground?.name || "").toLowerCase());
-  const current = k?.foreground?.pid && !shell ? providerOf(k) : null;
-  if (current === "grok") {
-    const args = k.foreground?.argv || [];
-    let explicit = "";
-    for (let i = 1; i < args.length; i++) {
-      const word = String(args[i]);
-      if (["--session-id", "--resume", "-s", "-r"].includes(word)) { explicit = String(args[i+1] || ""); break; }
-      if (/^(--session-id|--resume|-s|-r)=/.test(word)) { explicit = word.split("=").slice(1).join("="); break; }
-    }
-    if (L["qq.agent"] !== "grok" || String(L["qq.pid"] || "") !== String(k.foreground.pid) ||
-        (explicit && explicit !== L["qq.session"])) return null;
-  } else if (k?.foreground?.pid && !shell && L["qq.agent"] === "grok") return null;
   const parse = (x) => { try { const v = JSON.parse(x ?? "[]"); return Array.isArray(v) ? v.map(String) : []; } catch { return []; } };
   const rev = L["revive.agent"] === "claude" && L["revive.session"] ? L["revive.session"] : null;
   const own = CLI_KINDS[L["qq.agent"]]?.vals && validSession(L["qq.agent"], L["qq.session"] ?? "") ? L["qq.session"] : null;
   // 两套标签都有（同一个终端先后跑过 Claude 和别家）：按开终端时的命令选
-  if (rev && !(own && (kind === L["qq.agent"] || (shell && L["qq.agent"] === "grok")))) {
+  if (rev && !(own && kind === L["qq.agent"])) {
     const ds = [...(k.argv ?? []), ...(k.foreground?.argv ?? [])].some((w) => /(^|\/)deepseek-code$/.test(String(w)));
     return { agent: ds ? "ds" : "claude", session: rev, botId: L["qq.bot"], flags: parse(L["revive.flags"]), cwd: L["revive.cwd"] ?? k.cwd, ds: ds || undefined, noSwitch: restrictedSwitch(k) || undefined };
   }
@@ -645,67 +661,99 @@ function parseKeyMenu(lines) {
   return { items: km.items.map(([label, key], i) => ({ n: i + 1, label, key })), cur: 1, menuStart: -1, title: km.title };
 }
 
-// 拍板卡左上角的对话名：没有空间名 / 名字时按侧栏同样的顺序找（备注名、Grok 话题、终端名），不写死「子对话」。
+// 拍板卡左上角的对话名：没有空间名 / 名字时按侧栏同样的顺序找（备注名、终端名），不写死「子对话」。
 function cardOwnerName(a) {
   const k = terminals().find((t) => t.address === a?.address);
-  const topic = cleanGrokTopic(k?.title ?? a?.title ?? "");
   return a?.space_name || a?.name || k?.labels?.["qq.nick"] ||
-    (topic && !/^(?:grok|grok build(?: tui)?|grok-\d+(?:\.\d+)?)$/i.test(topic) ? topic : "") || k?.name || a?.address || "对话";
+    termTitle(k || a) || k?.name || a?.address || "对话";
 }
 
-function parseGrokApproval(cleanLines) {
-  const total = Number(cleanLines.map((l) => /\b\d+\s*\/\s*([45])\s*:\s*select\b/i.exec(l)?.[1]).find(Boolean) || 0);
-  const footer = total > 0 &&
-    cleanLines.some((l) => /Tab\s*:\s*next option/i.test(l));
-  if (!footer) return null;
-  const kinds = [
-    [/^Always allow\s*:/i, "allow-always"],
-    [/^Yes,\s*proceed$/i, "allow-once"],
-    [/^No,\s*reject\b/i, "reject-once"],
-    [/^Never allow\s*:/i, "reject-always"],
-    [/^Yes,\s*and don['’]t ask again for anything\s*\(always-approve mode\)$/i, "allow-all"],
-  ];
-  const found = [];
-  for (let i = 0; i < cleanLines.length; i++) {
-    const m = /^\s*(?:(\d+)\s+)?\(([●○◯◉])\)\s*(.+?)\s*$/.exec(cleanLines[i]);
-    if (!m) continue;
-    const kind = kinds.find(([re]) => re.test(m[3]));
-    if (kind) found.push({ line: i, current: m[2] === "●" || m[2] === "◉", label: m[3], kind: kind[1] });
+// Claude 的 AskUserQuestion：答完之前这一轮的正文和题目都不进 jsonl，只能从屏幕上取。
+// 屏幕形如：⏺ 正文 … ──── / 「←  ☐ 谁来做  ☒ 方案  ✔ Submit  →」/ 题目 / ❯ 1. 选项 + 缩进说明 …
+// 认出来就返回 {question, tabs, options, text, cut}；不是这种界面返回 null。
+function parseClaudeAsk(lines, menuStart) {
+  if (!(menuStart > 0)) return null;
+  const L = lines.map((l) => String(l ?? "").replace(/\s+$/, ""));
+  let tab = -1;
+  for (let i = menuStart - 1; i >= 0 && i >= menuStart - 8; i--) {
+    if (/^\s*←\s.*[☐☒✔☑].*\s→\s*$/.test(L[i])) { tab = i; break; }
   }
-  // Grok 2.0.21 有时不给「Always allow」，菜单只有 4 项（底栏 n/4:select）。必有本次允许和本次拒绝。
-  const kindsSeen = new Set(found.map((x) => x.kind));
-  if (found.length !== total || kindsSeen.size !== total || !kindsSeen.has("allow-once") || !kindsSeen.has("reject-once") ||
-      found.filter((x) => x.current).length !== 1) return null;
-  const cur = found.findIndex((x) => x.current) + 1;
-  // 菜单上方「› 标题」和「│ 命令」几行就是它要执行的东西，给拍板卡当正文。
-  let head = -1;
-  for (let i = found[0].line - 1; i >= 0 && i >= found[0].line - 20; i--) if (/^\s*›\s+\S/.test(cleanLines[i])) { head = i; break; }
-  const request = head < 0 ? null : {
-    title: cleanLines[head].replace(/^\s*›\s+/, "").trim(),
-    lines: cleanLines.slice(head + 1, found[0].line).map((l) => /^\s*│\s?(.*)$/.exec(l)?.[1]).filter((l) => l != null).slice(0, 8),
-  };
-  return {
-    items: found.map((x, i) => ({ n: i + 1, label: x.label })),
-    cur,
-    menuStart: found[0].line,
-    title: "确认 Grok 命令执行",
-    kind: "grok-command",
-    request,
-  };
+  if (tab < 0) return null;
+  const tabs = [...L[tab].matchAll(/([☐☒✔☑])\s+(.+?)(?=\s{2,}[☐☒✔☑]|\s*→\s*$)/g)]
+    .map((m) => ({ done: m[1] !== "☐", label: m[2].trim() }))
+    .filter((x) => !/^submit$/i.test(x.label));
+  const question = L.slice(tab + 1, menuStart).map((l) => l.trim()).filter(Boolean).join(" ");
+  const options = [];
+  for (let i = menuStart; i < L.length; i++) {
+    if (/^\s*[─━═]{10,}\s*$/.test(L[i]) || /enter to select|esc to cancel/i.test(L[i])) break;
+    const m = /^\s*(?:[❯>›▶]\s*)?(\d)[.)]\s+(.+?)\s*$/.exec(L[i]);
+    if (m) { options.push({ n: Number(m[1]), label: m[2], desc: "" }); continue; }
+    const o = options[options.length - 1];
+    if (o && L[i].trim()) o.desc = (o.desc ? o.desc + " " : "") + L[i].trim();
+  }
+  // 正文：分隔线上方，从最近一条用户输入（❯ 开头）之后的第一个 ⏺ 起。看不到用户输入说明前面被屏幕截掉了。
+  let sep = tab - 1;
+  while (sep >= 0 && !L[sep].trim()) sep--;
+  if (sep < 0 || !/^\s*[─━═]{10,}\s*$/.test(L[sep])) sep = tab;
+  let user = -1;
+  for (let i = sep - 1; i >= 0; i--) if (/^❯\s/.test(L[i])) { user = i; break; }
+  let start = user + 1;
+  while (start < sep && !/^⏺/.test(L[start])) start++;
+  if (start >= sep) start = user + 1;
+  const paras = unwrapScreen(L.slice(start, sep));
+  return { question, tabs, options, paras, text: paras.join("\n\n"), cut: user < 0 && paras.length > 0 };
 }
 
-// Bind a card to the complete observed request, while allowing the cursor to move.
-function grokRequestFingerprint(lines) {
-  return lines.map(line => String(line)
-    .replace(/^(\s*(?:\d+\s+)?\()[●◉○◯](\)\s*(?:Always allow:|Yes, proceed$|No, reject|Never allow:|Yes, and don['’]t ask again))/i, "$1○$2")
-    .replace(/^(\s*)\d+\s*\/\s*([45])(?=\s*:\s*select\b)/i, "$1#/$2").trimEnd()).join("\n");
+// 终端按窗口宽度折行，窗口一变折法就变。把折行接回整句：空行、⏺、「1. / - / •」开头才算新的一段，
+// 其余行都是上一行的折行。这样不同宽度下取到的同一段文字完全一样，才能前后拼接。
+function unwrapScreen(rawLines) {
+  const out = [];
+  let cur = null;
+  const push = () => { if (cur != null && cur.trim()) out.push(cur.trim()); cur = null; };
+  for (const l0 of rawLines) {
+    if (/^\s*⎿/.test(l0)) continue;
+    if (!String(l0).trim()) { push(); continue; }
+    const bullet = /^⏺/.test(l0);
+    const l = String(l0).replace(/^⏺\s?/, "").replace(/^\s+/, "").replace(/\s+$/, "");
+    if (cur == null || bullet || /^(\d+[.)]|[-*•])\s/.test(l)) { push(); cur = l; continue; }
+    // 折行处的空格会被终端吃掉：两边任一侧是英文就补一个空格（Claude 中英文之间本来就带空格），中文接中文直接相连。
+    cur = (/[\x21-\x7e]$/.test(cur) || /^[A-Za-z0-9]/.test(l)) && !/[。，、；：！？）」』”》]$/.test(cur) ? `${cur} ${l}` : cur + l;
+  }
+  push();
+  return out;
 }
-function grokProof(g, menu, lines) {
-  if (!g || !g.foreground?.pid || !g.status_ms || g.turn == null || !g.status?.request_id || g.status?.state !== "blocked" ||
-      !["grok-command", "grok-trust"].includes(menu.kind) || menu.menuStart < 1) return null;
-  if (providerOf(g) !== "grok") return null;
-  return { pid: String(g.foreground.pid), created: g.created_ms, statusAt: g.status_ms, turn: g.turn, requestId: g.status.request_id, kind: menu.kind,
-    fingerprint: grokRequestFingerprint(lines) };
+
+// 同一次卡住期间多次读屏：窗口变小时只看得到后半段。把新旧两份按重叠处拼起来，保留最全的。
+// 新的一份第一段可能只是旧某一段的后半截（被屏幕顶部截断），也算对上。
+function mergeScreenParas(old, neu) {
+  if (!old?.length) return neu || [];
+  if (!neu?.length) return old;
+  const fits = (a, b) => a === b || (b.length >= 4 && a.endsWith(b));
+  for (let i = 0; i < old.length; i++) {
+    if (!fits(old[i], neu[0])) continue;
+    let ok = true;
+    for (let k = 1; i + k < old.length && k < neu.length; k++) if (old[i + k] !== neu[k]) { ok = false; break; }
+    if (ok) return [...old, ...neu.slice(old.length - i)];
+  }
+  for (let j = 0; j < neu.length; j++) {
+    if (!fits(neu[j], old[0])) continue;
+    let ok = true;
+    for (let k = 1; j + k < neu.length && k < old.length; k++) if (neu[j + k] !== old[k]) { ok = false; break; }
+    if (ok) return [...neu.slice(0, j), ...old, ...neu.slice(j + old.length)];
+  }
+  return neu;
+}
+
+// 把上面取到的内容拼成拍板卡「说明」里的 Markdown。
+function claudeAskExplanation(ask) {
+  const parts = [];
+  if (ask.text) parts.push((ask.cut ? "（前面一部分超出屏幕，答完后聊天窗会显示全文）\n\n" : "") + ask.text);
+  const head = ask.tabs.length > 1
+    ? `**共 ${ask.tabs.length} 题**：${ask.tabs.map((t) => (t.done ? "☒ " : "☐ ") + t.label).join(" · ")}\n\n` : "";
+  const opts = ask.options.filter((o) => !/^(type something\.?|chat about this)$/i.test(o.label))
+    .map((o) => `${o.n}. **${o.label}**${o.desc ? " — " + o.desc : ""}`).join("\n");
+  parts.push(`${head}**${ask.question || "请选择"}**${opts ? "\n\n" + opts : ""}`);
+  return parts.join("\n\n---\n\n").slice(0, 3500);
 }
 
 function agyQuotaProof(g, lines) {
@@ -735,16 +783,6 @@ function parseMenu(lines) {
       {n:3,label:"切换模型",row:2},{n:4,label:"购买 AI 点数",row:1},{n:5,label:"升级到 AI Ultra",row:0}];
     return {items,cur:5-cursor/2,menuStart:quota+1,kind:"agy-quota",
       title:"反重力额度已用完 · " + rows[7].replace(/^Wait until quota resets\s*/i,"") + " 恢复"};
-  }
-  const grokApproval = parseGrokApproval(cleanLines);
-  if (grokApproval) return grokApproval;
-  // Grok 2.0.21 uses single-letter trust choices rather than a numbered menu.
-  // Keep the exact heading and both options together so quoted text cannot create a false card.
-  const grokTrustTitle = cleanLines.some((l) => /^Do you trust the contents of this directory\?$/i.test(l));
-  const grokYes = cleanLines.findIndex((l) => /^Yes, proceed\s+y$/i.test(l));
-  const grokNo = cleanLines.findIndex((l) => /^No, quit\s+n$/i.test(l));
-  if (grokTrustTitle && grokYes >= 0 && grokNo > grokYes) {
-    return { items: [{ n: 1, label: "Yes, proceed", key: "y" }, { n: 2, label: "No, quit", key: "n" }], cur: 1, menuStart: grokYes, title: "信任这个文件夹", kind: "grok-trust" };
   }
   const km = parseKeyMenu(cleanLines);
   if (km) return km;
@@ -907,16 +945,6 @@ function title(tab, l) {
   const telling = live && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
   return (tab.name === prog || !tab.named) && telling ? live : tab.name;
 }
-function cleanGrokTopic(value) {
-  const raw = String(value ?? "");
-  // 标准 Grok 标题只取稳定的会话名，转圈和当前动作不进显示。
-  const stable = grokTitleOf(raw);
-  if (stable !== null) return clean(stable);
-  // Grok temporarily puts terminal status and its Braille spinner in the pane title.
-  if (/^(?:Action required|Running|Working|Waiting for)\b/i.test(raw.trim()) ||
-      /\bvia\s+hc\b/i.test(raw) || /[\u2800-\u28ff]/u.test(raw)) return "";
-  return clean(raw);
-}
 const AUTO_PICK_MS = 10 * 60 * 1000;
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 // A sub-agent without a pane isn't in agents(): its raw word, error counting as
@@ -952,7 +980,6 @@ function icon(p, size, color) {
 const DS_ICON = "mods/hualun-agents/icons/deepseek.svg";
 const CB_ICON = "mods/hualun-agents/icons/codebuddy.png";
 const DB_ICON = "mods/hualun-agents/icons/doubao.png";
-const GROK_ICON = "mods/hualun-agents/icons/grok.png";
 const DS_PROG = { name: "DeepSeek（Claude Code 外壳）", key: "deepseek" };
 const dsKnown = new Map();   // 终端地址 → 是不是 DeepSeek
 let dsBusy = false;
@@ -1017,7 +1044,6 @@ function gwFor(x) {
 function progName(x) { return isDS(x) ? DS_PROG.name : gwFor(x)?.name ?? ""; }
 function progIcon(x, size, color) {
   const pk = providerSig(x);
-  if (/grok/.test(pk)) return image(GROK_ICON).w(size).h(size).rounded(3).flex_none();
   if (/\bdoubao\b/.test(pk)) return image(DB_ICON).w(size).h(size).rounded(3).flex_none();
   if (/\bcodebuddy\b/.test(pk)) return image(CB_ICON).w(size).h(size).rounded(3).flex_none();
   const g = gwFor(x);
@@ -1185,7 +1211,7 @@ export default class Agents extends View {
           const text = said?.addr === addr ? String(said.text ?? "").trim() : "";
           (async () => {
             const live = JSON.parse((await exec("hc", ["get", addr, "--json"], {timeout:3000})).stdout);
-            if (!providerOf(live) || providerOf(live) === "grok") return notify({title:"请到终端核对当前请求，本次没有按键",level:"warning"});
+            if (!providerOf(live)) return notify({title:"请到终端核对当前请求，本次没有按键",level:"warning"});
             const look = async () => parseMenu(((await exec("hc", ["read", addr], { timeout: 5000 })).stdout ?? "").split("\n").slice(-50));
             let now = await look();
             const otherN = Math.max(0, ...now.items.filter((x) => CHECK_RE.test(x.label)).map((x) => x.n));
@@ -1226,7 +1252,7 @@ export default class Agents extends View {
             this.choiceAt = Date.now() + 3000;
             (async () => {
               const live = JSON.parse((await exec("hc", ["get", addr, "--json"], {timeout:3000})).stdout);
-              if (!providerOf(live) || providerOf(live) === "grok") return notify({title:"请到终端核对当前请求，本次没有按键",level:"warning"});
+              if (!providerOf(live)) return notify({title:"请到终端核对当前请求，本次没有按键",level:"warning"});
               const waitMs = (ms) => new Promise((res) => cx.timer.after(ms, () => res()));
               const readTail = async () => ((await exec("hc", ["read", addr], { timeout: 5000 })).stdout ?? "").split("\n").slice(-50);
               const now = parseMenu(await readTail());
@@ -1649,7 +1675,7 @@ export default class Agents extends View {
             const base = String(kid.id || `m${i + 1}`).toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || `m${i + 1}`;
             const slug = `${base.slice(0, 22)}_${stamp}_${i + 1}`.slice(0, 32);
             nicks[slug] = kid.name;
-            if (switchRoutes()[kid.model || this.modelsCfg.defaultProvider]) {
+            if (!gJob.state || !gJob.sources) {
               failed.push(kid.name);
               notify({title:"模型切换已变化，请重新拉成员", body:kid.name, level:"warning"});
               continue;
@@ -1667,7 +1693,7 @@ export default class Agents extends View {
               (codexRead ? "收到任务后直接给出结论和依据。" : `收到群主或${PCALL}的任务/讨论邀请时认真回应；需要汇报给群主时务必执行 hc send ${t.address} "<你的核心观点或结果文件路径>"（只在自己屏幕上说不算交付），发言简洁犀利。`),
             ].filter(Boolean).join("\n\n");
             let cmd;
-            try { cmd = buildLaunchArgv(this.modelsCfg, kid.model, kid.submodel, kid.level, isClaudeKid ? kidPersona : ""); }
+            try { cmd = buildLaunchArgv(this.modelsCfg, kid.model, kid.submodel, kid.level, isClaudeKid ? kidPersona : "",gJob.state.routes); }
             catch (e) { failed.push(kid.name); notify({ title: `「${kid.name}」没拉进群`, body: String(e?.message ?? e), level: "warning" }); continue; }
             if (provider?.id === "ollama" && cmd[0].endsWith("/herdr-local-dsh")) cmd.push("--read-only");
             if (codexRead) {
@@ -1680,6 +1706,7 @@ export default class Agents extends View {
             }
             await writePersona(cmd);
             if (!codexRead) await trustDir(cmd[0], t.cwd);
+            if (!await routesUnchanged(gJob.state,[gJob.sources[i+1]])) { failed.push(kid.name); continue; }
             try {
               const rr = await exec("hc", [
                 "run", "--bg", "--json", "--keep",
@@ -1768,7 +1795,7 @@ export default class Agents extends View {
       // 仅对需要开场人设的新 AI 终端注入，绝不误发给普通终端。
       // 配对认「拉起之后才出现」+ 标签名（拉起时给了名字的）；没给标签名的（新建项目那条路）才退回比目录。
       if (!this.pendingPrompts.length) continue;
-      if (!["agy", "codex", "ollama", "doubao", "grok"].includes(providerOf(t))) continue;
+      if (!["agy", "codex", "ollama", "doubao"].includes(providerOf(t))) continue;
       const tn = tabNameOf(t.address, tabNames, paneList);
       const idx = this.pendingPrompts.findIndex((p) => !p.before?.has(t.address) && !this.promptedTerms?.has(t.address)
         && (p.tab ? tn === p.tab : normCwd(p.cwd) === normCwd(t.cwd)));
@@ -1837,13 +1864,16 @@ export default class Agents extends View {
       await PERSONAL_READY;
       let cur = f;
       try { cur = (JSON.parse(await dread("friends.json"))?.friends ?? []).find((x) => x.id === f.id) ?? f; } catch {}
-      this.launchFriendNow(cur, cx);
+      await this.launchFriendNow(cur, cx);
     });
   }
 
   // 按其身份设定 + 输出规范拉起新对话（默认跟随当前项目目录）。
-  launchFriendNow(f, cx) {
-    try { f=switchedFriend(f,this.modelsCfg); }
+  async launchFriendNow(f, cx) {
+    const source = f.model || this.modelsCfg.defaultProvider;
+    const state = await launchRoutes();
+    if (!state) return;
+    try { f=switchedFriend(f,this.modelsCfg,state); }
     catch(e) { notify({title:"暂不接替",body:e.message,level:"warning"}); return; }
     if (!PERSONAL_DONE) { cx.spawn(async (cx) => { await PERSONAL_READY; this.launchFriendNow(f, cx); }); return; }  // 个人设置还没读完（刚打开界面）：读完再开
     const sp = (this.filter && spaces().find((x) => x.id === this.filter))
@@ -1863,7 +1893,7 @@ export default class Agents extends View {
     const fpv = resolvePv(this.modelsCfg, f.model);
     const needsGreeting = !embedsPersona(fpv);
     let argv;
-    try { argv = buildLaunchArgv(this.modelsCfg, f.model, f.submodel, f.level, embedsPersona(fpv) ? persona : ""); }
+    try { argv = buildLaunchArgv(this.modelsCfg, f.model, f.submodel, f.level, embedsPersona(fpv) ? persona : "", state.routes); }
     catch (e) { notify({ title: `「${f.name}」没打开`, body: String(e?.message ?? e), level: "warning" }); return; }
     let job = null;
     if (needsGreeting && persona) {
@@ -1874,10 +1904,13 @@ export default class Agents extends View {
       } else {
         job = { cwd: folder || "", name: f.name, tab: f.name,
           before: new Set(terminals().map((x) => x.address)), prompt, at: Date.now() };
-        this.pendingPrompts.push(job);
       }
     }
-    writePersona(argv).finally(() => trustDir(argv[0], folder)).finally(() => this.openBotTab(sp, f, folder, argv, job));
+    await writePersona(argv);
+    await trustDir(argv[0], folder);
+    if (!await routesUnchanged(state, [source])) return;
+    if (job) this.pendingPrompts.push(job);
+    this.openBotTab(sp, f, folder, argv, job);
     this.qqTab = "chat";
     try { localStorage.setItem("qqTab", "chat"); } catch {}
     cx.notify();
@@ -1990,10 +2023,27 @@ export default class Agents extends View {
 
   // 手动从好友列表拉 2~5 位身份 Agent 建 QQ 群（按勾选顺序：首位为群主）
   createFriendGroup(cx) {
-    if (!PERSONAL_DONE) { cx.spawn(async (cx) => { await PERSONAL_READY; this.createFriendGroup(cx); }); return; }  // 个人设置还没读完（刚打开界面）：读完再开
+    if (this.creatingGroup) return;
+    this.creatingGroup = true;
+    cx.spawn(async cx => {
+      try {
+        await PERSONAL_READY;
+        await this.launchFriendGroup(cx);
+      } finally {
+        this.creatingGroup = false;
+        cx.notify();
+      }
+    });
+  }
+
+  async launchFriendGroup(cx) {
     const byId = new Map((this.friendsData?.friends ?? []).map((f) => [f.id, f]));
+    const chosen = (this.grpSelected ?? []).map(id=>byId.get(id)).filter(Boolean);
+    const sources = chosen.map(f=>f.model || this.modelsCfg.defaultProvider);
+    const state = await launchRoutes();
+    if (!state) return;
     let friends;
-    try { friends=(this.grpSelected ?? []).map(id=>byId.get(id)).filter(Boolean).map(f=>switchedFriend(f,this.modelsCfg)); }
+    try { friends=chosen.map((f,i)=>switchedFriend(f,this.modelsCfg,state,i>0)); }
     catch(e) { notify({title:"暂不接替",body:e.message,level:"warning"}); return; }
     if (friends.length < 2) return notify({ title: "至少勾 2 位好友才能建群哦", level: "warning" });
     if (friends.length > 5) return notify({ title: "单群最多选 5 位好友哦", level: "warning" });
@@ -2020,20 +2070,21 @@ export default class Agents extends View {
     const hpv = resolvePv(this.modelsCfg, host.model);
     const isClaudeHost = embedsPersona(hpv);
     let argv;
-    try { argv = buildLaunchArgv(this.modelsCfg, host.model, host.submodel, host.level, isClaudeHost ? hostPrompt : ""); }
+    try { argv = buildLaunchArgv(this.modelsCfg, host.model, host.submodel, host.level, isClaudeHost ? hostPrompt : "",state.routes); }
     catch (e) { notify({ title: "群没建起来", body: `群主「${host.name}」：${String(e?.message ?? e)}`, level: "warning" }); return; }
     const before = new Set(terminals().map((x) => x.address));
-    this.pendingGroupKids.push({ cwd: folder, groupName, desc, mode, hostName: host.name, codexHost: hpv?.id === "codex", kids, before, at: Date.now() });
+    await writePersona(argv);
+    await trustDir(argv[0], folder);
+    if (!await routesUnchanged(state, sources)) return;
+    this.pendingGroupKids.push({ state, sources, cwd: folder, groupName, desc, mode, hostName: host.name, codexHost: hpv?.id === "codex", kids, before, at: Date.now() });
     if (!embedsPersona(hpv)) {
       this.pendingPrompts.push({ cwd: folder, name: host.name, tab: groupName, before, prompt: `${hostPrompt}\n\n${chatStyle()}\n\n请稍候，成员终端号马上发给你。`, at: Date.now() });
     }
     const sp = (this.filter && spaces().find((x) => x.id === this.filter))
       || spaces().find((x) => x.tabs.some((tb) => tb.id === focused()?.tab))
       || spaces()[0];
-    writePersona(argv).finally(() => trustDir(argv[0], folder)).finally(() => {
-      if (sp) run("tab.new", { space: sp.id, folder, argv, name: groupName });
-      else run("tab.new", { folder, argv, name: groupName });
-    });
+    if (sp) run("tab.new", { space: sp.id, folder, argv, name: groupName });
+    else run("tab.new", { folder, argv, name: groupName });
     this.showMakeGroup = false;
     this.grpSelected = [];
     this.grpNameIn.set_value("");
@@ -2524,8 +2575,7 @@ export default class Agents extends View {
       const gid = `fgrp-${g}`;
       const members = data.friends.filter((f) => (f.group || "★我的AI小伙伴灬") === g);
       // 默认有好友的分类展开、空分类合起；用户在当前页签手动点开/合上时按手动状态走。
-      const hasNew = members.some((f) => this.freshFriends?.has(f.id));
-      const open = hasNew || (this.friendGroupOpen.has(gid) ? this.friendGroupOpen.get(gid) : members.length > 0);
+      const open = this.friendGroupOpen.get(gid) ?? (members.length > 0);
       items.push(gloss(h_flex().id(gid).mt(8).mb(2).px(6).h(24).flex_none().gap(4).items_center().rounded(2)
         .border_1().border_color(skc("#a6c9e8")), skc("#e1f0fc"), skc("#cce4f8"), 24)
         .text_size(11.5).font_bold().text_color(skc("#174370")).cursor_pointer()
@@ -2648,16 +2698,46 @@ export default class Agents extends View {
     }
   }
 
+  // 复用现有的 4 秒终端状态刷新。Codex 只在内存中保留当前读数，不写入 Claude 的存档。
+  async refreshCodexProgress(rows, cx) {
+    if (checking() || this.readingProgress) return;
+    const active = rows.filter(x=>x.agent==="codex" && x.state==="live" &&
+      ["working","blocked"].includes(x.status) && /^t[a-z0-9]+$/.test(x.address));
+    if (!active.length && !this.codexProgress?.size) return;
+    this.readingProgress = true;
+    const next = new Map();
+    try {
+      if (active.length) {
+        const r = await exec("python3", [TALK(),"codex-progress",...active.map(x=>x.address)], {timeout:6000});
+        const data = r.code===0 ? JSON.parse(r.stdout) : {};
+        for (const row of active) {
+          const item = data[row.address];
+          if (item && item.turn===row.turn) next.set(row.address,item);
+        }
+      }
+    } catch {} finally {
+      this.codexProgress = next;
+      this.readingProgress = false;
+      cx.notify();
+    }
+  }
+
   // 这个助手最新的一条进度条（没有就不显示）。
   progress(t, a) {
+    const item = this.codexProgress?.get(a.address);
+    const active = item && ["working","blocked"].includes(a.status) &&
+      (a.turn==null || a.turn===item.turn) && (!a.foreground?.pid || a.foreground.pid===item.pid) &&
+      (!a.created_ms || a.created_ms===item.created);
+    if (active && !item.total)
+      return div().id(`activity-${a.address}`).pl(33).pr(8).pb(5).truncate().text_size(11.5).text_color(t.muted).child(item.activity);
     const s = (this.data?.sessions ?? []).find((x) => x.terminal === a.address);
     const plans = s?.plans ?? [];
     const open = plans.filter((p) => p.state !== "done");
-    const p = open[open.length - 1] ?? plans[plans.length - 1];
+    const p = active ? item : open[open.length - 1] ?? plans[plans.length - 1];
     if (!p) return null;
     const pct = p.total ? p.done / p.total : 0;
     const color = p.state === "done" ? t.done : (t[a.status] ?? t.dim);
-    const line = p.note || (p.state !== "done" && p.active);
+    const line = p.note || p.activity || (p.state !== "done" && p.active);
     return v_flex().id(`prog-${a.address}`).pl(33).pr(8).pb(6).gap(3).text_size(11.5)
       .cursor_pointer()
       .on_click(() => run("pane.focus", { pane: a.pane }))
@@ -2781,9 +2861,10 @@ export default class Agents extends View {
       let next = null;
       try {
         const r = await exec("hc", ["read", a.address], { timeout: 5000 });
-        const lines = (r.stdout ?? "").split("\n").slice(-50);
+        const allLines = (r.stdout ?? "").split("\n");
+        const lines = allLines.slice(-50);
         const { items, cur, menuStart, title, kind: menuKind, request } = parseMenu(lines);  // 有编号、没编号的菜单都认（同 pick 用的同一套）
-        // Claude / Codex / Grok 首次进文件夹的信任提示：复核终端、进程、目录后出专用卡，永不代选。
+        // Claude / Codex 首次进文件夹的信任提示：复核终端、进程、目录后出专用卡，永不代选。
         let trustCard = null;
         try {
           const g = JSON.parse((await exec("hc", ["get", a.address, "--json"], {timeout: 3000})).stdout);
@@ -2793,19 +2874,18 @@ export default class Agents extends View {
           if (screen?.folder) trustCard = {agent: screen.agent, folder: screen.folder, pid: screen.pid, created: g.created_ms, turn: g.turn ?? null};
         } catch {}
         if (trustCard) {
-          const who = trustCard.agent === "codex" ? "Codex" : trustCard.agent === "grok" ? "Grok" : "Claude";
+          const who = trustCard.agent === "codex" ? "Codex" : "Claude";
           const same = this.choice?.kind === "trust" && this.choice.addr === a.address && JSON.stringify(this.choice.trust) === JSON.stringify(trustCard);
           next = { addr: a.address, token: JSON.stringify([a.address, "trust", trustCard]), kind: "trust", trust: trustCard,
             items: [{n: 1, label: "信任并继续"}, {n: 2, label: "不信任"}], cur: 0,
             summary: `${who} 要你确认是否信任这个文件夹：${trustCard.folder}`, detail: trustCard.folder,
             rec: 0, since: same ? this.choice.since : Date.now(), deadline: 0, multi: false };
         }
-        // 没能复核目录和进程的信任菜单不出通用卡；Grok 的同类菜单只给「去终端处理」。
+        // 没能复核目录和进程的信任菜单不出通用卡。
         const trust = shared("hualun.waking")?.[a.address]?.trust ||
           (/^Trust and continue$/i.test(items[0]?.label) && /^Back to Agent Command Center$/i.test(items[1]?.label)) ||
           (/Do you trust the files in this folder\?/i.test(lines.join(" ")) && /^No, exit$/i.test(items[1]?.label));
-        const grokTrust = title === "信任这个文件夹" && /^Do you trust the contents of this directory\?/i.test(lines.join(" "));
-        if (!trustCard && (!trust || grokTrust) && items.length >= 2) {
+        if (!trustCard && !trust && items.length >= 2) {
           // 从菜单上方提取「到底在让你拍板什么」（命令/文件/警告/问题），展示在拍板条中间。
           const above = menuStart > 0 ? lines.slice(0, menuStart) : [];
           let sepIdx = -1;
@@ -2830,16 +2910,35 @@ export default class Agents extends View {
           const sumParts = [...head, ...(warn ? [warn] : [])];
           let summary = title || sumParts.join(" · ").slice(0, 140) || "请查看终端详情后拍板";
           let detail = picked.join("\n").slice(0, 600);
-          // Grok 命令卡：正文写它要执行什么（标题 + 命令前几行），不拿上一句聊天内容当说明。
           let explanation;
-          if (menuKind === "grok-command" && request?.title) {
-            summary = `Grok 要执行：${request.title}`;
-            detail = [request.title, ...request.lines].join("\n").slice(0, 600);
-            if (request.lines.length) explanation = "```\n" + request.lines.join("\n").replace(/```/g, "ˋˋˋ") + "\n```";
+          // Claude 选择题：题目只取题干（不带上面的「← ☐ 谁来做 ☐ 方案 ✔ Submit →」标签栏），正文和每个选项的说明放进卡片说明。
+          const fullStart = menuStart >= 0 ? menuStart + (allLines.length - lines.length) : -1;
+          let ask = null;
+          try { ask = menuKind ? null : parseClaudeAsk(allLines, fullStart); } catch {}
+          if (ask) {
+            // 同一次卡住期间读到的正文按重叠拼接，卡片和聊天窗用同一份最全的。
+            this.askHold ??= new Map();
+            const held = this.askHold.get(a.address);
+            const paras = mergeScreenParas(held?.paras, ask.paras);
+            const cut = !ask.cut ? false : held && paras[0] === held.paras?.[0] ? held.cut : ask.cut;
+            this.askHold.set(a.address, { paras, cut });
+            ask.paras = paras;
+            ask.text = paras.join("\n\n");
+            ask.cut = cut && paras.length > 0;
+            // 屏幕上看不出当前是第几个标签，只写一共几题，不猜。
+            summary = (ask.question || "请选择") + (ask.tabs.length > 1 ? `（共 ${ask.tabs.length} 题）` : "");
+            detail = [ask.question, ...ask.options.map((o) => `${o.n}. ${o.label}${o.desc ? " — " + o.desc : ""}`)].join("\n").slice(0, 600);
+            explanation = claudeAskExplanation(ask);
+            // 聊天窗也要看得到这一轮（jsonl 要等答完才写）：按终端记下，卡住解除后由 tick 清掉。
+            const asks = { ...(shared("hualun.claudeAsk") || {}) };
+            if (asks[a.address]?.md !== explanation) {
+              asks[a.address] = { md: explanation, at: asks[a.address]?.at || Date.now() };
+              setShared("hualun.claudeAsk", asks);
+            }
           }
           const its = items.slice(0, 9);
           // 10 分钟代选：只认标了「推荐」的选项；同一道题重读时保留最早出现的时间。
-          let rec = menuKind === "grok-command" || menuKind === "grok-trust" ? 0 : (its.find((x) => /推荐|recommended/i.test(x.label))?.n ?? 0);
+          let rec = (its.find((x) => /推荐|recommended/i.test(x.label))?.n ?? 0);
           const same = this.choice?.addr === a.address && JSON.stringify(this.choice.items) === JSON.stringify(its);
           const since = same ? this.choice.since : Date.now();
           // 多选题（选项带 [ ] / [✔]）：点一项只是打勾，卡片不收；另给「下一题」按钮
@@ -2856,16 +2955,22 @@ export default class Agents extends View {
               proof = agyQuotaProof(g,lines);
               detail = lines.slice(menuStart).join("\n").trim().slice(0,600);
             }
-            if (!providerOf(g) || providerOf(g) === "grok") rec = 0;
-            if (menuKind === "grok-command" || menuKind === "grok-trust") proof = grokProof(g, {kind: menuKind, menuStart}, lines);
+            if (!providerOf(g)) rec = 0;
           } catch { rec = 0; }
           if (menuKind === "agy-quota" && !proof) throw Error("额度菜单已变化");
           const stableItems = its.map(x => ({...x, label:String(x.label).replace(CHECK_RE, "[ ] ")}));
           const token = identity ? JSON.stringify([a.address, menuKind || "", detail, stableItems, proof, identity]) : "";
-          next = { addr: a.address, token, items: its, cur: cur || 1, summary, detail, ...(explanation ? { explanation } : {}), ...(menuKind ? { kind: menuKind, proof } : {}), rec: multi ? 0 : rec, since, deadline: since + AUTO_PICK_MS, multi };
+          next = { addr: a.address, token, items: its, cur: cur || 1, summary, detail, ...(explanation ? { explanation } : {}), ...(ask ? { claudeAsk: true } : {}), ...(menuKind ? { kind: menuKind, proof } : {}), rec: multi ? 0 : rec, since, deadline: since + AUTO_PICK_MS, multi };
         }
       } catch {}
       this.choiceBusy = false;
+      // 这一屏已经不是 Claude 选择题（答完后又停在别的菜单，或没菜单了）：撤掉聊天窗的临时气泡，免得和正式记录重复。
+      const asksNow = shared("hualun.claudeAsk");
+      if (!next?.claudeAsk) this.askHold?.delete(a.address);
+      if (!next?.claudeAsk && asksNow?.[a.address]) {
+        const { [a.address]: _gone, ...rest } = asksNow;
+        setShared("hualun.claudeAsk", rest);
+      }
       if (this.choice?.codex) return;
       // 记下「这个对话屏幕上没菜单」，下一轮先跳过它；没读到菜单时只清属于它自己的卡
       this.noMenuAt ??= new Map();
@@ -2879,7 +2984,7 @@ export default class Agents extends View {
   // 用方向键移到第 n 项再回车，不依赖程序是否支持直接按数字。
   // 按键前先确认它还在等拍板、选项没变，并现读一次光标位置（旧屏幕最多是 8 秒前的，光标可能被挪过）。
   // 切走后仍能收到新问题。只检查本机有动作的 Codex 终端，不扫描会话目录。
-  // 后台开的对话停在信任提示时 core 不一定标成「等你」。只看还没开始第一轮的三家终端，
+  // 后台开的对话停在信任提示时 core 不一定标成「等你」。只看还没开始第一轮的两家终端，
   // 每个最多每 8 秒读一次屏、最多看 10 分钟；认出来就当在等你，交给 readChoice 出卡。
   async probeFreshTrust(rows) {
     const now = Date.now();
@@ -2889,7 +2994,7 @@ export default class Agents extends View {
     const live = new Set();
     for (const row of rows) {
       const addr = row.address;
-      if (row.state !== "live" || row.turn || !["claude", "codex", "grok"].includes(row.agent) || row.status === "working") continue;
+      if (row.state !== "live" || row.turn || !["claude", "codex"].includes(row.agent) || row.status === "working") continue;
       live.add(addr);
       if (!this.trustFirstSeen.has(addr)) this.trustFirstSeen.set(addr, now);
       const last = this.trustProbeAt.get(addr);
@@ -2937,7 +3042,7 @@ export default class Agents extends View {
         this.cardTurns.set(addr, mark);
         const cards = { ...(shared("hualun.codexQuestions") ?? {}) };
         if (cards[addr]?.id !== old?.id) continue;
-        if (data.question) {
+        if (data.question && shared("hualun.dismissedQuestions")?.[addr] !== data.question.id) {
           if (old?.id === data.question.id && old.pid === pid) continue;
           cards[addr] = { ...data.question, addr, pid, name: g.labels?.["qq.nick"] || g.title || "Codex" };
         } else if (old && old.id === data.resolvedQuestion) delete cards[addr];
@@ -3061,10 +3166,6 @@ export default class Agents extends View {
     if (!c) return;
     if (c.kind === "agy-quota") return this.answerAgyQuota(c,n);
     if (c.kind === "trust") return this.answerTrustCard(c, n === 1);
-    if (["grok-command", "grok-trust"].includes(c.kind)) {
-      notify({title:"请到终端处理 Grok 请求，本次没有按键",level:"warning"});
-      return;
-    }
     const want = c.items.find((x) => x.n === n)?.label;
     const toggle = c.multi && CHECK_RE.test(want ?? "");
     if (toggle) {
@@ -3080,22 +3181,12 @@ export default class Agents extends View {
         const g = JSON.parse((await exec("hc", ["get", c.addr, "--json"])).stdout);
         const st = String(g.status?.state ?? g.status ?? "").toLowerCase();
         if (!providerOf(g)) return notify({ title: "无法核验前台身份，请到终端查看；本次没有按键", level: "warning" });
-        if (providerOf(g) === "grok" && !["grok-command", "grok-trust"].includes(c.kind))
-          return notify({ title: "请到终端核对 Grok 请求，本次没有按键", level: "warning" });
-        const isNoOsc = ["codebuddy", "doubao", "grok"].includes(cliKindOf(g.argv) || g.labels?.["qq.agent"]);
+        const isNoOsc = ["codebuddy", "doubao"].includes(cliKindOf(g.argv) || g.labels?.["qq.agent"]);
         if (st !== "blocked" && !isNoOsc) return notify({ title: "它已经不在等你拍板了，这次没按键" });
         const r = await exec("hc", ["read", c.addr], { timeout: 5000 });
         const lines = (r.stdout ?? "").split("\n").slice(-50);
         const now = parseMenu(lines);
         if (now.kind === "agy-quota") return; // 旧通用卡不能操作额度弹窗
-        if (c.kind === "grok-command" || c.kind === "grok-trust") {
-          const proof = grokProof(g, now, lines);
-          const reread = JSON.parse((await exec("hc", ["get", c.addr, "--json"], {timeout: 3000})).stdout);
-          if (!proof || !c.proof || JSON.stringify(proof) !== JSON.stringify(c.proof) ||
-              String(reread.foreground?.pid || "") !== proof.pid || reread.created_ms !== proof.created ||
-              reread.status_ms !== proof.statusAt || reread.turn !== proof.turn || reread.status?.request_id !== proof.requestId || reread.status?.state !== "blocked" || providerOf(reread) !== "grok")
-            return notify({ title: "Grok 请求无法核对，请到终端查看；本次没有按键", level: "warning" });
-        }
         const hit = now.items.find((x) => x.n === n);
         if (!hit || hit.label !== want) return notify({ title: "卡片上的选项变了，这次没按键，再看一眼卡片", level: "warning" });
         if (hit.key) { await exec("hc", ["keys", c.addr, hit.key]); return; }
@@ -3229,20 +3320,23 @@ export default class Agents extends View {
     } catch {}
   }
 
-  openProject(p) {
+  async openProject(p) {
     if (!PERSONAL_DONE) { PERSONAL_READY.then(() => this.openProject(p)); return; }  // 个人设置还没读完（刚打开界面）：读完再开
     const pv = this.currentProvider();
     const sub = this.newModel || pv.defaultModel || "";
     const lv = pv.levels?.length ? (this.newLevel || pv.defaultLevel || "medium") : "";
+    const state = await launchRoutes();
+    if (!state) return;
     let argv;
-    try { argv = buildLaunchArgv(this.modelsCfg, pv.id, sub, lv); }
+    try { launchTarget(state,pv.id); argv = buildLaunchArgv(this.modelsCfg, pv.id, sub, lv, "", state.routes); }
     catch (e) { notify({ title: "新对话没开起来", body: String(e?.message ?? e), level: "warning" }); return; }
     const sp = spaces().find((x) => x.name === p.name);
+    await writePersona(argv);
+    await trustDir(argv[0], p.cwd);
+    if (!await routesUnchanged(state,[pv.id])) return;
     this.expectNew();
-    writePersona(argv).finally(() => trustDir(argv[0], p.cwd)).finally(() => {
-      if (sp) run("tab.new", { space: sp.id, folder: p.cwd, argv });
-      else run("space.new", { name: p.name, folder: p.cwd, argv });
-    });
+    if (sp) run("tab.new", { space: sp.id, folder: p.cwd, argv });
+    else run("space.new", { name: p.name, folder: p.cwd, argv });
     this.showNew = false;
   }
 
@@ -3486,8 +3580,23 @@ export default class Agents extends View {
     if (!batch.running && !batch.jobs.some(job => job.closingAt != null)) this.archiveBatch = null;
   }
 
+  async recoverSleeper(z) {
+    if (z.session || !z.created || !z.shellPid || !z.cwd || !this.sleeping.includes(z)) return false;
+    const r=await exec("hc",["get",z.address,"--json"],{timeout:3000});
+    if(r.code!==0)return false;
+    const g=JSON.parse(r.stdout), rec=await this.recoveryRecord(g);
+    if(!g.turn || g.address!==z.address || g.created_ms!==z.created || g.pid!==z.shellPid ||
+       g.foreground?.pid!==z.shellPid || rec?.agent!==z.agent || rec.cwd!==z.cwd ||
+       !validSession(z.agent,rec.session||"") || !this.sleeping.includes(z)) return false;
+    z.session=rec.session;
+    delete z.switchFailed;
+    this.saveSleep();
+    return true;
+  }
+
   async archiveOne(job, batch) {
     const { z } = job;
+    if(job.sleep && !z.session && !batch.cancelled && !this.archivePinned(z.address)) await this.recoverSleeper(z);
     const addr = z.address;
     const key = archiveKey(z);
     const live = () => terminals().find(x => x.state === "live" && x.address === addr);
@@ -3532,7 +3641,7 @@ export default class Agents extends View {
     };
     const readiness = g => {
       // 只有不报告状态的两种客户端才可使用轮询结果。其他客户端的旧缓存不能作为依据。
-      const state = g.status?.state ?? g.status ?? (["codebuddy","doubao","grok"].includes(z.agent) ? this.pollState?.get(addr) : null);
+      const state = g.status?.state ?? g.status ?? (["codebuddy","doubao"].includes(z.agent) ? this.pollState?.get(addr) : null);
       if (state === "working" || state === "blocked") return "waiting";
       if (state !== "idle" && state !== "done") return "failed";
       return shared("hualun.codexQuestions")?.[addr] || this.choice?.addr === addr ? "waiting" : "ready";
@@ -3617,7 +3726,7 @@ export default class Agents extends View {
         if (kind === "ollama" || !CLI_KINDS[kind]?.vals) continue;   // 已经退回 shell：标签留着不动
         const L = g.labels ?? {};
         items.push({ g, addr: k.address, kind, pid: String(g.foreground?.pid ?? ""), cwd: String(g.foreground?.cwd ?? g.cwd ?? ""), cms: g.created_ms ?? 0,
-          argv: kind === "grok" ? [g.foreground?.argv ?? []] : [g.foreground?.argv ?? [], g.argv ?? []], hintPid: L["qq.pid"] || "", hint: L["qq.agent"] === kind && validSession(L["qq.agent"], L["qq.session"] ?? "") ? L["qq.session"] : "" });
+          argv: [g.foreground?.argv ?? [], g.argv ?? []], hintPid: L["qq.pid"] || "", hint: L["qq.agent"] === kind && validSession(L["qq.agent"], L["qq.session"] ?? "") ? L["qq.session"] : "" });
       }
       if (!items.length) return;
       let got = {};
@@ -3631,7 +3740,7 @@ export default class Agents extends View {
         if (!validSession(it.kind, sid)) {
           // 查不出来：一般是还没聊过（Gemini 新对话一句话没说时就没有），下次再查；
           // 但它标签上的会话号已经被别的终端更有把握地认走了，说明以前认错了，撤掉，免得休眠时接错对话
-          if (L["qq.session"] && ((it.kind === "grok" && String(L["qq.pid"] || "") !== it.pid) || items.some((x) => x.addr !== it.addr && got[x.addr] === L["qq.session"]))) await exec("hc", ["label", it.addr, "qq.session=", "qq.pid="]).catch(() => {});
+          if (L["qq.session"] && (items.some((x) => x.addr !== it.addr && got[x.addr] === L["qq.session"]))) await exec("hc", ["label", it.addr, "qq.session=", "qq.pid="]).catch(() => {});
           continue;
         }
         const flags = JSON.stringify(flagsOfTerm(it.kind, it.g));
@@ -3720,9 +3829,7 @@ export default class Agents extends View {
         }
         if (resumed || rec.agent === "claude") continue;
         const argv = resumeArgv(rec);
-        if (rec.agent !== "grok") {
           if (!rec.readOnly && L["qq.perm"] !== "read" && !hasReadSandbox(argv)) await trustDir(argv[0], rec.cwd ?? g.cwd);
-        }
         const line = `cd -- '${String(rec.cwd ?? g.cwd).replace(/'/g, "'\\''")}' && ` + argv.map((w) => (/^[\w./=-]+$/.test(w) ? w : `'${w.replace(/'/g, "'\\''")}'`)).join(" ");
         let fresh;
         try { fresh = JSON.parse((await exec("hc", ["get", k.address, "--json"], {timeout:3000})).stdout); }
@@ -3806,11 +3913,10 @@ export default class Agents extends View {
         if (switching && (!target || !this.archiveReady || this.archiveBroken || !sid || customSwitchLimits(g,rec) || (readOnly && !canSwitchReadOnly(target)) ||
             !SHELLS.includes(String(g.argv?.[0] || "").split("/").pop()) || g.pid===g.foreground?.pid)) continue;
         const status = g.status?.state ?? g.status;
-        if ((!sid && (g.turn || immediate)) || !g.status_ms || Date.now() - g.status_ms < (switching ? 5000 : immediate ? 0 : IDLE) || !allowed.includes(status)) continue;
+        if (!sid || !g.status_ms || Date.now() - g.status_ms < (switching ? 5000 : immediate ? 0 : IDLE) || !allowed.includes(status)) continue;
         const linked = switching && (kids.has(a.address) || restrictedSwitch(g) || readOnly);
         if (linked && (!g.pid || !g.created_ms)) continue;
         const tb = spaces().flatMap((x) => x.tabs).find((x) => x.id === a.tab);
-        // 一句话都没聊过的：没有会话号，醒来就按原来的参数开个新的
         const flags = rec?.agent === kind ? rec.flags : kind === "claude" || kind === "ds"
           ? (() => { try { return JSON.parse(g.labels?.["revive.flags"] ?? "[]"); } catch { return []; } })() : flagsOfTerm(kind, g);
         const entry = { address: a.address, tab: a.tab, agent: kind, session: sid, cwd: (rec?.agent === kind && rec.cwd) || g.labels?.["revive.cwd"] || g.cwd,
@@ -4436,6 +4542,13 @@ export default class Agents extends View {
 
   wakeVerified(z, cx, shell = null) {
     const target = !z.ds && switchRoutes()[switchSource(z.agent || "claude")];
+    if (!z.session) {
+      cx.spawn(async cx=>{
+        if (await this.recoverSleeper(z).catch(()=>false)) return this.wake(z,cx);
+        notify({title:"找不到原会话编号",body:"可点右侧 × 移除失效入口，原始记录保留。",level:"warning"});
+      });
+      return;
+    }
     if (target) { cx.spawn(async cx=>{ await this.switchWake(z,target,cx); }); return; }
     const wake = { at: Date.now(), title: z.title, space: z.space_id, agent: z.agent || "claude", session: z.session };
     // 按原来那家 CLI 接回（见 CLI_KINDS）。DeepSeek 对话要用 deepseek-code 接回，不然会悄悄换成正牌 Claude（会话也在另一套配置目录里，接不上）
@@ -4518,7 +4631,7 @@ export default class Agents extends View {
   }
 
   // 点黄条：用默认大模型开一个新对话去收拾没收尾的工作台。做没做完它判断不了，只负责查清楚、讲给用户、按用户选的办。
-  tidyWorktrees(wt) {
+  async tidyWorktrees(wt) {
     if (!PERSONAL_DONE) { PERSONAL_READY.then(() => this.tidyWorktrees(wt)); return; }  // 个人设置还没读完（刚打开界面）：读完再开
     const list = wt.map((x, i) => `${i + 1}. 工作台 ${x.path}（主项目 ${x.repo}，分支 ${x.branch}，${x.state}，${Math.floor(x.idle_days)} 天没动）`).join("\n");
     const task = [
@@ -4533,13 +4646,17 @@ export default class Agents extends View {
       "说人话，别贴长日志。",
     ].join("\n");
     const pv = this.currentProvider();
+    const state = await launchRoutes();
+    if (!state) return;
     let argv;
-    try { argv = buildLaunchArgv(this.modelsCfg, pv.id, pv.defaultModel ?? "", null); }
+    try { launchTarget(state,pv.id); argv = buildLaunchArgv(this.modelsCfg, pv.id, pv.defaultModel ?? "", null, "", state.routes); }
     catch (e) { notify({ title: "收拾工作台的对话没开起来", body: String(e?.message ?? e), level: "warning" }); return; }
     const repo = wt[0]?.repo;
     const sp = spaces().find((x) => repo && (repo === x.folder || repo.endsWith("/" + x.name)));
+    await writePersona(argv);
+    if (!await routesUnchanged(state,[pv.id])) return;
     this.expectNew();
-    writePersona(argv).finally(() => run("tab.new", { space: sp?.id, folder: repo, argv, task, name: "收拾工作台" }));
+    run("tab.new", { space: sp?.id, folder: repo, argv, task, name: "收拾工作台" });
   }
 
   sleepRows(t, items = this.visibleSleeping()) {
@@ -4558,7 +4675,7 @@ export default class Agents extends View {
     const ago = (ms) => { const m = Math.round((Date.now() - ms) / 60000); return m < 60 ? `${m}分钟前` : m < 1440 ? `${Math.round(m / 60)}小时前` : `${Math.round(m / 1440)}天前`; };
     // 休眠区可折叠，默认收起；开合记在本机，重启后照旧。
     let sleepOpen = false; try { sleepOpen = localStorage.getItem("sleepOpen") === "1"; } catch {}
-    const failed=items.filter(z=>z.switchFailed && switchRoutes()[switchSource(z.agent || "claude")]);
+    const failed=items.filter(z=>z.session && z.switchFailed && switchRoutes()[switchSource(z.agent || "claude")]);
     const head = h_flex().px(8).pt(10).pb(4).gap(8).items_center().text_size(11.5).text_color(t.dim)
       .child(div().id("zz-fold").flex_1().cursor_pointer().hover((s) => s.text_color(t.foreground))
         .on_click((_e, cx) => { try { localStorage.setItem("sleepOpen", sleepOpen ? "0" : "1"); } catch {} cx.notify(); })
@@ -4605,16 +4722,47 @@ export default class Agents extends View {
           .on_click((_e, cx) => this.wake(z, cx))
           .child(div().pt(1).text_size(12).text_color(t.dim).child("☾"))
           .child(v_flex().flex_1().min_w(0).gap(1)
-            .child(div().truncate().text_size(12.5).text_color(t.muted).child((failed.includes(z)?"交接未完成 · 重试  ":"")+z.title))
+            .child(div().truncate().text_size(12.5).text_color(t.muted).child((!z.session?(this.removeSleeper===z?"再点 × 移除 · ":"缺少编号 · "):failed.includes(z)?"交接未完成 · 重试  ":"")+z.title))
             .when(Boolean(z.reply || z.ask), (el) => el.child(div().truncate().text_size(11).text_color(t.dim).child(z.reply || z.ask)))
             .child(div().truncate().text_size(10.5).text_color(t.dim).child(`${z.space ?? ""} · ${z.exitPending ? "退出待核实" : ago(z.at)+"睡的"}`)))
           .child(div().id(`zx-${z.address || i}`).flex_none().size(18).flex().items_center().justify_center().rounded(4)
             .text_size(12.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg("#fee2e2").text_color("#dc2626"))
-            .tooltip("不用了，归档（记录还在，点「归档」能找回）")
+            .tooltip(z.session?"归档，记录可找回":"查找原会话。移除入口会允许清理空终端，保留对话文件")
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .on_click((_e, cx) => {
               cx.stop_propagation();
               if (this.archiveBatch || this.sleepBusy || !this.archiveReady) return;
+              if (!z.session) {
+                if (!this.sleepReady || this.sleepBroken || this.archivePinned(z.address) || z.exitPending || this.switchingAddr===z.address) return;
+                this.sleepBusy=true;
+                cx.spawn(async cx=>{
+                  try {
+                    if(await this.recoverSleeper(z)){
+                      this.archiveBatch={jobs:[{z,sleep:true}],done:0,pinned:0,failed:0};
+                      this.advanceArchive(cx);
+                    } else if(this.removeSleeper!==z){
+                      this.removeSleeper=z;
+                      notify({title:"未找到会话编号",body:"再点 × 移除入口，空终端可能自动关闭。对话文件保留。",level:"warning"});
+                    } else if(this.sleeping.includes(z) && !this.archivePinned(z.address) && !this.archiveBatch){
+                      this.removeSleeper=null;
+                      const snapshot=()=>JSON.stringify(this.sleeping.map(({ask,reply,peeked,...row})=>row));
+                      const before=snapshot();
+                      await this.saveQ?.sleep?.chain;
+                      if(JSON.stringify(JSON.parse(await readTextFile(this.sleepFile)))!==before ||
+                         snapshot()!==before || z.session) throw Error();
+                      this.sleeping=this.sleeping.filter(x=>x!==z);
+                      this.saveSleep();
+                      try {
+                        await this.saveQ.sleep.chain;
+                        if(JSON.parse(await readTextFile(this.sleepFile)).some(x=>x.address===z.address)) throw Error();
+                      } catch(e){ if(!this.sleeping.includes(z)) this.sleeping.push(z); throw e; }
+                      notify({title:"已移除休眠入口，原始记录保留",level:"info"});
+                    }
+                  } catch { notify({title:"无法核实休眠记录，请刷新后重试",level:"warning"}); }
+                  finally { this.sleepBusy=false; cx.notify(); }
+                });
+                return;
+              }
               this.archiveBatch = { jobs: [{ z, sleep: true }], done: 0, pinned: 0, failed: 0 };
               this.advanceArchive(cx);
               cx.notify();
@@ -4660,16 +4808,20 @@ export default class Agents extends View {
   }
 
   // 选中项目胶囊时，「新对话」直接开在这个项目里。
-  openHere(sp) {
+  async openHere(sp) {
     if (!PERSONAL_DONE) { PERSONAL_READY.then(() => this.openHere(sp)); return; }  // 个人设置还没读完（刚打开界面）：读完再开
     const pv = this.currentProvider();
     const sub = this.newModel || pv.defaultModel || "";
     const lv = pv.levels?.length ? (this.newLevel || pv.defaultLevel || "medium") : "";
+    const state = await launchRoutes();
+    if (!state) return;
     let argv;
-    try { argv = buildLaunchArgv(this.modelsCfg, pv.id, sub, lv); }
+    try { launchTarget(state,pv.id); argv = buildLaunchArgv(this.modelsCfg, pv.id, sub, lv, "", state.routes); }
     catch (e) { notify({ title: "新对话没开起来", body: String(e?.message ?? e), level: "warning" }); return; }
+    await writePersona(argv);
+    if (!await routesUnchanged(state,[pv.id])) return;
     this.expectNew();
-    writePersona(argv).finally(() => run("tab.new", { space: sp.id, argv }));
+    run("tab.new", { space: sp.id, argv });
     this.showNew = false;
   }
 
@@ -4734,8 +4886,9 @@ export default class Agents extends View {
               .bg(curModel === m.id ? t.accent + "1a" : t.background)
               .text_color(curModel === m.id ? t.foreground : t.dim)
               .on_click((_e, cx) => { this.newModel = m.id;
-                if (pv.id === "codex" && m.levels?.length && !m.levels.includes(this.newLevel)) {
-                  this.newLevel = m.levels.includes(pv.defaultLevel) ? pv.defaultLevel : m.levels[0];
+                const levels = pv.id === "gemini" ? (m.levels ?? this.currentProvider().levels) : pv.id === "codex" ? m.levels : null;
+                if (levels?.length && !levels.includes(this.newLevel)) {
+                  this.newLevel = levels.includes(pv.defaultLevel) ? pv.defaultLevel : levels[0];
                 }
                 try { localStorage.setItem("newModel", m.id); localStorage.setItem("newLevel", this.newLevel); } catch {}
                 cx.notify(); }).child(m.label)))))
@@ -4834,12 +4987,7 @@ export default class Agents extends View {
     const activeSub = shared("hualun.chatTarget")?.addr;
     const on = k.address === shown || (qq && k.address === activeSub);
     const mg = k.parent ? this.manualGroups?.get(k.parent) : null;
-    const grok = /grok/.test(providerSig(k));
-    const rawTitle = cleanGrokTopic(k.title);
-    const fallbackName = String(k.name || k.template || k.address);
-    const grokTitle = rawTitle && rawTitle !== fallbackName && !/^(?:grok|grok build(?: tui)?|grok-\d+(?:\.\d+)?)$/i.test(rawTitle)
-      ? rawTitle : fallbackName;
-    const displayName = mg?.nicks?.[k.name] || k.labels?.["qq.nick"] || (grok ? `Grok·${grokTitle}` : k.name || k.template || (isDS(k) ? "DeepSeek" : k.program?.name) || k.address);
+    const displayName = mg?.nicks?.[k.name] || k.labels?.["qq.nick"] || (k.name || k.template || (isDS(k) ? "DeepSeek" : k.program?.name) || k.address);
     return h_flex()
       .id(`sub-${k.address}`)
       .pl(39)
@@ -4896,7 +5044,7 @@ export default class Agents extends View {
     let list = [...agents()];
     const _allTerms = terminals();
     {
-      // CodeBuddy / 豆包 / Grok 不依赖 Herdr 的 OSC 状态；把仍在跑它们的活终端补进左侧会话列表。
+      // CodeBuddy / 豆包 不依赖 Herdr 的 OSC 状态；把仍在跑它们的活终端补进左侧会话列表。
       const _seenAddr = new Set(list.map((a) => a.address));
       const _sleepAddr = new Set((this.sleeping ?? []).map((z) => z.address));
       const _termMap = new Map(_allTerms.map((k) => [k.address, k]));
@@ -4907,26 +5055,26 @@ export default class Agents extends View {
         const k = _termMap.get(p.terminal);
         if (!k || k.state !== "live" || k.parent) continue;
         const _ck = providerOf({ ...p, ...k, program: p.program || k.program });
-        if (_ck !== "codebuddy" && _ck !== "doubao" && _ck !== "grok") continue;
+        if (_ck !== "codebuddy" && _ck !== "doubao") continue;
         const loc = _tabLoc.get(p.tab);
         if (!loc) continue;
         const ts = Number(k.labels?.["qq.at"]) || k.created_ms || 0;
-        const _disp = _ck === "doubao" ? "豆包" : _ck === "grok" ? "Grok" : "CodeBuddy";
+        const _disp = _ck === "doubao" ? "豆包" : "CodeBuddy";
         const _pollSt = this.pollState?.get(p.terminal) || "idle";
         const _since = (_pollSt === "done" && this.pollDoneAt?.get(p.terminal)) || ts || null;
         list.push({
           address: p.terminal, pane: p.pane, space: loc.sp.id, space_name: loc.sp.name,
           tab: p.tab, tab_index: loc.ti, tab_name: loc.tb.name || "",
           status: _pollSt, since: _since, app: _ck,
-          program: { ...(p.program || {}), key: _ck, name: _disp, icon: _ck === "doubao" ? DB_ICON : _ck === "grok" ? GROK_ICON : CB_ICON, tint: false, agent: true, shell: false },
+          program: { ...(p.program || {}), key: _ck, name: _disp, icon: _ck === "doubao" ? DB_ICON : CB_ICON, tint: false, agent: true, shell: false },
           title: p.title || _disp, pane_name: p.name ?? null,
           seq: ts, pinned: Boolean(k.pinned), focused: Boolean(p.focused),
         });
         _seenAddr.add(p.terminal);
       }
-      // CodeBuddy / 豆包 / Grok 每 3 秒轻扫屏幕末尾：识别 blocked（弹窗）/ working（干活中）/ done（刚干完）/ idle，
+      // CodeBuddy / 豆包 每 3 秒轻扫屏幕末尾：识别 blocked（弹窗）/ working（干活中）/ done（刚干完）/ idle，
       // 同步写入 shared("hualun.noOscStatus")，让聊天窗也自动具备排队、插队发与停止打断能力。
-      const _noOscAddrs = list.filter((a) => a.app === "codebuddy" || a.app === "doubao" || a.app === "grok").map((a) => a.address);
+      const _noOscAddrs = list.filter((a) => a.app === "codebuddy" || a.app === "doubao").map((a) => a.address);
       if (_noOscAddrs.length && !this.pollNoOscBusy && Date.now() - (this.pollNoOscAt ?? 0) > 3000) {
         this.pollNoOscBusy = true;
         this.pollNoOscAt = Date.now();
@@ -4999,10 +5147,11 @@ export default class Agents extends View {
     // 所以每 4 秒问一次 hc 拿准信，界面没认出来的也算进候选。
     if (!this.hcBusy && now - (this.hcAt ?? 0) > 4000) {
       this.hcBusy = true; this.hcAt = now;
-      cx.spawn(async () => {
+      cx.spawn(async (ctx) => {
         try {
           const j = JSON.parse((await exec("hc", ["ls"], { timeout: 5000 })).stdout);
           this.hcStatus = new Map((j.terminals ?? []).map((k) => [k.address, k.status]));
+          ctx.spawn(async child => { await this.refreshCodexProgress(j.terminals ?? [], child); });
           await this.backgroundCodexCards(j.terminals ?? []);
           await this.probeFreshTrust(j.terminals ?? []);
         } catch {}
@@ -5034,7 +5183,9 @@ export default class Agents extends View {
     const skip = (a) => Date.now() - (this.noMenuAt.get(a.address) ?? 0) < 20000;
     // 已经挂着的卡只要那个对话还在等你，就继续挂着，别被排前面的对话抢走
     const cards = Object.values(shared("hualun.codexQuestions") ?? {}).filter((card) =>
-      !this.answeredCodex?.has(card.id) && all.some((k) => k.address === card.addr && k.state === "live"));
+      shared("hualun.dismissedQuestions")?.[card.addr] !== card.id &&
+      !this.answeredCodex?.has(card.id) && all.some((k) => k.address === card.addr && k.state === "live" &&
+        (!k.foreground?.pid || k.foreground.pid === card.pid)));
     // 收起或同步卡抢占时保留原批次，但撤下异步卡，避免抢占同步菜单及快捷键。
     const q = cards.find((card) => card.id === this.activeCodexId)
       ?? cards.find((card) => viewingAddrs().has(card.addr)) ?? cards[0];
@@ -5073,7 +5224,7 @@ export default class Agents extends View {
     } else if (waiting) this.readChoice(waiting, cx);
     else if (this.choice) this.choice = null;
     // 挂了 10 分钟没人点，就替用户选标了「推荐」的那项；权限确认之类没有推荐项的一直等。
-    if (this.choice?.rec && !["grok-command", "grok-trust", "trust"].includes(this.choice.kind) && waiting?.address === this.choice.addr && Date.now() - this.choice.since >= AUTO_PICK_MS) {
+    if (this.choice?.rec && this.choice.kind !== "trust" && waiting?.address === this.choice.addr && Date.now() - this.choice.since >= AUTO_PICK_MS) {
       const c = this.choice;
       const label = c.items.find((x) => x.n === c.rec)?.label ?? "";
       this.pick(c.rec);
@@ -5083,6 +5234,15 @@ export default class Agents extends View {
     const owner = this.choice && (waiting?.address === this.choice.addr ? waiting : blockedCands.find((a) => a.address === this.choice.addr));
     const showBar = Boolean(waiting && owner);
     // 拍板条画在对话窗口下方（hualun-decide），这里只把选项交过去并开关那一条。
+    // 不再卡住的对话（已答完或关掉），聊天窗的临时气泡随之撤掉，换成 jsonl 里的正式记录。
+    // 这份数据会存盘：重启后残留的也在这里按「还卡不卡」清掉。
+    const asksNow = shared("hualun.claudeAsk");
+    if (asksNow && Object.keys(asksNow).length) {
+      const alive = new Set(blockedCands.map((a) => a.address));
+      const kept = Object.fromEntries(Object.entries(asksNow).filter(([addr]) => alive.has(addr)));
+      if (Object.keys(kept).length !== Object.keys(asksNow).length) setShared("hualun.claudeAsk", kept);
+      for (const addr of this.askHold?.keys() || []) if (!alive.has(addr)) this.askHold.delete(addr);
+    }
     const pub = showBar ? { ...this.choice, name: cardOwnerName(owner), gw: (isDS(owner) ? "DeepSeek" : gwFor(owner)?.name) || undefined } : null;
     const key = JSON.stringify(pub);
     if (key !== this.pubKey) {
@@ -5275,8 +5435,7 @@ export default class Agents extends View {
       // 还没有话题的对话（标题只是地址或程序名）统一叫「新对话」。
       const baseTask = !raw || raw === a.address || /^t[0-9a-z]{1,4}$/.test(raw) || raw === a.program?.name ? "新对话" : raw;
       const qq = isQQ();
-      const isGrok = providerOf(a) === "grok";
-      const task = qq && !isGrok ? qqName(baseTask, a.address) : baseTask;
+      const task = qq ? qqName(baseTask, a.address) : baseTask;
       // 卡片第二行：这个对话在聊什么。来源依次是终端标题（Claude Code 会自己写）、聊天窗读到的对话标题、Gemini 的对话总结标题。
       // 别家 Agent 只要把当前话题写进终端标题（OSC 0/2），这里就会显示；过滤程序名、路径、终端号、和第一行重复的。
       const chatTitles = shared("hualun.chatTitles") || {};
@@ -5292,10 +5451,7 @@ export default class Agents extends View {
         if (/^π(\s*[-–]|$)/.test(String(cand ?? "").trim())) return "";  // Pi 的终端标题是「π - 目录名」，不是话题
         return s;
       };
-      const grokTopic = (candidate) => pickTopic(cleanGrokTopic(candidate));
-      const topic = isGrok
-        ? grokTopic(a.title) || grokTopic(chatTitles[a.address]) || grokTopic(this.agyTopic?.get(a.address))
-        : pickTopic(a.title) || pickTopic(chatTitles[a.address]) || pickTopic(this.agyTopic?.get(a.address));
+      const topic = pickTopic(a.title) || pickTopic(chatTitles[a.address]) || pickTopic(this.agyTopic?.get(a.address));
       const rowH = qq ? (topic ? 62 : 50) : (topic ? 54 : 44);
       const dot = { blocked: "#dc2626", working: "#f59e0b", done: "#22c55e" }[a.status] ?? "#22c55e";
       return h_flex()

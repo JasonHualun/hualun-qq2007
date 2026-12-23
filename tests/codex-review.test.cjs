@@ -60,12 +60,12 @@ test("只读恢复不依赖残缺的前台参数，不继承可写选项", () =>
   assert(flags.includes("read-only") && flags.includes("example"));
   const r=f.recOfLabels(g);
   assert(r.readOnly);
-  assert.deepEqual(f.resumeArgv(r),["codex","--no-daemon","--sandbox","read-only","--ask-for-approval","never","resume",sid]);
+  assert.deepEqual(f.resumeArgv(r),["codex","--no-daemon","-c", "notice.hide_rate_limit_model_nudge=true","--sandbox","read-only","--ask-for-approval","never","resume",sid]);
   assert(agents.includes('if (!rec.readOnly && L["qq.perm"] !== "read" && !hasReadSandbox(argv)) await trustDir'));
 });
 
 test("默认档位不可用时按型号回退",()=>{
-  const cmd=Function("opt","let cmd;const base=[],tail='',task='test';"+section(spawn,'      base.push("--keep"', '    }\n    else if (pid === "pi")')+"return cmd;");
+  const cmd=Function("opt","let cmd;const base=[],tail='',task='test';"+section(spawn,'      base.push("--keep"', '    }\n        else if (pid === "pi")')+"return cmd;");
   const args=cmd({pv:{defaultLevel:"max"},levels:["low","medium"],preferred:"medium",sub:"sample"});
   assert(args.includes('model_reasoning_effort="medium"') && args.includes("--no-daemon"));
 });
@@ -495,7 +495,7 @@ test("人设匹配本地和豆包终端，普通 shell 不接收；豆包数字�
   const api=Function(providerSource+section(agents,"const CLI_KINDS =","// 启动前先把人设")+
     ";return {validSession,cliKindOf,providerOf}")();
   const matches=Function("providerOf","t","for(let i=0;i<1;i++){"+
-    section(agents,'if (!["agy", "codex", "ollama", "doubao", "grok"].includes(providerOf(t)))',"const tn = tabNameOf")+
+    section(agents,'if (!["agy", "codex", "ollama", "doubao"].includes(providerOf(t)))',"const tn = tabNameOf")+
     "return true;}return false;");
   for(const cmd of ["doubao","herdr-local-dsh","codex","agy"])
     assert(matches(api.providerOf,{argv:[cmd]}));
@@ -545,78 +545,6 @@ test("三题逐题展示，重绘保留选择，校验整组后仅发送一次",
 });
 
 
-test("Grok 结构化记录暂时不可读时保留上次画面并提示", async () => {
-  const f=fixture(), c=new f.Chat();
-  f.env.app="grok";
-  f.env.labels={"qq.agent":"grok","qq.pid":"42","qq.session":"11111111-2222-4333-8444-555555555555"};
-  f.env.state="working";
-  f.env.transcriptResult={stamp:"",msgs:[],noread:true};
-  c.grokShownIdentity="grok:11111111-2222-4333-8444-555555555555";
-  c.msgs=[{who:"ai",text:"上次记录"}];
-  c.stamp="previous";
-  c.load(f.cx,true);
-  await f.settle();
-  assert.equal(c.msgs[0].text,"上次记录");
-  assert.match(c.note,/无法核验/);
-});
-
-test("同一终端切到 Grok B 后读取失败，不显示 A 也不拿旧记录对账", async () => {
-  const f=fixture(), c=new f.Chat();
-  const old="11111111-2222-4333-8444-555555555555", next="22222222-2222-4333-8444-555555555555";
-  f.env.app="grok"; f.env.state="idle";
-  f.env.labels={"qq.agent":"grok","qq.pid":"42","qq.session":next};
-  f.env.transcriptResult={stamp:"",msgs:[],noread:true};
-  c.grokShownIdentity=`grok:${old}`;
-  c.msgs=[{who:"me",text:"相同消息"}]; c.stamp="old";
-  let reconciled=0; c.reconcilePending=()=>{reconciled++;return true};
-  c.load(f.cx,true); await f.settle();
-  assert.equal(c.msgs.length,0);
-  assert.equal(reconciled,0);
-  assert.equal(f.env.transcriptCalls[0].at(-1), "");
-  assert.match(c.note,/无法核验/);
-});
-
-test("旧模型切到未知会话号 Grok，不显示旧消息", async () => {
-  const f=fixture(), c=new f.Chat();
-  f.env.app="grok"; f.env.state="idle"; f.env.labels={};
-  f.env.transcriptResult={stamp:"",msgs:[],noread:true};
-  c.grokShownIdentity=""; c.msgs=[{who:"ai",text:"旧模型的内容"}]; c.stamp="old";
-  let reconciled=0; c.reconcilePending=()=>{reconciled++;return true};
-  c.load(f.cx,true); await f.settle();
-  assert.equal(c.msgs.length,0);
-  assert.equal(reconciled,0);
-});
-
-
-test("Grok 根未变只复用已核验会话的内存记录，不重新对账",async()=>{
- const f=fixture(),c=new f.Chat(),sid="11111111-2222-4333-8444-555555555555",root="a".repeat(64);
- f.env.app="grok";f.env.state="idle";f.env.labels={"qq.agent":"grok","qq.pid":"42","qq.session":sid};
- f.env.transcriptResult={stamp:root,unchanged:true};c.grokShownIdentity=`grok:${sid}`;c.stamp=root;c.msgs=[{who:"ai",text:"已有内容"}];
- let reconciled=0;c.reconcilePending=()=>{reconciled++;return true};
- c.load(f.cx,true);await f.settle();
- assert.equal(f.env.transcriptCalls[0].at(-1),root);assert.equal(c.msgs[0].text,"已有内容");assert.equal(reconciled,0);
-});
-
-
-test("群聊 Grok 根未变复用对应成员的内存记录",async()=>{
- const f=fixture(),c=new f.Chat(),sid="11111111-2222-4333-8444-555555555555",root="a".repeat(64);
- f.env.app="grok";f.env.state="idle";f.env.labels={"qq.agent":"grok","qq.pid":"42","qq.session":sid};
- c.shown="grp:one";c.draftAddr="grp:one";c.groupGrokSnapshots=new Map();c.setTaskPanel=()=>{};
- f.env.transcriptResult={stamp:"one:"+root,msgs:[{who:"ai",text:"Grok 回复",ts:0,memberAddr:"one"}],grokRoots:{one:{sid,root}},grokUnchanged:[],unavailable:[]};
- c.loadGroup(f.cx,{parent:"one",parentName:"群主"},true);await f.settle();
- assert.equal(c.msgs[0].text,"Grok 回复");
- f.env.transcriptResult={stamp:"one:"+root,msgs:[],grokRoots:{one:{sid,root}},grokUnchanged:["one"],unavailable:[]};
- c.loadGroup(f.cx,{parent:"one",parentName:"群主"},true);await f.settle();
- const args=f.env.transcriptCalls.at(-1);const members=JSON.parse(args[2]);
- assert.equal(members[0].grokKnownRoot,root);assert.equal(c.msgs[0].text,"Grok 回复");assert.equal(c.msgs[0].reused,true);
- const nextSid="22222222-2222-4333-8444-555555555555",nextRoot="b".repeat(64);
- f.env.labels["qq.session"]=nextSid;
- f.env.transcriptResult={stamp:"one:"+nextRoot,msgs:[{who:"ai",text:"新会话",ts:0,memberAddr:"one"}],grokRoots:{one:{sid:nextSid,root:nextRoot}},grokUnchanged:[],unavailable:[]};
- c.loadGroup(f.cx,{parent:"one",parentName:"群主"},true);await f.settle();
- const switched=JSON.parse(f.env.transcriptCalls.at(-1)[2]);assert.equal(switched[0].grokKnownRoot,"");
- assert.deepEqual(c.msgs.map(x=>x.text),["新会话"]);
-});
-
 test("群聊复用的旧结构化消息保留基线但不能作为新投递回执",()=>{
  const f=fixture(),c=new f.Chat(),key="grp:one";
  const old={who:"me",text:"同一条文本",t:"时间未知",reused:true};
@@ -628,51 +556,6 @@ test("群聊复用的旧结构化消息保留基线但不能作为新投递回�
 });
 
 
-test("群成员 B 暂不可读时保留 A 新回执，B 恢复后只消费一次",async()=>{
- for(const retry of [false,true]) for(const failure of ["history","terminal"]){
- const f=fixture(),c=new f.Chat(),sidA="11111111-2222-4333-8444-555555555555",sidB="22222222-2222-4333-8444-555555555555";
- const root0="a".repeat(64),root1="b".repeat(64),rootB="c".repeat(64),key="grp:one";
- const term=(address,pid,sid,parent)=>({address,parent,state:"live",foreground:{pid,name:"grok",argv:["grok","-r",sid]},status:{app:"grok",state:"idle"},labels:{"qq.agent":"grok","qq.pid":String(pid),"qq.session":sid}});
- f.env.terms=[term("one",42,sidA),term("two",43,sidB,"one")];f.env.termByAddr=Object.fromEntries(f.env.terms.map(t=>[t.address,t]));
- c.shown=key;c.draftAddr=key;c.setTaskPanel=()=>{};
- const old={who:"me",text:"旧文本",t:"时间未知",ts:0,id:"old",memberAddr:"one"};
- const added={who:"me",text:"目标内容",t:"时间未知",ts:0,id:"new",memberAddr:"one"};
- c.msgs=[old];c.groupGrokSnapshots=new Map([["one",{sid:sidA,root:root0,name:"群主",index:0,isParent:true,msgs:[old]}]]);
- c.pendingByAddr.set(key,[{id:101,attempt:1,status:"sending",text:"目标内容",pics:[],baseMeCount:1,baseTail:["时间未知\u0000旧文本"]}]);
- f.env.getFailures=failure==="terminal"?new Set(["two"]):new Set();
- f.env.transcriptResult={stamp:"first",msgs:[old,added],grokRoots:{one:{sid:sidA,root:root1}},grokUnchanged:[],unavailable:failure==="history"?["B"]:[]};
- c.loadGroup(f.cx,{parent:"one",parentName:"群主"},true);await f.settle();
- assert.equal(c.pendingByAddr.get(key).length,1);
- if(retry)c.pendingByAddr.get(key)[0].attempt=2;
- f.env.getFailures.clear();
- f.env.transcriptResult={stamp:"second",msgs:[{who:"me",text:"目标内容",t:"时间未知",ts:0,id:"b-old",memberAddr:"two"}],grokRoots:{one:{sid:sidA,root:root1},two:{sid:sidB,root:rootB}},grokUnchanged:["one"],unavailable:[]};
- c.loadGroup(f.cx,{parent:"one",parentName:"群主"},true);await f.settle();
- assert.equal(c.pendingByAddr.has(key),retry);
- c.pendingByAddr.set(key,[{id:102,status:"sending",text:"目标内容",pics:[],baseMeCount:0,baseTail:[]}]);
- f.env.transcriptResult={...f.env.transcriptResult,stamp:"third",msgs:[],grokUnchanged:["one","two"]};
- c.loadGroup(f.cx,{parent:"one",parentName:"群主"},true);await f.settle();
- assert.equal(c.pendingByAddr.get(key).length,1);
- }
-});
-
-test("Grok 发言人只显示供应商或绑定 Bot 名称",()=>{
- const start=chat.indexOf("        const at = m.t"),end=chat.indexOf("        const senderColor",start);
- const title=Function("m","CALL",`${chat.slice(start,end)};return senderTitle`);
- assert.equal(title.call({isGrok:true,agentLabel:"Grok",title:"工作 – grok"},{who:"ai",t:"02:32"},"大哥"),"Grok 02:32");
- assert.equal(title.call({isGrok:true,agentLabel:"测试 Bot",title:"工作 – grok"},{who:"ai",t:""},"大哥"),"测试 Bot");
- assert.equal(title.call({isGrok:true,agentLabel:"Grok",title:"工作 – grok"},{who:"me",t:""},"大哥"),"大哥");
- assert.equal(title.call({isGrok:true,agentLabel:"Grok",title:"群"},{who:"ai",sender:"Grok",t:""},"大哥"),"Grok");
- assert.equal(title.call({isGrok:false,agentLabel:"Codex",title:"工作"},{who:"ai",t:"02:32"},"大哥"),"Codex（工作） 02:32");
-});
-
-test("Grok 仅按绑定 Bot ID 显示 Bot 名，不按标题猜",async()=>{
- const s=chat.indexOf("  async botNameOf(g) {"),e=chat.indexOf("\n  send(cx, raw)",s);
- const resolve=Function("providerOf","dread","spaces",`return ({${chat.slice(s,e)}}).botNameOf`)(
-  g=>g.status?.app,async()=>"{}",()=>[]);
- const view={friendsAt:Date.now(),friendList:[{id:"bot1",name:"测试 Bot"}]};
- assert.equal(await resolve.call(view,{status:{app:"grok"},title:"提到测试 Bot 的话题",labels:{}}),"");
- assert.equal(await resolve.call(view,{status:{app:"grok"},labels:{"qq.bot":"bot1"}}),"测试 Bot");
-});
 test("拍板卡已显示同一信任提示时不再显示顶部黄条，卡片出不来时黄条兜底",()=>{
   const store={};
   const f=Function("shared",section(chat,"const trustCardShown =","const meSig")+";return trustCardShown;")(k=>store[k]);
@@ -680,6 +563,53 @@ test("拍板卡已显示同一信任提示时不再显示顶部黄条，卡片�
   assert.equal(f("one",wake),false);
   store["hualun.choice"]={kind:"trust",addr:"one"};assert.equal(f("one",wake),true);
   assert.equal(f("two",{...wake}),false);
-  store["hualun.choice"]={kind:"grok-command",addr:"one"};assert.equal(f("one",wake),false);
+  store["hualun.choice"]={kind:"agy-quota",addr:"one"};assert.equal(f("one",wake),false);
   assert(chat.includes("!trustCardShown(curAddr, wake), el => el.child(this.wakeBanner(curAddr, wake))"));
+});
+
+test("聊天标题只显示本会话记录中的型号，未知型号保留原名", () => {
+  const label = Function("viewAddr", "shared",
+    cut("    const usage = this.codexUsage?.addr", "    const ctx = this.ctxOf")
+      .replace(/^.*setShared.*$/m, "") + "return modelLabel;");
+  const shared = () => ({models:[{id:"gpt-6.3-astra", label:"GPT-6.3-Astra"}]});
+  const view = {codexUsage:{addr:"t1",model:"gpt-6.3-astra"}};
+  assert.equal(label.call(view,"t1",shared),"GPT-6.3-Astra");
+  assert.equal(label.call(view,"t2",shared),undefined);
+  view.codexUsage.model = "gpt-6-luna";
+  assert.equal(label.call(view,"t1",shared),"gpt-6-luna");
+});
+
+test("Codex 顺便问仅传当前问题和型号，失败不回退，切窗不串台",async()=>{
+  for(const ok of [true,false]){
+    const {Chat,cx,settle,sends,env}=fixture(),c=new Chat();
+    c.compactingByAddr=new Map();
+    c.codexUsage={addr:"one",model:"example"};
+    env.result=ok ? {ok:true,text:"42"} : {ok:false,error:"失败"};
+    c.send(cx,"顺便问：Q");c.send(cx,"顺便问：重复");c.shown="two";await settle();
+    assert.deepEqual(env.checks,[["lite-codex","example","Q"]]);
+    assert.equal(c.btwByAddr.get("one").a,env.result.text||"失败");
+    assert(!c.btwByAddr.has("two")&&!c.codexSide.has("one")&&!c.sideRunning.has("one"));
+    assert.deepEqual(sends,[]);
+  }
+});
+
+test("询问 Codex 自身版本时读取发送时型号，保留原问题和队列对账",async()=>{
+  for(const model of ["gpt-6.3-astra","gpt-6-luna"]){
+    const {Chat,cx,settle,sends,env}=fixture(), c=new Chat();
+    env.result={ready:true,model};env.turn=3;c.working=false;
+    const question="这么多吗 你背后运行的是什么模型";
+    c.send(cx,question);await settle();
+    assert.equal(env.checks[0][0],"codex-target-model");
+    assert(sends[0].startsWith(question+"\n\n<herdr_model"));
+    assert(sends[0].includes('source="session" id="'+model+'"'));
+    assert.equal(c.pendingByAddr.get("one")[0].text,question);
+  }
+});
+test("首轮型号注明启动来源，恢复、普通聊天和斜杠命令不误报",()=>{
+  const {asksCodexModel:ask,codexModelMessage:msg}=Function(cut("function asksCodexModel(","const codexItem =")+";return {asksCodexModel,codexModelMessage}")();
+  for(const q of ["你是什么模型？","你是哪个大模型","你是 GPT 几","你是6.3 Astra吗","你用的模型是什么","你现在的具体版本","你叫什么模型","what model are you?"])assert(ask(q),q);
+  for(const q of ["/model","/btw 你是什么模型","你觉得哪个模型好","你帮我查一下这个软件是什么版本","检查模型切换"])assert(!ask(q),q);
+  const t={turn:0,foreground:{argv:["codex","--model","gpt-6.3-astra"]}};
+  assert.match(msg("q",{},t),/source="launch" id="gpt-6.3-astra"/);
+  t.foreground.argv.push("resume");assert.match(msg("q",{},t),/source="unknown"/);
 });

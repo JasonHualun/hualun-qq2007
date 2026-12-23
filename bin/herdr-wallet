@@ -21,6 +21,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -88,6 +89,20 @@ def save_ledger(data_dir: Path, data: dict):
     tmp = ledger_path(data_dir).with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, ledger_path(data_dir))
+
+
+@contextmanager
+def account_ledger_lock(data_dir: Path):
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with (data_dir / ".quota-accounts.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def parse_iso_ts(val) -> float:
@@ -165,69 +180,6 @@ def codex_week_sample(root: Path, now: float):
     return best
 
 
-def grok_week_sample(now: float):
-    """Read Grok's local plan usage summary; do not store account identity or raw output."""
-    binary = shutil.which("grok") or str(HOME / ".local/bin/grok")
-    if not os.path.isfile(binary):
-        return None
-    try:
-        r = subprocess.run([binary, "usage"], capture_output=True, text=True, timeout=20)
-        if r.returncode:
-            return None
-        used = re.search(r"(?im)^Weekly limit:\s*([0-9]+(?:\.[0-9]+)?)%\s*$", r.stdout)
-        reset = re.search(r"(?im)^Next reset:\s*([A-Za-z]+\s+\d{1,2},\s+\d{1,2}:\d{2})\s*$", r.stdout)
-        plan = re.search(r"(?im)^Plan:\s*(.{1,40})\s*$", r.stdout)
-        if not used or not reset:
-            return None
-        pct = float(used.group(1))
-        if not 0 <= pct <= 100:
-            return None
-        dt = datetime.strptime(f"{reset.group(1)} {datetime.fromtimestamp(now).year}", "%B %d, %H:%M %Y")
-        reset_ts = dt.timestamp()
-        if reset_ts <= now and dt.month == 1 and datetime.fromtimestamp(now).month == 12:
-            dt = dt.replace(year=dt.year + 1)
-            reset_ts = dt.timestamp()
-        if not now < reset_ts <= now + 8 * 86400:
-            return None
-        return {"used": pct, "at": now, "reset": reset_ts, "plan": plan.group(1).strip() if plan else ""}
-    except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
-        return None
-
-
-def cached_grok_week(now: float):
-    """Share a short-lived result and a process lock between wallet views."""
-    if os.name == "nt":
-        return grok_week_sample(now)
-    import fcntl
-    folder = get_data_dir()
-    folder.mkdir(parents=True, exist_ok=True)
-    lock_path = folder / ".grok-usage.lock"
-    cache_path = folder / ".grok-usage.json"
-    with lock_path.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            sample = cached["sample"]
-            current = time.time()
-            valid_reset = not isinstance(sample, dict) or sample.get("status") or float(sample.get("reset") or 0) > current
-            if 0 <= current - float(cached["checked"]) < 60 and valid_reset:
-                return sample
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-        binary = shutil.which("grok") or str(HOME / ".local/bin/grok")
-        if not os.path.isfile(binary):
-            sample = {"status": "not-installed"}
-        else:
-            sample = grok_week_sample(time.time()) or {"status": "unavailable"}
-        temp = folder / (".grok-usage-" + str(os.getpid()))
-        try:
-            temp.write_text(json.dumps({"checked": time.time(), "sample": sample}), encoding="utf-8")
-            os.replace(temp, cache_path)
-        finally:
-            temp.unlink(missing_ok=True)
-        return sample
-
-
 def fmt_countdown(reset_ts: float, now_ts: float) -> tuple:
     """Return (is_reset_ready, human_text)."""
     if not reset_ts:
@@ -283,15 +235,38 @@ def detect_gemini_account_fp(weekly_reset_iso: str = "") -> str:
     return "gemini:default"
 
 
-def sync_live_quotas(data_dir: Path, ledger: dict, force_refresh: bool = False):
+def refresh_gemini_quota():
+    agy_py = HOME / ".config" / "herdr-app" / "mods" / "hualun-quota" / "agy_usage.py"
+    if agy_py.exists():
+        try:
+            subprocess.run([sys.executable, str(agy_py), "--force"], capture_output=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def sync_live_quotas(data_dir: Path, ledger: dict):
     """Merge live Claude & Gemini quotas into local multi-account ledger."""
     now_ts = time.time()
     accounts = ledger.get("accounts", [])
     by_id = {a["id"]: a for a in accounts if isinstance(a, dict) and a.get("id")}
 
+    detached = set(ledger.get("detachedAccounts", []))
+    suppressed = set(ledger.get("detachedProviders", []))
+
     # Mark all inactive first; active ones will be flagged below
     for a in by_id.values():
         a["active"] = False
+
+    def live_account(aid: str, provider: str, label: str):
+        if aid in detached:
+            suppressed.add(provider)
+            return None
+        suppressed.discard(provider)
+        if aid not in by_id:
+            known = by_id.keys() | detached
+            count = sum(1 for account_id in known if account_id.startswith(f"{provider}:"))
+            by_id[aid] = {"id": aid, "provider": provider, "label": f"{label} {count + 1}号"}
+        return by_id[aid]
 
     # 1. Claude live quota (<dataDir>/quota.json)
     qp = data_dir / "quota.json"
@@ -303,29 +278,18 @@ def sync_live_quotas(data_dir: Path, ledger: dict, force_refresh: bool = False):
             w7 = rl.get("seven_day") or {}
             if w5 or w7:
                 aid = detect_claude_account_fp()
-                rec = by_id.get(aid)
-                if not rec:
-                    cnt = sum(1 for x in by_id.values() if x.get("provider") == "claude") + 1
-                    rec = {"id": aid, "provider": "claude", "label": f"Claude {cnt}号"}
-                    by_id[aid] = rec
-                rec["active"] = True
-                rec["fiveHourPct"] = round(float(w5.get("used_percentage", 0)), 1) if w5 else None
-                rec["fiveHourResetTs"] = parse_iso_ts(w5.get("resets_at"))
-                rec["weeklyPct"] = round(float(w7.get("used_percentage", 0)), 1) if w7 else None
-                rec["weeklyResetTs"] = parse_iso_ts(w7.get("resets_at"))
-                rec["updatedAt"] = float(q.get("updated") or now_ts)
+                rec = live_account(aid, "claude", "Claude")
+                if rec is not None:
+                    rec["active"] = True
+                    rec["fiveHourPct"] = round(float(w5.get("used_percentage", 0)), 1) if w5 else None
+                    rec["fiveHourResetTs"] = parse_iso_ts(w5.get("resets_at"))
+                    rec["weeklyPct"] = round(float(w7.get("used_percentage", 0)), 1) if w7 else None
+                    rec["weeklyResetTs"] = parse_iso_ts(w7.get("resets_at"))
+                    rec["updatedAt"] = float(q.get("updated") or now_ts)
         except Exception:
             pass
 
-    # 2. Gemini live quota (<dataDir>/gemini-quota.json, optionally force refresh)
-    if force_refresh:
-        agy_py = HOME / ".config" / "herdr-app" / "mods" / "hualun-quota" / "agy_usage.py"
-        if agy_py.exists():
-            try:
-                subprocess.run([sys.executable, str(agy_py), "--force"], capture_output=True, timeout=20)
-            except Exception:
-                pass
-
+    # 2. Gemini live quota (<dataDir>/gemini-quota.json)
     gp = data_dir / "gemini-quota.json"
     if gp.exists():
         try:
@@ -335,22 +299,20 @@ def sync_live_quotas(data_dir: Path, ledger: dict, force_refresh: bool = False):
             w7 = wins.get("本周") or {}
             if w5 or w7:
                 aid = detect_gemini_account_fp(str(w7.get("resets_at") or ""))
-                rec = by_id.get(aid)
-                if not rec:
-                    cnt = sum(1 for x in by_id.values() if x.get("provider") == "gemini") + 1
-                    rec = {"id": aid, "provider": "gemini", "label": f"Gemini {cnt}号"}
-                    by_id[aid] = rec
-                rec["active"] = True
-                rec["fiveHourPct"] = round(float(w5.get("used_percentage", 0)), 1) if w5 else None
-                rec["fiveHourResetTs"] = parse_iso_ts(w5.get("resets_at"))
-                rec["weeklyPct"] = round(float(w7.get("used_percentage", 0)), 1) if w7 else None
-                rec["weeklyResetTs"] = parse_iso_ts(w7.get("resets_at"))
-                at_val = g.get("at") or now_ts
-                rec["updatedAt"] = float(at_val) / 1000.0 if float(at_val) > 1e12 else float(at_val)
+                rec = live_account(aid, "gemini", "Gemini")
+                if rec is not None:
+                    rec["active"] = True
+                    rec["fiveHourPct"] = round(float(w5.get("used_percentage", 0)), 1) if w5 else None
+                    rec["fiveHourResetTs"] = parse_iso_ts(w5.get("resets_at"))
+                    rec["weeklyPct"] = round(float(w7.get("used_percentage", 0)), 1) if w7 else None
+                    rec["weeklyResetTs"] = parse_iso_ts(w7.get("resets_at"))
+                    at_val = g.get("at") or now_ts
+                    rec["updatedAt"] = float(at_val) / 1000.0 if float(at_val) > 1e12 else float(at_val)
         except Exception:
             pass
 
     ledger["accounts"] = list(by_id.values())
+    ledger["detachedProviders"] = sorted(suppressed)
 
 
 def find_deepseek_api_key() -> str:
@@ -513,9 +475,12 @@ def enrich_accounts(accounts: list, now_ts: float) -> list:
 
 def do_scan(force: bool = False):
     data_dir = get_data_dir()
-    ledger = load_ledger(data_dir)
-    sync_live_quotas(data_dir, ledger, force_refresh=force)
-    save_ledger(data_dir, ledger)
+    if force:
+        refresh_gemini_quota()
+    with account_ledger_lock(data_dir):
+        ledger = load_ledger(data_dir)
+        sync_live_quotas(data_dir, ledger)
+        save_ledger(data_dir, ledger)
 
     now_ts = time.time()
     accounts = enrich_accounts(ledger.get("accounts", []), now_ts)
@@ -624,13 +589,21 @@ def do_set_expiry(acc_id: str, date_str: str):
 def do_delete_account(acc_id: str):
     data_dir = get_data_dir()
     ledger = load_ledger(data_dir)
-    old = ledger.get("accounts", [])
-    new = [a for a in old if a.get("id") != acc_id]
-    if len(new) == len(old):
-        raise ValueError(f"未找到账号：{acc_id}")
-    ledger["accounts"] = new
-    save_ledger(data_dir, ledger)
-    print(json.dumps({"ok": True, "message": "已移除该账号记录"}, ensure_ascii=False))
+    accounts = ledger.get("accounts", [])
+    account = next((row for row in accounts if row.get("id") == acc_id), None)
+    detached = set(ledger.get("detachedAccounts", []))
+    if account is None and acc_id not in detached:
+        raise ValueError("未找到账号")
+    if account is not None:
+        detached.add(acc_id)
+        ledger["detachedAccounts"] = sorted(detached)
+        ledger["accounts"] = [row for row in accounts if row.get("id") != acc_id]
+        if account.get("active") and account.get("provider"):
+            suppressed = set(ledger.get("detachedProviders", []))
+            suppressed.add(account["provider"])
+            ledger["detachedProviders"] = sorted(suppressed)
+        save_ledger(data_dir, ledger)
+    print(json.dumps({"ok": True, "message": "已停止追踪该账号，历史 Token 用量已保留"}, ensure_ascii=False))
 
 
 def do_set_credit(cid: str, remaining_str: str, unit: str, note: str):
@@ -863,6 +836,8 @@ TOKEN_PROVIDER_LABELS = {
     "codex": "Codex",
     "pi": "DeepSeek(Pi)",
     "codebuddy": "CodeBuddy",
+    "hermes": "Hermes",
+    "dsh": "DeepSeek Harness",
 }
 
 
@@ -986,6 +961,82 @@ def _parse_pi_jsonl(path: str) -> dict:
     return by_day
 
 
+def _parse_job_token_jsonl(path: str) -> dict:
+    """读本机脚本自记的每日小账（文件名即北京日期）。"""
+    by_day = {}
+    day = os.path.basename(path)[:10]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                inp = int(obj.get("输入") or 0)
+                out = int(obj.get("输出") or 0)
+                cache = int(obj.get("缓存读取") or 0) + int(obj.get("缓存写入") or 0)
+                _add_bucket(by_day, day, inp, out, cache, inp + out + cache, 1)
+    except Exception:
+        return {}
+    return by_day
+
+
+def _parse_hermes_db(path: str) -> dict:
+    """Hermes 把每个会话（含压缩、起标题等辅助调用）的用量记在 state.db，按首次调用的北京日期归日。"""
+    by_day = {}
+    try:
+        con = sqlite3.connect("file:" + path + "?mode=ro", uri=True, timeout=2)
+        try:
+            rows = con.execute(
+                "SELECT first_seen, input_tokens, output_tokens, reasoning_tokens,"
+                " cache_read_tokens, cache_write_tokens FROM session_model_usage"
+            ).fetchall()
+        finally:
+            con.close()
+    except Exception:
+        return {}
+    for first_seen, inp, out, reason, cread, cwrite in rows:
+        day = _ts_to_bj_day(first_seen)
+        inp = int(inp or 0)
+        out = int(out or 0) + int(reason or 0)
+        cache = int(cread or 0) + int(cwrite or 0)
+        _add_bucket(by_day, day, inp, out, cache, inp + out + cache, 1)
+    return by_day
+
+
+def _parse_dsh_session(path: str) -> dict:
+    """DeepSeek Harness（dsh）会话是 zstd 压缩的 jsonl，每条 assistant/message 带本次用量。"""
+    by_day = {}
+    zstd = shutil.which("zstd") or "/opt/homebrew/bin/zstd"
+    try:
+        raw = subprocess.run([zstd, "-dcq", path], capture_output=True, timeout=30).stdout
+    except Exception:
+        return {}
+    for line in raw.decode("utf-8", errors="ignore").splitlines():
+        if '"assistant/message"' not in line or '"usage"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if obj.get("type") != "assistant/message":
+            continue
+        usage = (obj.get("data") or {}).get("usage")
+        if not isinstance(usage, dict):
+            continue
+        day = _ts_to_bj_day(obj.get("time"))
+        inp = int(usage.get("inputTokens") or 0)
+        out = int(usage.get("outputTokens") or 0)
+        cache = int(usage.get("cacheReadTokens") or 0) + int(usage.get("cacheWriteTokens") or 0)
+        tot = int(usage.get("totalTokens") or 0) or (inp + out + cache)
+        _add_bucket(by_day, day, inp, out, cache, tot, 1)
+    return by_day
+
+
 def _parse_codebuddy_jsonl(path: str) -> dict:
     by_day = {}
     seen = set()
@@ -1092,6 +1143,14 @@ def collect_token_ledger(data_dir: Path, days_limit: int = 7) -> dict:
             pass
 
     fcache = saved["fileCache"]
+    archived = saved.setdefault("archived", {})
+    fields = ("in", "out", "cache", "total", "turns")
+
+    def add_usage(days, day, provider, usage):
+        bucket = days.setdefault(day, {}).setdefault(provider, dict.fromkeys(fields, 0))
+        for field in fields:
+            bucket[field] += usage[field]
+
     sources = []
     for p in glob.glob(str(HOME / ".claude" / "projects" / "*" / "*.jsonl")):
         sources.append(("claude", p, _parse_claude_jsonl))
@@ -1101,6 +1160,21 @@ def collect_token_ledger(data_dir: Path, days_limit: int = 7) -> dict:
         sources.append(("gemini", p, _parse_gemini_jsonl))
     for p in glob.glob(str(HOME / ".pi" / "**" / "*.jsonl"), recursive=True):
         sources.append(("pi", p, _parse_pi_jsonl))
+    # 本机脚本自记的小账（关了会话存档的自动化任务）：路径只写在本机 token-extra-ledgers.json，不进仓库。
+    # 格式：[{"provider": "pi", "glob": "/某目录/token/*.jsonl"}]，每行记 输入/输出/缓存读取/缓存写入，文件名为北京日期。
+    try:
+        extra = json.loads((data_dir / "token-extra-ledgers.json").read_text(encoding="utf-8"))
+    except Exception:
+        extra = []
+    for item in extra if isinstance(extra, list) else []:
+        if isinstance(item, dict) and item.get("provider") and item.get("glob"):
+            for p in glob.glob(os.path.expanduser(str(item["glob"]))):
+                sources.append((str(item["provider"]), p, _parse_job_token_jsonl))
+    hermes_db = HOME / ".hermes" / "state.db"
+    if hermes_db.is_file():
+        sources.append(("hermes", str(hermes_db), _parse_hermes_db))
+    for p in glob.glob(str(HOME / ".dsh" / "sessions" / "*" / "*" / "session.v*.jsonl.zstd")):
+        sources.append(("dsh", p, _parse_dsh_session))
     for p in glob.glob(str(HOME / ".codebuddy" / "projects" / "**" / "*.jsonl"), recursive=True):
         sources.append(("codebuddy", p, _parse_codebuddy_jsonl))
     codex_jsonls = glob.glob(str(HOME / ".codex" / "sessions" / "**" / "*.jsonl"), recursive=True)
@@ -1124,30 +1198,30 @@ def collect_token_ledger(data_dir: Path, days_limit: int = 7) -> dict:
         except OSError:
             continue
         ent = fcache.get(path)
-        if ent and ent.get("mtime") == mtime and ent.get("size") == size and ent.get("provider") == prov:
+        # Hermes 的新数据可能还在 -wal 里，主库时间不变；它很小，每次重读。
+        if prov != "hermes" and ent and ent.get("mtime") == mtime and ent.get("size") == size and ent.get("provider") == prov:
             by_day = ent.get("byDay") or {}
         else:
             by_day = parser_fn(path)
-            fcache[path] = {"provider": prov, "mtime": mtime, "size": size, "byDay": by_day}
-            dirty = True
+            updated = {"provider": prov, "mtime": mtime, "size": size, "byDay": by_day}
+            if ent != updated:
+                fcache[path] = updated
+                dirty = True
         for day, vals in by_day.items():
-            dmap = scanned_days.setdefault(day, {})
-            pb = dmap.get(prov)
-            if pb is None:
-                dmap[prov] = dict(vals)
-            else:
-                pb["in"] += vals["in"]
-                pb["out"] += vals["out"]
-                pb["cache"] += vals["cache"]
-                pb["total"] += vals["total"]
-                pb["turns"] += vals["turns"]
+            add_usage(scanned_days, day, prov, vals)
 
-    # Prune deleted files from cache (historical totals remain safely in saved["days"])
-    for dead in [k for k in list(fcache.keys()) if k not in active_paths]:
-        fcache.pop(dead, None)
+    # Preserve a file's contribution before removing it from the scan cache.
+    for dead in fcache.keys() - active_paths:
+        entry = fcache[dead]
+        for day, vals in (entry.get("byDay") or {}).items():
+            add_usage(archived, day, entry["provider"], vals)
+        del fcache[dead]
         dirty = True
 
-    # Merge scanned days into persistent daily ledger
+    for day, prov_map in archived.items():
+        for prov, vals in prov_map.items():
+            add_usage(scanned_days, day, prov, vals)
+
     days_store = saved["days"]
     for day, prov_map in scanned_days.items():
         day_rec = {"in": 0, "out": 0, "cache": 0, "total": 0, "turns": 0, "byProvider": {}}
@@ -1359,7 +1433,6 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("codex-week")
-    sub.add_parser("grok-week")
     p_scan = sub.add_parser("scan")
     p_scan.add_argument("--force", action="store_true")
 
@@ -1393,18 +1466,18 @@ def main():
     try:
         if args.cmd == "codex-week":
             print(json.dumps(codex_week_sample(HOME / ".codex", time.time())))
-        elif args.cmd == "grok-week":
-            print(json.dumps(cached_grok_week(time.time())))
         elif args.cmd == "scan":
             do_scan(force=args.force)
-        elif args.cmd == "rename-account":
-            do_rename_account(args.id, args.label)
-        elif args.cmd == "set-expiry":
-            do_set_expiry(args.id, args.date)
-        elif args.cmd == "delete-account":
-            do_delete_account(args.id)
-        elif args.cmd == "set-credit":
-            do_set_credit(args.id, args.remaining, args.unit, args.note)
+        elif args.cmd in ("rename-account", "set-expiry", "delete-account", "set-credit"):
+            with account_ledger_lock(get_data_dir()):
+                if args.cmd == "rename-account":
+                    do_rename_account(args.id, args.label)
+                elif args.cmd == "set-expiry":
+                    do_set_expiry(args.id, args.date)
+                elif args.cmd == "delete-account":
+                    do_delete_account(args.id)
+                else:
+                    do_set_credit(args.id, args.remaining, args.unit, args.note)
         elif args.cmd == "switch":
             do_switch_account(args.provider)
         elif args.cmd == "restart-sessions":

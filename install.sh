@@ -830,9 +830,9 @@ if ! command -v zstd >/dev/null 2>&1 \
   say "（提示：没装 zstd，Codex 对话的聊天记录读不了、只能看终端；brew install zstd 后就行，其他功能不受影响）"
 fi
 
-# 命令 → 插件里的 provider id（Grok 仅检测本机已有命令，不负责安装）
-CMDS=(claude agy codex pi ollama grok)
-PIDS=(claude gemini codex pi ollama grok)
+# 命令 → 插件里的 provider id（顺序即默认优先级：claude > agy > codex > pi > ollama）
+CMDS=(claude agy codex pi ollama)
+PIDS=(claude gemini codex pi ollama)
 DS_CODE_DIR="${HOME}/.claude-deepseek"
 detect_agents() {
 FOUND=()
@@ -961,7 +961,7 @@ fi
 FULL_FOUND=0
 if [ ${#FOUND[@]} -gt 0 ]; then
   for p in "${FOUND[@]}"; do
-    case "$p" in claude|gemini|codex|pi|grok) FULL_FOUND=1 ;; esac
+    case "$p" in claude|gemini|codex|pi) FULL_FOUND=1 ;; esac
   done
 fi
 

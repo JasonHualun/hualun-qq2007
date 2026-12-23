@@ -428,7 +428,7 @@ export default class HualunBg extends View {
   }
 
   renderArchive(pal) {
-    const d=this.centerData||{},busy=this.centerBusy,inside=!!this.query.group;
+    const d=this.centerData||{},busy=this.centerBusy,advised=!!this.query.suggestedOnly,bucket=this.query.status,inside=!!this.query.group||advised||!!bucket;
     const size=n=>!n?"0 B":n<1024?n+" B":n<1048576?Math.ceil(n/1024)+" KB":fmtMem(n/1048576);
     const link=(id,t,fn)=>div().id("ah-"+id).text_size(11.5).text_color(pal.primary).cursor_pointer()
       .hover(s=>s.opacity(.75)).on_click((_,cx)=>{if(!this.centerBusy)return fn(cx);}).child(t);
@@ -442,40 +442,66 @@ export default class HualunBg extends View {
     const count=(title,n,w)=>div().w(w).text_size(12).text_color(pal.text).child(title+" "+n);
     const flex=()=>div().flex_1();
     const ready=!busy && !this.centerError && d.online===true;
-    const header=line().child(div().font_bold().text_size(15).child(inside?this.groupLabel:"全部归档"))
+    const browse=(cx,view,status="")=>this.loadCenter(cx,{view,status,group:"",page:0,only:false,protectedOnly:false});
+    const header=line().child(div().font_bold().text_size(15).child(advised?"清理建议":bucket||(inside?this.groupLabel:"全部对话")))
       .child(small((d.total??"…")+" 条 · "+size(d.size))).child(flex())
-      .when(!busy,b=>b.child(inside?link("back","返回全部归档",cx=>this.archiveHome(cx))
-          :link("find","查找对话 ›",cx=>this.loadCenter(cx,{view:"project",group:"",page:0}))));
-    const action=line();
-    let bar=action;
+      .when(inside,b=>b.child(link("back","返回上下文首页",cx=>this.archiveHome(cx))));
+    const nav=line().child(link("find","按项目",cx=>browse(cx,"project")))
+      .child(link("agents","按 Agent",cx=>browse(cx,"agent"))).child(link("list","全部对话",cx=>browse(cx,"")));
+    const stats=d.statusCounts||{};
+    const tiles=(values,fn)=>line().children(values.map(([name,n])=>
+      h_flex().flex_1().min_w(0).items_center().rounded(5).bg(pal.secTop).px(12).py(10)
+        .id("ah-state-"+name).cursor_pointer().hover(x=>x.opacity(.75))
+        .on_click((_,ctx)=>{if(!busy)return fn(name,ctx);})
+        .child(div().text_size(12).child(name)).child(flex())
+        .child(div().text_size(16).font_bold().child(n==null?"…":String(n)))));
+    const states=tiles(["当前打开","休眠","已归档"].map(k=>[k,d.statusCounts?stats[k]||0:null]),(k,cx)=>browse(cx,"",k));
     const reviewJob=this.job?.kind==="smart-clean";
+    const enabled=ready&&!this.job&&!this.jobStarting;
+    let bar=line();
     if(reviewJob){
-      bar=bar.child(small("后台正在智能清理，进度见上方。可以关掉管家，跑完会通知你。"));
+      bar=bar.child(small("正在后台分析，关闭管家后继续。分析不会移动对话。"));
+    }else if(advised){
+      const keys=(d.rows||[]).filter(r=>r.can&&r.advice==="建议清理").map(r=>r.key);
+      const picked=keys.filter(k=>this.selected.has(k));
+      bar=bar.child(link("page","全选本页",cx=>{this.selected=new Set(keys);this.centerConfirm=false;cx.notify();}))
+        .child(link("clear","取消选择",cx=>{this.selected.clear();this.centerConfirm=false;cx.notify();}))
+        .child(flex()).child(small(size((d.rows||[]).reduce((n,r)=>n+(picked.includes(r.key)?r.size:0),0))+" · 30 天内可恢复"))
+        .child(button("move",(this.centerConfirm?"确认移入回收站":"移入回收站")+" "+picked.length+" 条",cx=>{
+          if(!this.centerConfirm){this.centerConfirm=true;cx.notify();return;}
+          return this.loadCenter(cx,{},"put",picked);
+        },true,enabled&&picked.length>0));
     }else if(!inside){
-      bar=bar.child(button("analyze","一键智能清理",cx=>this.runReview(cx),true,ready&&!this.job&&!this.jobStarting&&(d.pending>0||d.suggested>0)))
-        .child(small(d.pending?"收费 Jev 分析脱敏片段，拿不准的按清理处理。全部完成后自动移入管家回收站，30 天内可恢复。":
-          d.suggested?"分析已完成，点击将清理项移入管家回收站。":"没有需要清理的归档"));
+      bar=bar.child(button("analyze",this.confirmReview?"确认收费分析 "+d.pending+" 条":"开始分析",cx=>{
+          if(!this.confirmReview){this.confirmReview=true;cx.notify();return;}
+          this.confirmReview=false;
+          return this.runReview(cx);
+        },true,enabled&&!!d.pendingScope&&d.pending>0))
+        .when(!!this.confirmReview,b=>b.child(link("cancel-analysis","取消",cx=>{this.confirmReview=false;cx.notify();})))
+        .child(small("按需将脱敏片段发给收费 Jev。分析后不会自动回收。"))
+        .child(flex()).child(button("suggestions","查看清理建议",cx=>
+          this.loadCenter(cx,{suggestedOnly:true,page:0}),false,ready&&d.suggested>0));
     }else{
-      bar=bar.child(link("only",this.query.suggestedOnly?"显示全部":"只看清理",cx=>this.loadCenter(cx,{suggestedOnly:!this.query.suggestedOnly,page:0})))
+      bar=bar.child(link("only","只看清理建议",cx=>this.loadCenter(cx,{suggestedOnly:true,page:0})))
         .child(flex()).when(!!d.reviewState&&!["未匹配","项目已回收"].includes(d.reviewState),b=>
           b.child(link("finish",d.reviewState==="已完结"?"取消完结标记":"标为已完结",cx=>this.setReviewFinished(cx,d.reviewState!=="已完结"))));
     }
-    const summary=line().bg(pal.secTop).px(12).py(9).rounded(5)
-      .child(count("保留",d.kept||0,89)).child(count("清理",d.suggested||0,89))
-      .child(small(size(d.suggestedBytes))).child(flex())
-      .child(small(this.centerError || (d.online===false?"终端状态未核实":reviewJob?"后台清理中":busy?
-        (this.recycleProgress?"回收中 "+this.recycleProgress:"正在更新…"):d.pending?"剩余 "+d.pending+" 条未分析":d.protected?"含 "+d.protected+" 条保护记录":"")));
+    const summary=tiles([["待分析",d.pending],["建议保留",d.kept],["建议清理",d.suggested],["不参与清理",d.protected]],
+      (k,ctx)=>this.loadCenter(ctx,{status:k==="建议清理"?"":k,suggestedOnly:k==="建议清理",page:0}));
     const group=g=>line().id("ah-g-"+g.key).flex_none().py(11).border_b(1).border_color(pal.borderSoft)
       .cursor_pointer().hover(b=>b.bg(pal.secTop)).on_click((_,cx)=>{
         if(!this.centerBusy){this.groupLabel=g.title;return this.loadCenter(cx,{group:g.key,page:0});}
       }).child(div().flex_1().min_w(0).truncate().font_bold().child(g.title))
       .child(small(g.reviewState)).child(count("共",g.count,62))
-      .child(count("保留",g.kept,78)).child(count("清理",g.suggested,78))
-      .child(div().w(95).child(small(g.pending?"剩余 "+g.pending:size(g.size)))).child(small("›"));
+      .child(count("待分析",g.pending,85)).child(count("建议清理",g.suggested,90))
+      .child(div().w(95).child(small(size(g.size)))).child(small(g.days==null?"日期未知":g.days?g.days+" 天前":"今天")).child(small("›"));
     const record=r=>v_flex().flex_none().py(9).gap(4).border_b(1).border_color(pal.borderSoft)
-      .child(line().child(div().id("ah-title-"+r.key).flex_1().min_w(0).truncate().tooltip(r.title||r.identifier||"").child(r.title||r.identifier||"归档对话"))
-        .child(small(r.source+" · "+size(r.size)))
-        .child(div().font_bold().child(!r.advice?"未分析":r.advice==="建议保留"?"保留":"清理"))
+      .child(line().when(advised&&r.can,b=>b.child(link("pick-"+r.key,this.selected.has(r.key)?"☑ 已选":"☐ 选择",cx=>{
+          if(this.selected.has(r.key))this.selected.delete(r.key);else this.selected.add(r.key);
+          this.centerConfirm=false;cx.notify();
+        }))).child(div().id("ah-title-"+r.key).flex_1().min_w(0).truncate().tooltip(r.title||r.identifier||"").child(r.title||r.identifier||"归档对话"))
+        .child(small((r.displayState||r.status)+" · "+r.source+" · "+size(r.size)))
+        .child(div().font_bold().child(!r.can?"不参与清理":r.advice||"待分析"))
         .when(this.canResume(r),b=>b.child(link("resume-"+r.key,this.resumeMissing===r.key?"只读续聊":"接着聊",cx=>this.resumeChat(r,cx))))
         .when(!!r.guard && (r.manual||r.can),b=>b.child(link("pin-"+r.key,r.manual?"解除保护":"保护",cx=>
           this.loadCenter(cx,{},r.manual?"unprotect":"protect",[r.guard])))))
@@ -483,12 +509,17 @@ export default class HualunBg extends View {
     const items=inside?d.rows||[]:d.groups||[];
     const page=this.query.page||0;
     return v_flex().size_full().bg(pal.msgBg).text_color(pal.text).text_size(12).p(14).gap(12)
-      .child(header).child(bar)
+      .child(header).when(!inside,b=>b.child(states)
+        .child(line().child(div().font_bold().text_size(14).child("智能清理"))
+          .child(small("已归档 "+(d.statusCounts?stats["已归档"]||0:"…")+" 条")))
+        .child(summary))
+      .when(!bucket||reviewJob,b=>b.child(bar))
+      .when(!!this.centerError||busy||d.online===false,b=>b.child(small(this.centerError||(busy?"正在更新…":"终端状态未核实"))))
       .when(!inside && !reviewJob && !!this.reviewNotice,b=>b.child(small(this.reviewNotice)))
-      .child(summary)
+      .when(!inside,b=>b.child(nav))
       .child(v_flex().id("archive-home-"+(this.query.group||"root")+page).flex_1().min_h(0).overflow_y_scroll()
         .children(items.map(inside?record:group))
-        .when(!items.length&&!busy,b=>b.child(small(inside?"本组没有匹配的对话":"暂无归档对话"))))
+        .when(!items.length&&!busy,b=>b.child(small(inside?"本组没有匹配的对话":"暂无对话"))))
       .when(inside && d.total>30,b=>b.child(line()
         .when(page>0,y=>y.child(link("prev","上一页",cx=>this.loadCenter(cx,{page:page-1}))))
         .child(small((page+1)+" / "+Math.ceil(d.total/30)))
@@ -521,13 +552,14 @@ export default class HualunBg extends View {
 
   runReview(cx) {
     if(this.centerBusy || this.center!=="history" || this.query.view!=="value" ||
-       this.query.group || !this.centerData?.online || (!this.centerData.pending && !this.centerData.suggested))return;
+       this.query.group || !this.centerData?.online || !this.centerData.pending)return;
     this.reviewNotice="";
-    return this.startJob("smart-clean",[],cx);
+    return this.startJob("smart-clean",[this.centerData.pendingScope],cx);
   }
 
   async loadCenter(cx, change={}, action=null, targets=null, refreshIndex=false) {
     if (!this.center || this.centerBusy) return;
+    this.confirmReview=false;
     if (action==="put" || action==="restore") {
       const op=action==="put" && this.query.view==="value"?"put-advised":action;
       const keys=[...(targets??this.selected)];
@@ -545,7 +577,7 @@ export default class HualunBg extends View {
     const changed=term!==this.query.term || Object.keys(change).some(k=>k!=="page" && change[k]!==this.query[k]);
     if(change.view!==undefined && change.view!=="value")
       change={...change,suggestedOnly:false,scopeView:"",scopeGroup:"",scopeName:""};
-    if(change.view!==undefined && change.view!==this.query.view || change.group!==undefined && change.group!==this.query.group)this.centerData=null;
+    if(change.status!==undefined && this.query.view==="value" && change.status!==this.query.status || change.view!==undefined && change.view!==this.query.view || change.group!==undefined && change.group!==this.query.group || change.suggestedOnly!==undefined && !!change.suggestedOnly!==!!this.query.suggestedOnly)this.centerData=null;
     const priorPage=this.query.page;
     this.query={...this.query,term,...change,page:changed?0:(change.page??priorPage)};
     if (this.ageCenter) this.ageCenter.set_value(this.query.days?String(this.query.days):"");
@@ -566,7 +598,7 @@ export default class HualunBg extends View {
     const timer=cx?.timer;
     const task=async ctx=>{
       const read=async index=>{
-        const query=index ? {...this.query,index} : this.query;
+        const query=index ? {...this.query,index,simpleStates:true} : this.query;
         const res=await exec(bin,[this.center,JSON.stringify(query)],{timeout:45000});
         const data=JSON.parse(res.stdout);
         if (res.code!==0 || !Array.isArray(data.rows)) throw Error();
@@ -645,6 +677,7 @@ export default class HualunBg extends View {
       const fin=jobs.find(j=>j.id===was.id);
       exec(home()+"/.local/bin/herdr-center",["job-ack"],{timeout:15000}).catch(()=>{});
       if(fin?.kind==="smart-clean")this.reviewNotice=fin.message||"";
+      if(fin?.kind==="project-junk")this.junkResult=fin.message;
       after=this.afterJob(was.kind,ctx);
     }
     if(JSON.stringify(running)!==JSON.stringify(was))ctx.notify();
@@ -667,7 +700,7 @@ export default class HualunBg extends View {
     if(this.jobStarting)return;
     this.jobStarting=true;
     cx.notify();
-    const titles={"smart-clean":"智能清理","clean-apply":"项目清理","clean-restore":"恢复项目",put:"移入回收站","put-advised":"移入回收站",restore:"恢复对话"};
+    const titles={"project-junk":"清理项目垃圾","smart-clean":"智能分析","clean-apply":"项目清理","clean-restore":"恢复项目",put:"移入回收站","put-advised":"移入回收站",restore:"恢复对话"};
     const work=async ctx=>{
       try {
         const r=await exec(home()+"/.local/bin/herdr-center",["job-start",kind,...args],{timeout:30000});
@@ -1083,7 +1116,7 @@ export default class HualunBg extends View {
         if(res.code!==0 || d.error || d.session!==r.identifier || !d.cwd || d.readonly!==readonly)
           return notify({title:d.error||"无法核实归档，请刷新重试",level:"warning"});
         unarchived=true;
-        const argv=["codex","--no-daemon","-C",d.cwd];
+        const argv=["codex","--no-daemon","-c", "notice.hide_rate_limit_model_nudge=true","-C",d.cwd];
         if(readonly)argv.push("--sandbox","read-only","--ask-for-approval","never");
         argv.push("resume",d.session);
         run("tab.new",{folder:d.cwd,argv,name:r.title||"Codex"});
@@ -1161,13 +1194,13 @@ export default class HualunBg extends View {
           :"目录为空，未找到关联对话。清理前仍需核对引用。")))
         .children((r.detail||[]).map(t=>muted(t).truncate().tooltip(t)));
       });
-    const states=["使用中","待确认","空闲","已打开","休眠","归档","历史"];
+    const states=["当前打开","休眠","已归档"];
     const badge=(state,n)=>{
       const [ink,bg] = ({
         "使用中":["#126e35","#dcf7e5"],"待确认":["#935000","#fff0c7"],
         "已打开":["#245893","#dfedff"],"空闲":["#245893","#dfedff"],
         "休眠":["#6349a4","#f0ebff"],"归档":["#3f5973","#e2edf6"],
-        "历史":["#526579","#eef2f5"],
+        "当前打开":["#126e35","#dcf7e5"],"已归档":["#3f5973","#e2edf6"],
         "近期活跃":["#126e35","#dcf7e5"],"暂时闲置":["#245893","#dfedff"],
         "待核实":["#935000","#fff0c7"],"建议清理":["#6349a4","#f0ebff"],
         "可清理":["#126e35","#dcf7e5"],"分析中":["#245893","#dfedff"],
@@ -1300,7 +1333,7 @@ export default class HualunBg extends View {
           [r.source,retention(r),bytes(r.disk??r.size)]).filter(Boolean).join(" · ");
       return v_flex().flex_none().py(7).gap(4).border_b(1).border_color(pal.borderSoft)
         .child(h_flex().gap(8).items_center()
-          .when(hist,b=>b.child(badge(r.status || "历史")))
+          .when(hist,b=>b.child(badge(r.displayState||r.status)))
           .when(project,b=>b.child(badge(act)))
           .child(heading(r.key,(this.expanded===r.key?"▾ ":"▸ ")+title,cx=>expand(r.key,cx)))
           .when(project,b=>{
@@ -1345,12 +1378,12 @@ export default class HualunBg extends View {
             this.projectTag=this.projectTag===t?"":t;this.expanded="";cx.notify();
           },this.projectTag===t))))))
       .when(hist,b=>b.child(line().bg(pal.secTop)
-        .child(chip("archive-home","‹ 归档首页",cx=>this.archiveHome(cx)))
+        .child(chip("archive-home","‹ 上下文首页",cx=>this.archiveHome(cx)))
         .children([["project","按项目"],["agent","按 Agent"],["","全部对话"]].map(([v,l])=>
           filter("view"+v,l,{view:v,group:"",project:"",source:"",only:false,protectedOnly:false,suggestedOnly:false},(q.view||"")===v)))))
       .when(hist,b=>b.child(line()
         .child(filter("status-all","全部状态",{status:""},!q.status))
-        .children(states.filter(k=>k!=="已打开" || d.statusCounts?.[k] || q.status===k).map(k=>
+        .children(states.map(k=>
           filter("status-"+k,k+(d.statusCounts?" "+(d.statusCounts[k]??0):""),{status:k},q.status===k)))))
       .child(line()
         .when(hist && q.view==="value" && !!q.scopeGroup,b=>b.child(filter("cancel-scope",q.scopeName+" ×",{scopeView:"",scopeGroup:"",scopeName:"",group:""},true)))
@@ -1358,6 +1391,12 @@ export default class HualunBg extends View {
         .when(Boolean(q.project),b=>b.child(filter("reset-project","‹ "+q.project.split("/").pop()+" · 取消筛选",{project:""})))
         .child(div().w(190).child(Input.new(this.findCenter).w_full().text_size(12).text_color(pal.text)))
         .child(filter("find","搜索",{}))
+        .when(project,b=>b.child(chip("project-junk","一键清理垃圾",cx=>{
+          if(this.job || this.jobStarting)return;
+          this.junkResult="";
+          return this.startJob("project-junk",[],cx);
+        }).tooltip("扫描全部项目，确认无用的文件移入系统废纸篓，不受当前筛选影响"))
+          .child(muted(this.junkResult||"全部项目 · 移入系统废纸篓")))
         .when(Boolean(q.agentFilter),b=>b.child(filter("reset-agent",(this.agentLabel || q.agentFilter)+" · 取消筛选",{agentFilter:"",source:""},true)))
         .when(hist,b=>b.child(filter("can","可回收",{only:!q.only,protectedOnly:false},q.only))
           .child(filter("manual","已保护",{protectedOnly:!q.protectedOnly,only:false},q.protectedOnly))

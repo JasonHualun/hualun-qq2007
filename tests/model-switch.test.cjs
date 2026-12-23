@@ -854,23 +854,11 @@ test("可重试的失败保留文件，明确放弃或退回才清除",async()=>
  }
 });
 
-test("Grok 重启后的新 shell 不因旧启动参数丢失恢复记录", async()=>{
- for(const argv of [["grok","--resume","01234567-89ab-cdef-0123-123456789abc"],["zsh"]]){
-  const {a,state,shell,events}=restart();
-  shell.argv=argv; shell.foreground={name:"zsh",pid:999,cwd:"/project"};
-  shell.labels={...shell.labels,"qq.agent":"grok","qq.pid":"7"};
-  state.route={};
-  await a.reviveLost();
-  assert(events.some(e=>e[0]==="send" && e.at(-1).includes("grok")),JSON.stringify(argv));
- }
-});
-
-
 test("恢复使用最新会话和启动前进程，变动则不发送", async()=>{
  for(const mode of ["initial-session","final-session","final-pid","final-created"]){
   const {a,state,shell,events}=restart();
-  shell.argv=["grok"];shell.foreground={name:"zsh",pid:999,cwd:"/project"};
-  shell.labels={...shell.labels,"qq.agent":"grok","qq.pid":"7"};state.route={};let gets=0;
+  shell.argv=["pi"];shell.foreground={name:"zsh",pid:999,cwd:"/project"};
+  shell.labels={...shell.labels,"qq.agent":"pi","qq.pid":"7"};state.route={};let gets=0;
   state.getSnapshot=(g)=>{
     gets++;const clone=JSON.parse(JSON.stringify(g));
     if(mode==="initial-session" || (gets>=2 && mode==="final-session")) clone.labels["qq.session"]="22222222-2222-4333-8444-555555555555";
@@ -894,13 +882,13 @@ test("启动期只等待待恢复终端，普通空壳照常清理",async()=>{
    return function(){${agents.slice(start,end)}}`);
  for(const mode of ["unreviewed","reviving","pending","reviewed","foreground-changed"]){
   const now=Date.now(), runs=[], reads={};let attempts=0;
-  const candidate={address:"t1",state:"live",created_ms:now-30000,pid:7,argv:["grok"],foreground:{name:"zsh",pid:7},status:null,labels:{"qq.at":String(now-60000)}};
+  const candidate={address:"t1",state:"live",created_ms:now-30000,pid:7,argv:["pi"],foreground:{name:"zsh",pid:7},status:null,labels:{"qq.at":String(now-60000)}};
   const ordinary={address:"t2",state:"live",created_ms:now-30000,pid:8,argv:["codex"],foreground:{name:"zsh",pid:8},status:null,labels:{}};
   const external={address:"t3",state:"live",created_ms:now-30000,pid:9,argv:["claude"],foreground:{name:"zsh",pid:9},status:null,labels:{"revive.at":String(now-60000),"revive.shell":"9"}};
-  const rec={agent:"grok",session:"11111111-2222-4333-8444-555555555555",cwd:"/tmp"};
+  const rec={agent:"pi",session:"11111111-2222-4333-8444-555555555555",cwd:"/tmp"};
   const externalRec={agent:"claude",session:"22222222-2222-4333-8444-555555555555",cwd:"/tmp"};
   const env={focused:()=>null,viewingAddrs:()=>new Set(),terminals:()=>[candidate,ordinary,external],agents:()=>[],panes:()=>[{terminal:"t1",tab:"a"},{terminal:"t2",tab:"b"},{terminal:"t3",tab:"c"}],spaces:()=>[{tabs:[{id:"a"},{id:"b"},{id:"c"}]}],shared:()=>null,
-    exec:async(_c,args)=>{const id=args[1];reads[id]=(reads[id]||0)+1;const term=id==="t1"?candidate:id==="t3"?external:ordinary;return {stdout:JSON.stringify(mode==="foreground-changed"&&id==="t2"&&reads[id]>1?{...term,status:{state:"working"}}:term)}},dread:async()=>"[]",run:(...x)=>runs.push(x),cliKindOf:()=>"grok",switchSource:x=>x,switchRoutes:()=>({})};
+    exec:async(_c,args)=>{const id=args[1];reads[id]=(reads[id]||0)+1;const term=id==="t1"?candidate:id==="t3"?external:ordinary;return {stdout:JSON.stringify(mode==="foreground-changed"&&id==="t2"&&reads[id]>1?{...term,status:{state:"working"}}:term)}},dread:async()=>"[]",run:(...x)=>runs.push(x),cliKindOf:()=>"pi",switchSource:x=>x,switchRoutes:()=>({})};
   const view={sleepReady:true,sleeping:[],archived:[],reaping:new Set(),waking:new Map(),bornAt:now,reviving:mode==="reviving",recoveryRecord:async g=>g.address==="t1"?rec:g.address==="t3"?externalRec:null,reviveLost(){attempts++},sleepLost(){}};
   const reviewed=JSON.stringify([candidate.address,candidate.created_ms,candidate.pid,candidate.foreground.pid,rec.agent,rec.session,rec.cwd,Number(candidate.labels["qq.at"])]);
   if(mode==="pending"||mode==="reviewed")view.recoveryReviewed=new Map([["t1",reviewed]]);
@@ -940,8 +928,8 @@ test("DeepSeek 证据在最终核验前消失时不续聊",async()=>{
 
 
 test("恢复发送较慢时清理保护从发送结束后继续有效",async()=>{
- const {a,state,shell}=restart();shell.argv=["grok"];shell.foreground={name:"zsh",pid:999,cwd:"/project"};
- shell.labels={...shell.labels,"qq.agent":"grok","qq.pid":"7"};state.route={};
+ const {a,state,shell}=restart();shell.argv=["pi"];shell.foreground={name:"zsh",pid:999,cwd:"/project"};
+ shell.labels={...shell.labels,"qq.agent":"pi","qq.pid":"7"};state.route={};
  let release;state.waitSend=new Promise(resolve=>release=resolve);
  const work=a.reviveLost();await new Promise(resolve=>setImmediate(resolve));
  assert.equal(a.recoveryPending.get("t7").until,Number.MAX_SAFE_INTEGER);

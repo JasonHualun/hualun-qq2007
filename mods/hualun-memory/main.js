@@ -53,6 +53,7 @@ export default class HualunMemory extends View {
     this.searchIn.on("change", (_e, cx) => cx.notify());
     this.searchIn.on("submit", (_e, cx) => cx.notify());
     this.editorIn = TextareaState.new({ placeholder: "点击左侧任意规则或记忆本即可查看和直接编辑…" });
+    this.editorIn.on("change", (_e, cx) => cx.notify());
     this.refresh(cx, true);
   }
 

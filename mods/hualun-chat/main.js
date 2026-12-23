@@ -2,7 +2,7 @@
 // 和终端是同一个对话：对话框右上角「对话 | 终端」切换（layout 里 main-stack 栈的 chat / main）。
 // 同时支持 Claude（~/.claude/projects/*/<会话号>.jsonl）与 Antigravity（~/.gemini/antigravity-cli/brain/<会话号>/.../transcript.jsonl）。
 import * as win from "./windows.js";
-import { providerOf, argvProvider, grokSessionOf, grokTitleOf } from "./provider-identity.js";
+import { providerOf, argvProvider } from "./provider-identity.js";
 import { trustAgent, folderScreen } from "./trust-screen.js";
 const { isWin, readWindowsTranscript, claudeSessionForPid } = win;
 import { View, div, image, svg } from "gpui-kit";
@@ -168,7 +168,6 @@ const hcErr = (raw) => {
 const isPiOf = (_app, g) => providerOf(g) === "pi";
 const isCodebuddyOf = (_app, g) => providerOf(g) === "codebuddy";
 const isDoubaoOf = (_app, g) => providerOf(g) === "doubao";
-const isGrokOf = (_app, g) => providerOf(g) === "grok";
 const isOllamaOf = (_app, g) => providerOf(g) === "ollama";
 // CodeBuddy / 豆包不发 OSC 7501，由 hualun-agents 每 3 秒轻扫屏幕写入 hualun.noOscStatus
 const noOscState = (addr) => String(shared("hualun.noOscStatus")?.[addr] ?? "");
@@ -285,10 +284,42 @@ const parseBtwAgy = (screen, q) => {
   return { done: true, text: out.trim() };
 };
 const normMsg = (s) => String(s || "").replace(/\r\n/g, "\n").trim();
+// 只在单聊问自身型号时，随发送前的目标核验读取同一会话的型号。
+function asksCodexModel(text) {
+  const q = String(text || "").trim();
+  if (!q || q.startsWith("/")) return false;
+  const compact = q.replace(/[\s，,？?。！!]/g, "");
+  const parts = compact.split(/(?:你|当前|现在|本轮|这个会话)(?:的|现在|当前|到底|究竟|实际|正在|背后|底层|运行|调用|使用|用|跑|接入|基于|是|叫|在|着|所|具体|真实|完整|大)*/).slice(1);
+  return parts.some(part =>
+    /^(?:什么|哪[个一款种]?|啥|多少)(?:个|款|一款|种|大|底层|语言|AI|GPT|版本的)*(?:模型|型号|版本|GPT)/i.test(part) ||
+    /^(?:模型|版本|型号|GPT)(?:名称|名|号|ID|类型|版本|具体|到底|是|为|的)*(?:什么|哪|啥|多少|几|吗|$)/i.test(part) ||
+    /^(?:GPT[0-9.-]+|[0-9.-]*(?:Astra|Luna|Sol))(?:Astra|Luna|Sol)?(?:吗|还是|$)/i.test(part))
+    || /^(?:什么模型|模型名称|模型版本|模型型号|模型ID|你是gpt[0-9.-]*)$/i.test(compact)
+    || /(?:what|which) (?:ai |underlying )?(?:model|version of gpt) (?:are you|is this)|your (?:exact )?model (?:id|name|version)/i.test(q);
+}
+function codexModelMessage(text, info, terminal) {
+  let id = info.model, source = "session";
+  if (!id && terminal.turn === 0 && !terminal.labels?.["qq.session"]) {
+    const args = terminal.foreground?.argv || [];
+    const at = args.findIndex(v => v === "--model" || v === "-m");
+    if (!args.includes("resume")) id = at >= 0 ? args[at+1] : args.find(v => v.startsWith("--model="))?.slice(8);
+    source = "launch";
+  }
+  if (!/^[A-Za-z0-9_./:-]{1,100}$/.test(id || "")) { id = ""; source = "unknown"; }
+  const note = source === "session" ? "发送前核实的当前会话型号。请按用户问题直接回答完整型号，保留版本号和后缀，并原样给出 ID。如本轮明确切换，以本轮为准。"
+    : source === "launch" ? "首轮仅确认启动参数。请报完整启动型号和原始 ID，说明尚无本轮用量记录。"
+    : "未核实具体型号，请查本轮会话记录，查不到就明确说明，不要猜测。";
+  return text + `\n\n<herdr_model source="${source}" id="${id}">${note}</herdr_model>`;
+}
 const codexItem = (item) => Boolean(item.codexPid || item.isCodexTarget);
 const codexSessionOf = g => g.labels?.["qq.agent"] === "codex" && g.foreground?.pid &&
   String(g.labels["qq.pid"]) === String(g.foreground.pid) ? g.labels["qq.session"] : null;
 const wakeOf = addr => shared("hualun.waking")?.[addr];
+// 侧栏从屏幕取到的 Claude 选择题（本轮正文 + 题目 + 选项说明）；只有该终端还卡着时才有。
+const claudeAskOf = (addr) => {
+  const v = addr ? shared("hualun.claudeAsk")?.[addr] : null;
+  return v && typeof v.md === "string" && v.md.trim() ? v : null;
+};
 // 底部拍板卡已在显示这条信任提示时，顶部黄条不再重复；卡片出不来时黄条兜底。
 const trustCardShown = (addr, wake) => Boolean(wake?.trust) && !trustAnswerOf(addr, wake)?.allow &&
   shared("hualun.choice")?.kind === "trust" && shared("hualun.choice")?.addr === addr;
@@ -332,6 +363,33 @@ const QQ_FACES = [
   [38,"敲打","🔨"],[39,"再见","👋"],[97,"擦汗","😅"],[98,"抠鼻","😏"],[99,"鼓掌","👏"],[101,"坏笑","😈"],[106,"委屈","🥺"],[108,"阴险","😏"],
   [109,"亲亲","😘"],[111,"可怜","🥹"],[76,"赞","👍"],[78,"握手","🤝"],[79,"胜利","✌️"],[124,"OK","👌"],[66,"爱心","❤️"],[63,"玫瑰","🌹"],
 ];
+
+// 只从本轮提取意图，不把回复里的命令、链接或授权原文带进输入框。
+function nextPrompt(question, answer) {
+  const q = String(question || "").slice(-600);
+  const a = String(answer || "").slice(-1200).trim();
+  if (!a) return "";
+  const subject = q.match(/记忆本|输入框|快捷键|保存按钮|共享规则|全局规则|模型切换|额度|登录|安装|同步|备份|字幕|封面|脚本|配乐|剪辑|视频|图片|文案|标题|表格|文档|代码|项目|任务/);
+  const topic = subject?.[0] || "这次修改";
+  if (/请确认|需要你确认|是否同意|要不要|是否继续|可以开始吗/.test(a.slice(-200)))
+    return "先说说这一步会影响什么，有没有更稳妥的做法？";
+  if (/还没找到|还没修复|还没解决|尚未定位|还在排查/.test(a))
+    return "继续排查，先用实际记录确认问题出在哪一步";
+  if (/未实测|还没验证|尚未验证|未验证|未做实机|未实机|待验证|还没实测|未测试|未经验证/.test(a))
+    return "列出还没验证的部分，给我最短的验收步骤";
+  if (/失败|报错|卡住|无法完成|未解决|受阻/.test(a.slice(-300)) && !/已修复|已解决|恢复正常/.test(a))
+    return "根据现有报错，先定位原因并给出最小修复方案";
+  if (/对比|比较|哪个|选择|区别|推荐/.test(q) || /方案一[\s\S]*方案二/.test(a))
+    return "按我的需求选一个最合适的，说明取舍";
+  if (/口播|文案|稿子|文章|写作/.test(q)) return "把开头改得更抓人，保留原来的事实和语气";
+  if (/封面|配图|图片|海报|设计/.test(q)) return "再给我一个构图不同的版本，保留主体和风格";
+  if (/搜索|搜一下|查一下|新闻|最新|消息|来源/.test(q)) return "核对原始出处和日期，区分已确认的消息和推测";
+  if (/修复|改好|已改|修好|已完成|已更新|测试通过/.test(a) || /修改|修复|开发|加个|实现/.test(q))
+    return "对照原需求检查" + topic + "，看看还有没有遗漏或副作用";
+  if (/为什么|怎么|原理|解释/.test(q)) return "用一个具体例子讲清楚" + (subject ? subject[0] + "的用法" : "实际怎么做");
+  if (/计划|方案|安排|清单|步骤/.test(q + a)) return "把方案拆成可执行的步骤，标出第一步和验收标准";
+  return subject ? "结合刚才的结论，给我一个关于" + subject[0] + "的实际例子" : "根据刚才的结论，给我一个具体的下一步建议";
+}
 
 export default class Chat extends View {
   init(_p, cx) {
@@ -398,12 +456,16 @@ export default class Chat extends View {
     this.findIn = InputState.new({ placeholder: "查找聊天内容，回车或 ↑ 找上一条，↓ 找下一条" });
     this.findIn.on("change", (_e, cx) => this.findGo(cx, 0));
     this.findIn.on("submit", (_e, cx) => this.findGo(cx, -1));
-    this.input = TextareaState.new({ placeholder: "输入消息，自动换行，按 Enter 发送" });
+    this.input = TextareaState.new({ placeholder: "" });
     this.input.set_soft_wrap(true);
     this.input.set_auto_grow(2, 6);
     this.pics = [];
     this.draftAddr = null;
-    this.input.on("change", () => this.saveDraft());
+    this.predictions = new Map();
+    this.predictionStartedAt = Date.now();
+    this.composerFocus = cx.focus_handle();
+    cx.bind_keys([{ keystroke: "tab", action: "acceptChatPrompt", context: "HualunChatPrompt" }]);
+    this.input.on("change", (_e, ctx) => { this.saveDraft(); ctx.notify(); });
     this.input.on("submit", (_e, cx) => this.send(cx));
     this.input.on("paste_other", (_e, cx) => this.pastePic(cx));
     // 贴过的图和缩略图超过 7 天的移进废纸篓（开着时每 6 小时查一次）。
@@ -415,7 +477,6 @@ export default class Chat extends View {
     this.load(cx, true);
     cx.timer.every(1000, (cx) => this.pollWakes(cx));
     cx.timer.every(3000, (cx) => { this.load(cx); this.flushWaitingBg(cx); });
-    cx.timer.every(1000, (cx) => { if (this.isGrok && !shared("hualun.group")) this.load(cx); });
   }
 
   // 对话视图里键盘焦点在这个面板上，focused().terminal 是空的：优先看选中的子对话，否则记住上一个看过的终端并校验仍存活。
@@ -499,6 +560,57 @@ export default class Chat extends View {
       });
     }
     return c?.pct ?? null;
+  }
+
+  requestPrediction(cx, source) {
+    if (!source || this.predictionSource?.id !== source.id || !this.canSuggest(source.key) ||
+        this.predictions.has(source.id)) return;
+    this.predictions.set(source.id, {text:""});
+    cx.notify();
+    cx.spawn(async cx => {
+      let result = {};
+      try {
+        const script = home() + "/.config/herdr-app/mods/hualun-chat/bin/codex_predict.py";
+        const r = await exec("python3", ["-B", script, source.pid, source.sid, source.turn, source.tag, source.trigger], {timeout:55000});
+        result = JSON.parse(r.stdout || "{}");
+      } catch {}
+      const text = typeof result?.text === "string" ? result.text : "";
+      this.predictions.set(source.id, {text});
+      if (this.predictions.size > 32) this.predictions.delete(this.predictions.keys().next().value);
+      if (this.predictionSource?.id === source.id) cx.notify();
+    });
+  }
+
+  canSuggest(key) {
+    const last = this.msgs[this.msgs.length - 1];
+    if (!key || key !== this.shown || key !== this.draftAddr || last?.who !== "ai" || last.preview ||
+        this.working || this.input.value() || this.pics.length || this.pendingByAddr.get(key)?.length ||
+        this.findOpen || this.btwByAddr.get(key)?.status === "asking") return false;
+    if (!key.startsWith("grp:") && (this.asleep || wakeOf(key) || claudeAskOf(key) ||
+        shared("hualun.choice")?.addr === key || shared("hualun.codexQuestions")?.[key])) return false;
+    return true;
+  }
+
+  promptFor(key, lastMeIdx) {
+    if (!this.canSuggest(key)) return "";
+    if (this.isCodex && !key.startsWith("grp:")) {
+      const source = this.predictionSource;
+      return source?.key === key ? this.predictions.get(source.id)?.text || "" : "";
+    }
+    const last = this.msgs[this.msgs.length - 1];
+    return nextPrompt(this.msgs[lastMeIdx]?.text, last.text);
+  }
+
+  acceptPrompt(e, cx, key, lastMeIdx, hint) {
+    if (e.keystroke !== "tab" || e.is_held || !hint || hint !== this.promptFor(key, lastMeIdx)) return;
+    cx.stop_propagation();
+    if (this.isCodex && this.predictionSource?.key === key) {
+      this.predictions.set(this.predictionSource.id, {text:""});
+    }
+    this.input.set_value(hint);
+    this.input.set_selected_range({ start: hint.length, end: hint.length });
+    this.saveDraft();
+    cx.notify();
   }
 
   saveDraft(addr = this.draftAddr || this.addr) {
@@ -591,6 +703,7 @@ export default class Chat extends View {
       this.codexTarget = null;
       this.codexUsage = null;
       this.ctxSource = null;
+      this.predictionSource = null;
       this.openProgress = new Set();
       if (hit) {
         this.stamp = hit.stamp;
@@ -617,7 +730,7 @@ export default class Chat extends View {
         const g = currentChatTerm(JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout));
         if (myReq !== this.reqId) return;
         if (g.foreground?.pid && !shellOf(g) && !providerOf(g)) {
-          this.msgs = []; this.stamp = ""; this.grokShownIdentity = "";
+          this.msgs = []; this.stamp = "";
           this.note = "无法核验当前对话身份。";
           return;
         }
@@ -637,16 +750,6 @@ export default class Chat extends View {
         const isPi = isPiOf(app, g);
         const isCodebuddy = isCodebuddyOf(app, g);
         const isDoubao = isDoubaoOf(app, g);
-        const isGrok = isGrokOf(app, g);
-        const grokIdentity = isGrok ? grokSessionOf(g) : "";
-        const grokCacheKey = grokIdentity ? `grok:${grokIdentity}` : "";
-        if (isGrok && (!grokCacheKey || this.grokShownIdentity !== grokCacheKey)) {
-          this.grokShownIdentity = grokCacheKey;
-          const saved = grokCacheKey ? this.cache.get(grokCacheKey) : null;
-          this.msgs = saved?.msgs || [];
-          this.stamp = saved?.stamp || "";
-          this.note = saved ? "读取中…" : "无法核验当前 Grok 会话。";
-        } else if (!isGrok) this.grokShownIdentity = "";
         const sub = shared("hualun.chatTarget");
         // DeepSeek 借 Claude Code 外壳跑，按启动命令里的 deepseek-code 认出来，别标成 Claude Code
         const isDS = providerOf(g) === "ds";
@@ -654,27 +757,25 @@ export default class Chat extends View {
         // 发言人和标题先算在局部变量里，等 talk.py 拿回对话标题再一次性换上：
         // 以前先把标题写成兜底的「Gemini (Antigravity)」、0.2 秒后才改回中文，每 3 秒刷新一次就来回跳
         const isHarness = providerOf(g) === "ollama";
-        let nextLabel = isHarness ? "本地模型 · DeepSeek Harness" : isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isPi ? "Pi" : isCodebuddy ? "CodeBuddy" : isDoubao ? "豆包" : isGrok ? "Grok" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
+        let nextLabel = isHarness ? "本地模型 · DeepSeek Harness" : isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isPi ? "Pi" : isCodebuddy ? "CodeBuddy" : isDoubao ? "豆包" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
         this.isAgy = isAgy;
         this.isCodex = isCodex;
-        this.isGrok = isGrok;
         this.codexTarget = isCodex ? { addr, pid: g.foreground?.pid, session: codexSessionOf(g) } : null;
         this.isHarness = isHarness;
         this.isPi = isPi;
         this.isCodebuddy = isCodebuddy;
         this.isDoubao = isDoubao;
-        this.isGrok = isGrok;
         // 终端自己没给标题时（Gemini 就是这样），沿用这个对话上次显示的标题，没有才用兜底
         const prevTitle = (!switched || this.cache.has(addr) ? this.title : "") || (shared("hualun.chatTitles") ?? {})[addr] || "";
-        const nextTitle = g.labels?.["qq.nick"] || (sub?.addr === addr && sub?.name) || (grokTitleOf(g.title) ?? String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || g.name || prevTitle || nextLabel;
+        const nextTitle = g.labels?.["qq.nick"] || (sub?.addr === addr && sub?.name) || (String(g.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "")) || g.name || prevTitle || nextLabel;
         // 好友 Bot：发言人显示 Bot 名字，不显示 Claude Code / Gemini（按昵称、标签页名去 friends.json 对）
         const bot = await this.botNameOf(g);
         if (bot) nextLabel = bot;
         if (myReq !== this.reqId) return;
         const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
         // 复活出来的对话：会话号写在启动命令里，或侧栏（hualun-agents）贴在终端标签 qq.session 上；交给 talk.py 认准是哪份记录
-        const sessArgs = (kind) => [JSON.stringify(kind === "grok" ? [g.foreground?.argv ?? []] : [g.foreground?.argv ?? [], g.argv ?? []]),
-          g.labels?.["qq.agent"] === kind && (kind !== "grok" || String(g.labels?.["qq.pid"] || "") === String(g.foreground?.pid || "")) ? String(g.labels?.["qq.session"] ?? "") : ""];
+        const sessArgs = (kind) => [JSON.stringify([g.foreground?.argv ?? [], g.argv ?? []]),
+          g.labels?.["qq.agent"] === kind ? String(g.labels?.["qq.session"] ?? "") : ""];
         let r;
         if (isHarness) {
           const sid = g.labels?.["qq.agent"] === "ollama" ? g.labels["qq.session"] : "";
@@ -704,12 +805,6 @@ export default class Chat extends View {
           const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
           const cms = String(g.created_ms ?? 0);
           r = await readTranscript(script, "doubao", pid, cwd, cms, ...sessArgs("doubao"));
-        } else if (isGrok) {
-          const pid = String(g.foreground?.pid ?? g.pid ?? "");
-          const cwd = String(g.foreground?.cwd ?? g.cwd ?? "");
-          const cms = String(g.created_ms ?? 0);
-          const knownRoot = grokCacheKey && this.grokShownIdentity === grokCacheKey && this.shown === addr && /^[0-9a-f]{64}$/.test(this.stamp || "") ? this.stamp : "";
-          r = await readTranscript(script, "grok", pid, cwd, cms, ...sessArgs("grok"), addr, knownRoot);
         } else {
           const label = g.labels?.["revive.session"];
           const sid = label || await claudeSessionForPid(g);
@@ -746,18 +841,17 @@ export default class Chat extends View {
         if (myReq !== this.reqId) return;
         const data = JSON.parse(r.stdout);
         let { stamp, msgs } = data;
-        if (isGrok && data.unchanged) {
-          if (!grokCacheKey || this.grokShownIdentity !== grokCacheKey || stamp !== this.stamp) throw Error("Grok 会话快照已变化");
-          msgs = this.msgs;
-          this.note = msgs.length ? "" : "还没有聊天记录。";
-        }
-        // An empty/incomplete Grok screen is not evidence that history vanished.
-        if (isGrok && grokCacheKey && this.grokShownIdentity === grokCacheKey && !(msgs || []).length && this.shown === addr && this.msgs.length) {
-          msgs = this.msgs;
-          stamp = this.stamp;
-        }
         if ("plan" in data || data.stamp) this.setTaskPanel(addr, data.plan, st === "blocked");
-        this.codexUsage = isCodex ? { addr, windows: data.windows ?? [] } : null;
+        this.codexUsage = isCodex ? { addr, windows: data.windows ?? [], model: data.model } : null;
+        const [predSid, predTurn] = data.predictionSource || [];
+        const predPid = String(g.foreground?.pid || "");
+        const turnKey = [predSid, predTurn].join("/");
+        if (isCodex && data.predictingTurn) this.livePredictionTurn = data.predictingTurn.join("/");
+        const fresh = this.livePredictionTurn === turnKey || data.predictionFinishedAt >= this.predictionStartedAt;
+        this.predictionSource = isCodex && !isWin() && fresh && predSid && predTurn && predPid &&
+          !data.sideOpen && !this.working && st !== "blocked" ? {
+            key:addr, id:turnKey, sid:predSid, turn:predTurn, trigger:"live", pid:predPid, tag:String(g.labels?.["qq.pid"] || "")
+          } : null;
         if (isCodex && !this.sideRunning.has(addr) && !data.noread) {
           this.sideTarget = data.sideId ? {addr, pid:g.foreground?.pid, id:data.sideId} : null;
           if (data.sideOpen) this.codexSide.add(addr);
@@ -784,27 +878,33 @@ export default class Chat extends View {
           const prev = shared("hualun.chatTitles") || {};
           if (prev[addr] !== data.title) setShared("hualun.chatTitles", { ...prev, [addr]: data.title });
         }
-        const reconciled = isGrok && (data.noread || data.unchanged) ? false : this.reconcilePending(addr, msgs);
-        const grokReadError = !grokCacheKey ? "无法核验当前 Grok 会话，暂不显示记录。" : data.reason === "busy" ? "Grok 记录正忙，保留上次内容。" : data.reason === "missing" ? "Grok 会话记录尚未就绪。" : "无法核验 Grok 会话记录，保留上次读取的内容。";
-        if (isGrok && data.noread) this.note = grokReadError;
+        const reconciled = this.reconcilePending(addr, msgs);
         const unchanged = !force && !switched && !reconciled && stamp === this.stamp && addr === this.shown;
         if (!unchanged) {
-          const grew = msgs.length !== this.msgs.length || switched || reconciled;
+          // Gemini 可续写末条回复，最近 30 轮滑动时条数也可能不变。
+          const tail = msgs[msgs.length - 1];
+          const prevTail = this.msgs[this.msgs.length - 1];
+          const grew = msgs.length !== this.msgs.length || switched || reconciled ||
+            (isAgy && tail && (tail.text !== prevTail?.text || tail.ts !== prevTail?.ts || tail.who !== prevTail?.who));
           const stick = switched || this.isNearBottom();
           this.stamp = stamp; this.shown = addr; this.msgs = msgs;
           this.note = data.noread
-            ? (isGrok ? grokReadError : "读不了 Codex 的聊天记录（会话是 zstd 压缩的）：在终端运行 brew install zstd，然后重开 Herdr。")
+            ? ("读不了 Codex 的聊天记录（会话是 zstd 压缩的）：在终端运行 brew install zstd，然后重开 Herdr。")
             : (msgs.length ? "" : "还没有聊天记录。");
           this.publishFiles(addr, msgs);
           this.autoOpenDoc(addr, msgs, switched);
-          if (!isGrok || (grokCacheKey && !data.noread)) this.cache.set(isGrok ? grokCacheKey : addr, { stamp, title: this.title, agentLabel: this.agentLabel, isAgy: this.isAgy, isCodex, msgs, activity: this.activity });
+          this.cache.set(addr, { stamp, title: this.title, agentLabel: this.agentLabel, isAgy: this.isAgy, isCodex, msgs, activity: this.activity });
           if (stick && (grew || force) && (msgs.length || (this.pendingByAddr.get(addr) || []).length)) {
             this.pinBottom(cx);
           }
         }
         // 排队消息自动发：必须放在 this.msgs = msgs 更新之后，并用最新 msgs 拍快照，避免快照滞后导致排队消息被误消。
         if (this.expireStaleQueued(addr, g)) cx.notify();
-        if (!(isGrok && data.noread) && !this.working && !this.asleep && (st !== "blocked" || retryable(g) || await isFalseAgyBlocked(addr, g))) this.flushWaiting(cx, addr, msgs);
+        if (!this.working && !this.asleep && (st !== "blocked" || retryable(g) || await isFalseAgyBlocked(addr, g))) this.flushWaiting(cx, addr, msgs);
+        // 只在聊天记录与发送队列都已更新后采样。轮次 ID 去重，渲染和 Tab 均不发请求。
+        if (myReq === this.reqId && this.predictionSource && !shared("hualun.group")?.parent && this.target() === addr) {
+          this.requestPrediction(cx, this.predictionSource);
+        }
       } catch {
         if (myReq === this.reqId && !this.msgs.length) this.note = "读不到这个对话的记录。";
       } finally {
@@ -822,7 +922,6 @@ export default class Chat extends View {
     if (!switched && this.busy && !force) return;
     if (switched) {
       const hit = this.cache.get(key);
-      this.groupGrokSnapshots = new Map(hit?.grokSnapshots || []);
       this.shown = key;
       this.codexUsage = null;
       this.ctxSource = null;
@@ -866,12 +965,8 @@ export default class Chat extends View {
             const isPi = isPiOf(app, g);
             const isCodebuddy = isCodebuddyOf(app, g);
             const isDoubao = isDoubaoOf(app, g);
-            const isGrok = isGrokOf(app, g);
-            const grokSid = isGrok ? grokSessionOf(g) : "";
-            const savedGrok = grokSid ? this.groupGrokSnapshots?.get(m.addr) : null;
             const isHarness = providerOf(g) === "ollama";
             const displayName = (!m.isParent && g.labels?.["qq.nick"]) ? g.labels["qq.nick"] : m.name;
-            const grokKnownRoot = savedGrok?.sid === grokSid && savedGrok.name === displayName && savedGrok.index === enriched.length && savedGrok.isParent === m.isParent ? savedGrok.root : "";
             if (!detectedMode && g.labels?.["qq.mode"]) detectedMode = g.labels["qq.mode"];
             if (busyOf(g)) typing.push(displayName);
             enriched.push({
@@ -885,14 +980,7 @@ export default class Chat extends View {
               isPi,
               isCodebuddy,
               isDoubao, isHarness,
-              isGrok, grokSid, grokKnownRoot,
               doubaoHint: isDoubao && g.labels?.["qq.agent"] === "doubao" ? g.labels["qq.session"] : "",
-              grokArgs: isGrok ? (() => {
-                const a = g.foreground?.argv || [];
-                const i = a.findIndex(x => /^(?:--session-id|--resume|-s|-r)(?:=|$)/.test(String(x)));
-                return i >= 0 ? ["grok", ...a.slice(i, String(a[i]).includes("=") ? i + 1 : i + 2)] : [];
-              })() : [],
-              grokHint: isGrok && g.labels?.["qq.agent"] === "grok" && g.foreground?.pid && String(g.labels?.["qq.pid"] || "") === String(g.foreground.pid) ? g.labels?.["qq.session"] : "",
               harnessHint: isHarness && g.labels?.["qq.agent"] === "ollama" ? g.labels["qq.session"] : "",
               sid: g.labels?.["revive.session"] || "",
               // 不传整条人设命令（可能很长）；只把 Pi / CodeBuddy 的会话定位参数交给读取器。
@@ -931,62 +1019,7 @@ export default class Chat extends View {
         data.unavailable = [...new Set([...(data.unavailable || []), ...failedMembers])];
         const { stamp } = data;
         const msgs = Array.isArray(data.msgs) ? data.msgs : [];
-        const priorGrok = this.groupGrokSnapshots || new Map();
-        const nextGrok = new Map();
         const incomplete = Boolean(data.unavailable?.length);
-        const deferredForReconcile = [];
-        const activeAttempts = new Set((this.pendingByAddr.get(key) || []).filter(item => item.id != null).map(item => JSON.stringify([item.id, item.attempt || 0])));
-        let consumedDeferred = false;
-        for (const member of enriched.filter(m => m.isGrok)) {
-          const found = data.grokRoots?.[member.addr];
-          const saved = priorGrok.get(member.addr);
-          const liveDeferred = (saved?.deferred || []).map(row => ({...row, deferredFor:(row.deferredFor || []).filter(id => activeAttempts.has(id))})).filter(row => row.deferredFor.length);
-          if (!found || !found.sid || !found.root) {
-            if (saved && member.grokSid && saved.sid === member.grokSid) nextGrok.set(member.addr, {...saved, deferred:liveDeferred});
-            continue;
-          }
-          const sameSession = saved?.sid === found.sid;
-          if (data.grokUnchanged?.includes(member.addr)) {
-            if (!sameSession || saved.root !== found.root) throw Error("群成员快照无法核验");
-            const deferred = incomplete ? [] : liveDeferred;
-            const eligible = new Map(deferred.map(row => [row.id, row.deferredFor || []]));
-            msgs.push(...saved.msgs.map(row => eligible.has(row.id) ? {...row, reused:false, deferredFor:eligible.get(row.id)} : {...row, reused:true}));
-            if (deferred.length) { deferredForReconcile.push(...deferred); consumedDeferred = true; }
-            nextGrok.set(member.addr, {...saved, deferred:liveDeferred});
-          } else {
-            const rows = msgs.filter(m => m.memberAddr === member.addr);
-            let deferred = sameSession ? [...liveDeferred] : [];
-            const lastOldId = sameSession ? saved.msgs.at(-1)?.id : "";
-            let anchor = -1;
-            if (lastOldId) for (let i = rows.length - 1; i >= 0; i--) if (rows[i].id === lastOldId) { anchor = i; break; }
-            const newRows = sameSession ? (!saved.msgs.length ? rows : anchor >= 0 ? rows.slice(anchor + 1) : []) : [];
-            const newIds = new Set(newRows.map(row => row.id).filter(Boolean));
-            for (const row of rows) row.reused = !row.id || !newIds.has(row.id);
-            if (incomplete && sameSession && (this.pendingByAddr.get(key) || []).length) {
-              const pending = (this.pendingByAddr.get(key) || []).filter(item => item.status !== "waiting" && item.id != null);
-              const allocated = new Set(deferred.flatMap(row => row.deferredFor || []));
-              const seenIds = new Set(deferred.map(row => row.id));
-              for (const row of newRows) {
-                if (row.who !== "me" || !row.id || seenIds.has(row.id)) continue;
-                const got = normMsg(row.text);
-                const item = pending.find(p => {
-                  const token = JSON.stringify([p.id, p.attempt || 0]);
-                  const want = normMsg(p.text), minLen = Math.min(want.length, got.length);
-                  const textMatch = want && got && (got === want || (!codexItem(p) && minLen >= 12 && (got.includes(want) || want.includes(got))));
-                  const picMatch = !codexItem(p) && (p.pics || []).length > 0 && p.pics.every(pic => got.includes(pic.file));
-                  return !allocated.has(token) && (textMatch || picMatch);
-                });
-                if (item) {
-                  const token = JSON.stringify([item.id, item.attempt || 0]);
-                  deferred.push({...row, deferredFor:[token]}); seenIds.add(row.id); allocated.add(token);
-                }
-              }
-            }
-            if (!incomplete && deferred.length) { deferredForReconcile.push(...deferred); consumedDeferred = true; }
-            nextGrok.set(member.addr, {sid:found.sid, root:found.root, name:member.name, index:enriched.indexOf(member), isParent:member.isParent, msgs:rows, deferred});
-          }
-        }
-        this.groupGrokSnapshots = nextGrok;
         const memberOrder = new Map(enriched.map((m,i) => [m.addr,i]));
         msgs.sort((a,b) => {
           const at=a.groupTimeUnknown ? 0 : Number(a.ts || 0), bt=b.groupTimeUnknown ? 0 : Number(b.ts || 0);
@@ -1001,25 +1034,18 @@ export default class Chat extends View {
         const host = parent?.isCodex ? parent : null;
         if (host) {
           const usage = data.hostCodex;
-          this.codexUsage = { addr: grp.parent, windows: usage?.windows ?? [] };
+          this.codexUsage = { addr: grp.parent, windows: usage?.windows ?? [], model: usage?.model };
           if (usage && Number(host.pid)) this.syncCodexQuestion(grp.parent, Number(host.pid), host.name, usage);
         }
-        const displayedIds = new Set(msgs.map(m => m.id).filter(Boolean));
-        const reconcileMsgs = msgs.concat(deferredForReconcile.filter(row => row.id && !displayedIds.has(row.id)));
-        const reconciled = incomplete ? false : this.reconcilePending(key, reconcileMsgs);
-        if (!incomplete) for (const [addr, saved] of nextGrok) {
-          if (saved.deferred?.length) nextGrok.set(addr, {...saved, deferred:[]});
-        }
-        for (const row of msgs) if (row.deferredFor) delete row.deferredFor;
+        const reconciled = incomplete ? false : this.reconcilePending(key, msgs);
         if (data.unavailable?.length) this.note = `部分成员记录暂不可用：${data.unavailable.join("、")}`;
-        const hasDeferred = [...nextGrok.values()].some(saved => saved.deferred?.length);
-        if (!force && !switched && !reconciled && !consumedDeferred && !hasDeferred && stamp === this.stamp && key === this.shown) return;
+        if (!force && !switched && !reconciled && stamp === this.stamp && key === this.shown) return;
         const grew = msgs.length !== this.msgs.length || switched || reconciled;
         const stick = switched || this.isNearBottom();
         this.stamp = stamp; this.shown = key; this.msgs = msgs; this.note = data.unavailable?.length ? `部分成员记录暂不可用：${data.unavailable.join("、")}` : msgs.length ? "" : "群里还没人发言，发一句开场吧~";
         this.publishFiles(key, msgs);
         this.autoOpenDoc(key, msgs, switched);
-        this.cache.set(key, { stamp, title: this.title, agentLabel: this.agentLabel, msgs, activity: this.activity, grokSnapshots:new Map(nextGrok) });
+        this.cache.set(key, { stamp, title: this.title, agentLabel: this.agentLabel, msgs, activity: this.activity });
         if (stick && (grew || force) && msgs.length) {
           this.pinBottom(cx);
         }
@@ -1100,6 +1126,44 @@ export default class Chat extends View {
       await this.loadQuick();
       this.petQuick({ title: `「${q.name}」已停止`, level: "info" });
       cx.notify();
+    });
+  }
+
+  captureScreen(cx) {
+    if (this.capturing || isWin()) return;
+    const addr = this.draftAddr || this.addr;
+    if (!addr) return notify({ title: "请先打开一个聊天", level: "warning" });
+    this.capturing = true;
+    cx.notify();
+    return cx.spawn(async (ctx) => {
+      try {
+        const dir = `${home()}/.config/herdr-app/mods/hualun-chat/paste`;
+        const name = `shot-${Date.now()}-${Math.random().toString(36).slice(2)}.png`;
+        const file = `${dir}/${name}`;
+        if ((await mkDir(dir)).code !== 0) throw new Error("mkdir");
+        const result = await exec("/usr/sbin/screencapture", ["-i", "-x", "-t", "png", file], { timeout: 180000 });
+        if (result.code !== 0 && result.stderr?.trim()) throw new Error("capture");
+        // Esc 取消或按住 Control 改为复制时，系统不会写入图片。
+        if (result.code !== 0 || (await exec("/bin/test", ["-s", file])).code !== 0) return;
+        const pic = { file, thumb: `mods/hualun-chat/paste/${name}` };
+        if ((this.draftAddr || this.addr) === addr) {
+          this.pics.push(pic);
+          this.saveDraft(addr);
+          this.input.focus();
+        } else {
+          // 框选过程中切换了对话，截图只进发起截图的聊天草稿。
+          const key = `chat.pics.${addr}`;
+          const pics = JSON.parse(localStorage.getItem(key) || "[]");
+          pics.push(pic);
+          localStorage.setItem(key, JSON.stringify(pics));
+          notify({ title: "截图已放回原聊天的待发送栏" });
+        }
+      } catch {
+        notify({ title: "截图未能加入聊天", body: "请检查 Herdr 的屏幕录制权限和本机存储空间。", level: "warning" });
+      } finally {
+        this.capturing = false;
+        ctx.notify();
+      }
     });
   }
 
@@ -1379,6 +1443,7 @@ export default class Chat extends View {
     const cards = shared("hualun.codexQuestions") ?? {};
     const previous = cards[addr];
     const question = data.question;
+    if (question && shared("hualun.dismissedQuestions")?.[addr] === question.id) return;
     if (!question && (!previous || previous.id !== data.resolvedQuestion)) return;
     const card = question ? { ...question, addr, pid, name: title || "Codex" } : null;
     if (JSON.stringify(previous) === JSON.stringify(card)) return;
@@ -1568,7 +1633,7 @@ export default class Chat extends View {
     const card = await folderScreen(g).catch(() => null);
     if (!card?.folder) return false;
     if (wakeOf(addr)?.at !== wake?.at || wakeOf(addr)?.trust) return Boolean(wakeOf(addr));
-    const next = wake || {at:Date.now(), created:g.created_ms, agent:card.agent, title:(grokTitleOf(g.title) ?? g.title) || g.name};
+    const next = wake || {at:Date.now(), created:g.created_ms, agent:card.agent, title:(g.title) || g.name};
     setShared("hualun.waking", {...shared("hualun.waking"), [addr]:{...next, trust:card}});
     cx.notify();
     return true;
@@ -1788,9 +1853,9 @@ export default class Chat extends View {
             if (typeof g.turn === "number") baseTurn = g.turn;
             if (typeof g.status_ms === "number") baseStatusMs = g.status_ms;
             if (g.status != null) break;
-            if (isCodebuddyOf("", g) || isDoubaoOf("", g) || isGrokOf("", g)) {
+            if (isCodebuddyOf("", g) || isDoubaoOf("", g)) {
               // CodeBuddy / 豆包 不报 status：看屏幕是否已出现输入框，就绪即发，刚启动最多等 15 秒避免首句被吞。
-              const readyRe = isDoubaoOf("", g) ? /❯\s|Ask Doubao/i : isGrokOf("", g) ? /(?:›|❯|>)\s*$/m : /(?:^|\n)>\s|for shortcuts/i;
+              const readyRe = isDoubaoOf("", g) ? /❯\s|Ask Doubao/i : /(?:^|\n)>\s|for shortcuts/i;
               const rd = await exec("hc", ["read", item.addr]).catch(() => null);
               if (rd?.code === 0 && readyRe.test(rd.stdout || "")) break;
               if (w === 7) {
@@ -1814,6 +1879,7 @@ export default class Chat extends View {
         if (lastG && effSt === "blocked" && !retryable(lastG) && !falseBlocked) throw new Error("__card__");
         if (item.attempt !== attempt) return;
         const codex = codexItem(item) || (item.queueKey === item.addr && lastG?.status?.app === "codex");
+        const identity = codex && item.queueKey === item.addr && asksCodexModel(item.displayText || item.text) ? {} : null;
         if (codex) {
           const checked = lastG;
           const app = checked?.status?.app;
@@ -1826,7 +1892,7 @@ export default class Chat extends View {
           if (pid) item.codexPid = pid;
           if (session) item.codexSession = session;
           const ready = Boolean(pid && (!item.codexSession || session)) &&
-            await this.checkCodexTarget(item.addr, pid, checked.turn === 0, checked);
+            await this.checkCodexTarget(item.addr, pid, checked.turn === 0, checked, identity);
           if (item.attempt !== attempt) return;
           if (ready) {
             const latest = await exec("hc", ["get", item.addr, "--json"]);
@@ -1850,7 +1916,7 @@ export default class Chat extends View {
           this.saveCodexOutbox();
         }
         const wasError = Boolean(lastG && erroredOf(lastG));
-        const r = await exec("hc", ["send", ...(lastG && (retryable(lastG) || falseBlocked) ? ["--force"] : []), item.addr, item.text]);
+        const r = await exec("hc", ["send", ...(lastG && (retryable(lastG) || falseBlocked) ? ["--force"] : []), item.addr, identity ? codexModelMessage(item.text, identity, lastG) : item.text]);
         if (r.code !== 0) throw new Error(r.stderr || "发送失败");
         if (item.attempt !== attempt) return;
         if (item.status === "sending" || item.codexPid) {
@@ -1967,7 +2033,7 @@ export default class Chat extends View {
 
   // /btw：不排队、不打断，直接贴进终端；每秒读一次屏幕，等小框答完把回答抓回来，再按 Esc 关掉小框。
   // kind：claude（含 DeepSeek）和 agy（Gemini）用 CLI 自带的 /btw 小框；pi 没有 /btw，交给 talk.py 分叉会话后台问。
-  async checkCodexTarget(addr, pid, firstTurn = false, terminal = null) {
+  async checkCodexTarget(addr, pid, firstTurn = false, terminal = null, identity = null) {
     if (this.sideRunning.has(addr) || !pid) return false;
     if (isWin()) return !this.codexSide.has(addr);
     if (terminal && (terminal.address !== addr || terminal.state !== "live" ||
@@ -1980,9 +2046,10 @@ export default class Chat extends View {
       // daemon 模式下工作中的 rollout 也可能只在 app-server 打开。沿用空闲时的 PID + 会话号核验。
       const hint = ["idle","done","working"].includes(status) && !this.codexSide.has(addr) && tagged && labels["qq.agent"] === "codex"
         ? [String(labels["qq.session"] || ""), String(labels["qq.pid"] || "")] : [];
-      const r = await exec("python3", [script, "codex-target", String(pid), ...hint], { timeout: 6000 });
+      const r = await exec("python3", [script, identity ? "codex-target-model" : "codex-target", String(pid), ...hint], { timeout: 6000 });
       const result = JSON.parse(r.stdout);
       if (r.code !== 0 || this.sideRunning.has(addr)) return false;
+      if (identity && result.ready) identity.model = result.model;
       if (result.sideOpen) this.codexSide.add(addr);
       else if (result.ready && !result.fromLabel) this.codexSide.delete(addr);
       if (this.codexSide.has(addr) || (result.fromLabel && !hint.length)) return false;
@@ -2025,6 +2092,8 @@ export default class Chat extends View {
 
   askBtw(cx, addr, q, kind = "claude") {
     let submitted = false, sidePid = null;
+    const lite = kind === "lite-codex";
+    const model = this.codexUsage?.addr === addr ? this.codexUsage.model || "" : "";
     const item = { q, a: "", t: nowHM(), status: "asking" };
     this.btwByAddr.set(addr, item);
     if (kind === "codex") {
@@ -2035,6 +2104,17 @@ export default class Chat extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
+        if (lite) {
+          const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
+          const r = await exec("python3", [script, "lite-codex", model, q], { timeout: 125000 });
+          const result = JSON.parse(r.stdout || "{}");
+          if (!result.ok) throw new Error(result.error || "顺便问失败，未转发到主对话");
+          item.a = result.text;
+          item.status = "done";
+          if (this.shown === addr && this.btwByAddr.get(addr) === item) this.pinBottom(cx);
+          cx.notify();
+          return;
+        }
         // Bot 正弹着选择题卡片等用户点时，打字会被当成回答卡片，hc 会拦下；先查一下，给句人话
         const waitingCard = "它正弹着选择题卡片等你拍板，先把卡片点完再顺便问";
         let g = null;
@@ -2287,12 +2367,8 @@ export default class Chat extends View {
       try { this.friendList = JSON.parse(await dread(`friends.json`)).friends ?? []; } catch { this.friendList = this.friendList ?? []; }
       this.friendsAt = Date.now();
     }
-    if (providerOf(g) === "grok") {
-      const botId = g.labels?.["qq.bot"];
-      return botId ? String((this.friendList || []).find(f => f?.id === botId)?.name || "") : "";
-    }
     const tab = spaces().flatMap((x) => x.tabs).find((tb) => tb.id === g.labels?.["herdr.tab"]);
-    const cands = [g.labels?.["qq.nick"], tab?.named ? tab.name : "", grokTitleOf(g.title) ?? g.title, g.name].map((x) => String(x || "").trim()).filter(Boolean);
+    const cands = [g.labels?.["qq.nick"], tab?.named ? tab.name : "", g.title, g.name].map((x) => String(x || "").trim()).filter(Boolean);
     // 好友改过名（换了前缀）时整名对不上，就比「·」后面的核心名，去掉 ★ 丶 灬 这类装饰符号
     const core = (x) => String(x).split("·").pop().replace(/[^\p{L}\p{N}]/gu, "").replace(/[丶灬ゞヤ]/g, "");
     const list = this.friendList ?? [];
@@ -2314,12 +2390,14 @@ export default class Chat extends View {
       if (this.isHarness) return notify({title:"本地 Harness 暂不支持顺便问",level:"warning"});
       const q = text.replace(/^(\/btw|顺便问)[：:\s]*/, "").trim();
       if (!q) return notify({ title: "在「顺便问：」后面写上要问的话", level: "warning" });
-      if (this.isCodebuddy || this.isDoubao || this.isGrok) return notify({ title: "当前模型暂不支持顺便问", level: "warning" });
+      const lite = this.isCodex && !text.startsWith("/btw");
+      if (this.isCodex && this.btwByAddr.get(this.addr)?.status === "asking") return notify({title:"请等上一问结束",level:"warning"});
+      if (this.isCodebuddy || this.isDoubao) return notify({ title: "当前模型暂不支持顺便问", level: "warning" });
       if (this.isCodex && (isWin() || usePics || this.codexSide.has(this.addr) || this.compactingByAddr.has(this.addr))) {
         return notify({ title: isWin() ? "当前系统暂不支持 Codex 旁问" : usePics ? "顺便问只支持文字" : "请等压缩或上一个旁问结束", level: "warning" });
       }
       if (raw == null) { this.input.set_value(""); this.saveDraft(); }
-      this.askBtw(cx, this.addr, q, this.isCodex ? "codex" : this.isAgy ? "agy" : this.isPi ? "pi" : "claude");
+      this.askBtw(cx, this.addr, q, lite ? "lite-codex" : this.isCodex ? "codex" : this.isAgy ? "agy" : this.isPi ? "pi" : "claude");
       return;
     }
     if (/^\/compact(\s|$)/i.test(text)) {
@@ -2513,7 +2591,7 @@ export default class Chat extends View {
   // 信任按钮统一在下方拍板卡（hualun-decide）上点，这里只提示并保留查看终端的入口。
   trustCard(addr, wake) {
     const card = wake.trust;
-    const name = card.agent === "codex" ? "Codex" : card.agent === "grok" ? "Grok" : "Claude";
+    const name = card.agent === "codex" ? "Codex" : "Claude";
     return v_flex().mx(8).mt(4).px(10).py(7).gap(5).flex_none().rounded(5)
       .bg("#fff3c4").text_color("#7a3d00").text_size(13)
       .child(div().font_semibold().child(name + " 要你确认是否信任这个文件夹：" + card.folder))
@@ -2552,13 +2630,14 @@ export default class Chat extends View {
       if (this.msgs[k]?.who === "me") { lastMeIdx = k; break; }
     }
     const curAddr = this.shown || this.addr;
+    const hint = this.promptFor(wantKey, lastMeIdx);
     const wake = !grp?.parent && wakeOf(curAddr);
     const fq = this.findQ();
     const fHits = fq ? this.findHits() : [];
     const pending = this.pendingByAddr.get(curAddr) || [];
     const firstPaused = pending.find((p) => codexItem(p) && p.status === "waiting" && p.paused);
     const btw = !grp?.parent ? this.btwByAddr.get(curAddr) : null;
-    const hasAny = this.msgs.length > 0 || pending.length > 0 || Boolean(btw);
+    const hasAny = this.msgs.length > 0 || pending.length > 0 || Boolean(btw) || Boolean(!grp?.parent && claudeAskOf(curAddr));
     this.msgChildIdx = [];
     let body;
     if (hasAny) {
@@ -2580,11 +2659,10 @@ export default class Chat extends View {
         const isLiveAi = !grp?.parent && this.working && i === lastIdx && m.who === "ai";
         const aiDisplay = m.who === "ai" && m.text ? this.stripMediaPaths(m.text, m.media, false) : "";
         const parts = m.who === "ai" && aiDisplay ? this.splitParts(aiDisplay) : [];
-        // 没有可靠时间（如 Grok 助手消息）就只显示发言人，不写「时间未知」。
         const at = m.t ? " " + m.t : "";
         const senderTitle = m.sender
           ? `${m.sender}${at}`
-          : (m.who === "me" ? `${CALL}${at}` : (this.isGrok || (this.agentLabel && this.agentLabel === this.title) ? `${this.agentLabel || "Grok"}${at}` : `${this.agentLabel || "AI"}（${this.title}）${at}`));
+          : (m.who === "me" ? `${CALL}${at}` : ((this.agentLabel && this.agentLabel === this.title) ? `${this.agentLabel || "AI"}${at}` : `${this.agentLabel || "AI"}（${this.title}）${at}`));
         const senderColor = m.color || (m.who === "me" ? pal.meColor : pal.aiColor);
         const isGroupView = Boolean(grp?.parent);
         const isRecalled = !isGroupView && m.who === "me" && this.recalledKeys.has(`${curAddr}\u0000${meSig(m)}`);
@@ -2715,6 +2793,17 @@ export default class Chat extends View {
         }
       });
 
+      // Claude 卡在选择题：这一轮还没写进记录，先用屏幕上取到的正文和题目临时显示，答完后换成正式记录。
+      const askNow = !grp?.parent ? claudeAskOf(curAddr) : null;
+      if (askNow) {
+        histItems.push(v_flex().id("claude-ask-tmp").mt(12).gap(4)
+          .child(h_flex().gap(8).items_center()
+            .child(div().text_size(12.5).font_semibold().text_color(pal.aiColor).child(`${this.agentLabel || "AI"}（${this.title}）`))
+            .child(div().px(6).h(17).flex().items_center().rounded(3).bg("#fff3c4").border_1().border_color("#e2bf6a")
+              .text_size(10.5).font_semibold().text_color("#8a5a00").child("⚡ 等你拍板中，答完后换成正式记录")))
+          .child(div().pl(2).text_size(this.size).text_color(txtColor)
+            .child(TextView.markdown(`claude-ask-${sk}-${curAddr}-${askNow.md.length}`, askNow.md).text_color(txtColor).selectable(!petDragging()).raw_html(false))));
+      }
       // 群聊模式有成员正在发言时，或单聊刚发完消息 AI 还没产生条目时，显示实时动态提示
       if (grp?.parent && this.working && this.activity) {
         histItems.push(h_flex().mt(12).pt(2).gap(6).items_center().text_size(11.5)
@@ -2809,6 +2898,7 @@ export default class Chat extends View {
     const viewAddr = grp?.parent || sub?.addr || this.addr;
     const usage = this.codexUsage?.addr === viewAddr ? this.codexUsage : null;
     if (JSON.stringify(shared("hualun.codexUsage") ?? null) !== JSON.stringify(usage)) setShared("hualun.codexUsage", usage);
+    const modelLabel = usage?.model && (shared("hualun.codexPicker")?.models?.find(m => m.id === usage.model)?.label || usage.model);
     const ctx = this.ctxOf(viewAddr, cx);
     if (shared("hualun.ctxPct") !== ctx) setShared("hualun.ctxPct", ctx);
     const head = gloss(h_flex().h(30).flex_none().px(10).gap(8).items_center().border_b(1).border_color(pal.border), pal.headTop, pal.headBot, 30)
@@ -2829,7 +2919,7 @@ export default class Chat extends View {
       .when(!grp?.parent && !sub?.addr && Boolean(sp), (el) => el.child(div().relative().flex_none().px(5).h(17).flex().items_center().rounded(2)
         .bg(pal.msgBg).border_1().border_color(pal.border).text_size(10.5).text_color(pal.headText).child(sp.name)))
       .child(div().relative().flex_none().truncate().max_w(360).font_bold().text_color(pal.headText).child(this.title ?? ""))
-      .child(div().relative().flex_1().text_color(pal.headSub).child(this.agentLabel || "AI"))
+      .child(div().relative().flex_1().truncate().text_color(pal.headSub).child(modelLabel ? [this.agentLabel || "Codex", grp?.parent ? "群主 " + modelLabel : modelLabel].join(" · ") : this.agentLabel || "AI"))
       .when(Boolean(grp?.parent), (el) => el.child(div().id("chh-exitgrp").relative().flex_none().h(22).px(8).flex().items_center().rounded(3).cursor_pointer()
         .bg("#fff3b8").border_1().border_color("#c98a12").text_size(11.5).text_color("#7a3d00").hover((s) => s.opacity(0.85))
         .on_click((_e, cx) => { setShared("hualun.group", null); cx.notify(); }).child("返回单聊")))
@@ -2922,6 +3012,8 @@ export default class Chat extends View {
           else if (hasExp) el = el.text_color("#b87a00").font_semibold();
           return el;
         })()))
+        .when(!isWin(), el => el.child(div().relative().child(tbtn("ct-shot", this.capturing ? "截图中" : "✂️ 截图", cx => this.captureScreen(cx))
+          .tooltip("拖动框选，空格截窗口，Esc 取消。截图加入待发送栏"))))
         .when(this.working, (el) => el.child(div().relative().child(div().id("ct-stop").px(7).h(21).flex().items_center().rounded(3).cursor_pointer()
           .border_1().border_color("#e58c86").bg("#fff5f5").text_size(11.5).font_semibold().text_color("#c9382e")
           .hover((s) => s.bg("#c9382e").text_color("#ffffff"))
@@ -2996,8 +3088,15 @@ export default class Chat extends View {
                 this.saveDraft();
                 cx.notify();
               }).child("×"))))))
-        .child(div().flex_1().child(Textarea.new(this.input).w_full().text_size(13).text_color(pal.text)))
-        .child(h_flex().justify_end().gap(8)
+        .child(div().flex_1().relative().track_focus(this.composerFocus)
+          .when(Boolean(hint), el => el.key_context("HualunChatPrompt")
+            .on_action("acceptChatPrompt", (_e, cx) => this.acceptPrompt({keystroke:"tab"}, cx, wantKey, lastMeIdx, hint))
+            .on_key_down((e, cx) => this.acceptPrompt(e, cx, wantKey, lastMeIdx, hint)))
+          .when(!this.input.value(), el => el.child(div().absolute().top(0).left(1).right(1).bottom(0)
+            .overflow_hidden().text_size(13).text_color(pal.dark ? "#a6aeb8" : "#969da6")
+            .child(hint || "输入消息，自动换行，按 Enter 发送")))
+          .child(Textarea.new(this.input).w_full().text_size(13).text_color(pal.text)))
+        .child(h_flex().justify_end().items_center().gap(8)
           .child(div().id("ct-close").h(24).px(12).flex().items_center().rounded(3).border_1().border_color(pal.btnBorder).bg(pal.chatBg)
             .text_size(12).text_color(pal.btnText).cursor_pointer().hover((s) => s.opacity(0.85))
             .on_click(() => run("layout.select", { stack: "main-stack", child: "main" })).child("关闭(C)"))

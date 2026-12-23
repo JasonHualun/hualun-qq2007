@@ -10,6 +10,7 @@ const helpers=part("const archiveKey =", "// 只共享界面所需");
 const code=providerSource+helpers+part("const CLI_KINDS =","// 启动前先把人设")+part("function tabNameOf","// The sidebar")+ "\nnew (class {"+
   part("  rememberBotTab(","  // 检测新对话")+
   part("  queueSave(key", "  // Gemini / Codex / Pi：查出会话号")+
+  part("  async recoveryRecord(g)", "  // 未暂停的 Claude")+
   part("  sleepIdle(cx, switching=false)", "  async switchWake")+
   part("  wake(z, cx)", "  // 休眠对话的最后一来一回")+"})()";
 const id=i=>"01234567-89ab-cdef-0123-"+String(i).padStart(12,"0");
@@ -418,4 +419,17 @@ test("恢复中的会话与来自实时终端的同号副本互斥，其他来�
    await step("archiveAll");
    assert.equal(runs.length,agent==="codex"?0:1);
  }
+});
+
+test("无编号入口只接回同一终端、同目录、有轮次的原会话",async()=>{
+  const z={...rec(7),created:7,shellPid:9,session:null,switchFailed:true};
+  const k=term(7,{pid:9,turn:0,foreground:{name:"zsh",pid:9}});
+  const {a,disk}=setup([k],[z]);
+  assert.equal(await a.recoverSleeper(z),false);
+  k.turn=1;k.created_ms=8;
+  assert.equal(await a.recoverSleeper(z),false);
+  k.created_ms=7;
+  assert.equal(await a.recoverSleeper(z),true);
+  await a.saveQ.sleep.chain;
+  assert.equal(JSON.parse(disk.sleep)[0].session,id(7));
 });

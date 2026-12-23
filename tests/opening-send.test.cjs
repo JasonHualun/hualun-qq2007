@@ -73,12 +73,12 @@ test("hc 0.1.23 仍在启动，只重试明确未输入且地址匹配的回执"
 });
 test("新单聊 Codex 启动带一次开场，接回不重复，Gemini 保留队列",async()=>{
  const part=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)+1));
- const ctx={shared:()=>({}),PERSONAL_DONE:true,PCALL:"测试",spaces:()=>[],focused:()=>null,
+ const ctx={home:()=>"",exec:async()=>({code:0,stdout:'{"routes":{},"available":[]}'}),shared:()=>({}),PERSONAL_DONE:true,PCALL:"测试",spaces:()=>[],focused:()=>null,
    botMemoryBlock:()=>"记忆入口",chatStyle:()=>"聊天口吻",terminals:()=>[],pickerModel:()=>({models:[]}),
    writePersona:async()=>{},trustDir:async()=>{},notify:assert.fail};
  vm.runInNewContext(providerSource+part("const switchSource =","function buildLaunchArgv")+part("function buildLaunchArgv","\n}")+"\n}"+
     part("const CLI_KINDS =","// 启动前先把人设")+
-    "this.start=({"+part("  launchFriendNow(f, cx) {","\n  }")+"\n}}).launchFriendNow",ctx);
+    "this.start=({"+part("  async launchFriendNow(f, cx) {","\n  }")+"\n}}).launchFriendNow",ctx);
  const cfg={providers:[{id:"codex"},{id:"gemini"}]};
  for(const model of ["codex","gemini"]){
    const v={modelsCfg:cfg,pendingPrompts:[]};
@@ -92,7 +92,7 @@ test("新单聊 Codex 启动带一次开场，接回不重复，Gemini 保留队
    assert.match(argv.at(-1),/职责\n\$HOME.*聊天口吻.*开场设定/s);
    const flags=ctx.flagsOfTerm("codex",{argv});
    assert.deepEqual(Array.from(ctx.resumeArgv({agent:"codex",session:"demo",flags})),
-     ["codex","--no-daemon","--model","test","-c",'model_reasoning_effort="medium"',"resume","demo"]);
+     ["codex","--no-daemon","-c", "notice.hide_rate_limit_model_nudge=true","--model","test","-c",'model_reasoning_effort="medium"',"resume","demo"]);
  }
 });
 test("Claude 更新横幅不挡交接，仍拦截审批、忙碌、未知进程和空 shell",async()=>{

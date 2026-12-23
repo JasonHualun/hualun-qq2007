@@ -49,6 +49,77 @@ class Center(unittest.TestCase):
             CalledProcessError=subprocess.CalledProcessError,
         )
 
+    def junk(self):
+        def run(argv,**opts):
+            if argv[0]!="/usr/bin/trash":return self.run_command(argv,**opts)
+            src=Path(argv[1])
+            self.assertTrue(src.resolve().is_relative_to(self.home))
+            self.trash.mkdir(exist_ok=True)
+            src.rename(self.trash/src.name)
+        self.g["subprocess"].run=run
+        self.g["UI_CONFIRMED"]=True
+        return self.g["run_project_junk"]("test",[],lambda:False)
+
+    def test_junk_moves_only_verified_files(self):
+        base="Documents/项目中心/长期项目/剪辑/"
+        for name in ("成品.mp4","图.png","不同.jpg","近期.mov","笔记.txt","已用.wav"):
+            self.file(base+name,body=b"keep")
+        video=self.file(base+"临时渲染/成品.mp4",body=b"keep")
+        image=self.file(base+"temp/图.png",body=b"keep")
+        tmp=self.file(base+"tmp/笔记.txt.tmp",body=b"keep")
+        keep=[self.file(base+"tmp/不同.jpg",body=b"xxxx"),self.file(base+"tmp/唯一.mp4"),
+              self.file(base+"tmp/近期.mov",age=1,body=b"keep"),self.file(base+"临时素材/已用.wav",body=b"keep")]
+        self.file(base+"说明.md",body="临时素材/已用.wav".encode())
+        empty=video.parents[1]/"__pycache__"
+        empty.mkdir()
+        os.utime(empty,(self.now-10*DAY,)*2)
+        other=video.parents[1]/"空输出"
+        other.mkdir()
+        result=self.junk()
+        self.assertIn("3 个文件、1 个空目录",result["message"])
+        for p in (video,image,tmp,empty):self.assertTrue((self.trash/p.name).exists())
+        for p in [*keep,other,video.parents[1]/"成品.mp4"]:self.assertTrue(p.exists())
+        self.assertIn("0 个文件",self.junk()["message"])
+
+    def test_junk_preserves_git_and_changed_original(self):
+        base="Documents/Codex/projects/example/"
+        for name in ("tracked.mp4","other.mp4","changed.mp4"):
+            self.file(base+name)
+            self.file(base+"temp/"+name)
+        project=self.home/base
+        for args in (["init","-q"],["add","temp/tracked.mp4"]):
+            subprocess.run(["git","-C",str(project),*args],check=True)
+        check=self.g["check_handles"]
+        def during_check(paths):
+            check(paths)
+            if paths[0].name=="changed.mp4":(project/"changed.mp4").write_bytes(b"changed")
+        self.g["check_handles"]=during_check
+        self.assertIn("1 个文件",self.junk()["message"])
+        self.assertTrue((project/"temp/tracked.mp4").exists())
+        self.assertTrue((project/"temp/changed.mp4").exists())
+        self.assertTrue((self.trash/"other.mp4").exists())
+
+    def test_junk_guards(self):
+        self.assertIn("error",self.g["run_project_junk"]("test",[],lambda:False))
+        self.assertIn("error",self.main(["job-start","project-junk","/"]))
+        base="Documents/Codex/projects/demo/"
+        self.file(base+"hello.py")
+        p=self.file(base+"__pycache__/hello.cpython-311.pyc",body=b"xx\r\n"+bytes(16))
+        link=p.with_name("other.cpython-311.pyc")
+        link.symlink_to(p)
+        self.lsof_error=True
+        self.assertIn("error",self.junk())
+        self.lsof_error=False
+        self.lsof_fn="p7\nn"+str(p)+"\n"
+        self.assertIn("跳过 1",self.junk()["message"])
+        self.lsof_fn="p1\nn/dev/null\n"
+        self.busy=True
+        self.assertIn("0 个文件",self.junk()["message"])
+        self.busy=False
+        self.assertIn("1 个文件",self.junk()["message"])
+        self.assertTrue(link.is_symlink())
+        self.assertFalse(p.exists())
+
     def test_resume_codex(self):
         sid=uid(42)
         p=self.file(f".codex/archived_sessions/rollout-2026-12-01T01-02-03-{sid}.jsonl.zst")
@@ -167,6 +238,17 @@ class Center(unittest.TestCase):
         data=self.cached()
         self.assertEqual(data["statusCounts"],{"使用中":1,"休眠":1,"待确认":1,"空闲":1,"历史":1,"归档":1})
         self.assertEqual([r["identifier"] for r in data["rows"] if r["can"]],[uid(5)])
+        overview=self.cached(view="value",simpleStates=True)
+        self.assertEqual(overview["statusCounts"],{"当前打开":3,"休眠":1,"已归档":2})
+        self.assertEqual(overview["pending"]+overview["suggested"]+overview["kept"]+overview["protected"],2)
+        for label,n in overview["statusCounts"].items():
+            detail=self.cached(view="",simpleStates=True,status=label)
+            self.assertEqual(detail["total"],n)
+            self.assertTrue(all(r["displayState"]==label for r in detail["rows"]))
+        for label,key in [("待分析","pending"),("建议保留","kept"),("不参与清理","protected")]:
+            detail=self.cached(view="value",simpleStates=True,status=label)
+            self.assertEqual(len(detail["rows"]),overview[key])
+            self.assertTrue(all(r["displayState"]=="已归档" for r in detail["rows"]))
         g=self.cached("read",view="agent",status="使用中")["groups"][0]
         self.assertEqual(g["states"],{"使用中":1})
         r=self.cached("read",view="agent",group=g["key"],status="空闲")
@@ -255,6 +337,34 @@ class Center(unittest.TestCase):
                          [("临时目录",3,2),("tmp-other",1,3)])
         self.assertEqual(self.g["group_history"](rows[1:3],"project")[0]["days"],2)
 
+    def test_analysis_scope_cache_and_explicit_move(self):
+        paths=[self.claude(i) for i in (1,2,3,4)]
+        self.file(".claude/herdr-quota/sleep-archive.json",body=json.dumps([
+            dict(agent="claude",session=uid(1),at=(self.now-10*DAY)*1000,cwd="/tmp/foo"),
+            dict(agent="claude",session=uid(3),at=(self.now-10*DAY)*1000,pinned=True,cwd="/tmp/foo")]).encode())
+        self.file(".claude/herdr-quota/sleep.json",body=json.dumps([
+            dict(agent="claude",session=uid(4),cwd="/tmp/foo")]).encode())
+        calls=[]
+        self.g.update(job_update=lambda *a,**kw:None,review_extract=lambda p:calls.append(p) or "过程回执",
+                      jev_judge=lambda item:self.fail("unexpected cloud request"))
+        d=self.cached(view="value")
+        self.assertEqual((d["total"],d["eligible"],d["pending"],d["protected"],d["excluded"]),(4,2,2,1,1))
+        run=lambda scope:self.g["run_smart_clean"]("test",[scope],lambda:False)
+        self.assertIn("error",run("0"*64))
+        self.assertEqual(calls,[])
+        self.assertIn("message",run(d["pendingScope"]))
+        self.assertCountEqual(calls,paths[:2])
+        self.assertTrue(all(p.exists() for p in paths))
+        after=self.cached(view="value")
+        self.assertEqual((after["pending"],after["suggested"]),(0,2))
+        run(after["pendingScope"])
+        self.assertEqual(len(calls),2)
+        rows=self.cached(view="value",suggestedOnly=True)["rows"]
+        key=next(r["key"] for r in rows if r["status"]=="历史")
+        self.assertEqual(self.main(["put-advised",key])["done"],1)
+        self.assertFalse(paths[1].exists())
+        self.assertTrue(all(paths[i].exists() for i in (0,2,3)))
+
     def test_group_before_pagination_and_unknown_dates_last(self):
         for i in range(32):self.claude(i+1,body=b"" if i==1 else b"ok")
         self.file(".claude/herdr-quota/sleep-archive.json",body=json.dumps([dict(agent="codex",session="missing",cwd="/tmp/foo")]).encode())
@@ -262,14 +372,14 @@ class Center(unittest.TestCase):
             q=dict(view=view,days=0,source="",only=False,old=False,page=0,term="")
             run=lambda **kw:self.main(["history",json.dumps(dict(q,**kw))])
             d=run()
-            self.assertEqual(sum(g["count"] for g in d["groups"]),1 if view=="value" else 33)
+            self.assertEqual(sum(g["count"] for g in d["groups"]),33)
             for g in d["groups"]:
                 part=run(group=g["key"])
                 self.assertEqual(part["total"],g["count"])
                 self.assertTrue(all(x["group"]==g["key"] for x in part["rows"]))
-                if view=="value":self.assertEqual([r["status"] for r in part["rows"]],["归档"])
+                if view=="value":self.assertTrue(all(r["status"] in ("历史","归档") for r in part["rows"]))
             if view=="value":
-                self.assertEqual(d["statusCounts"],{"归档":1})
+                self.assertEqual(d["statusCounts"],{"归档":1,"历史":32})
             self.assertIsNone(run(view="",page=1)["rows"][-1]["days"])
 
     def test_read_only_across_sources_and_missing_herdr_records(self):
@@ -378,6 +488,40 @@ class Center(unittest.TestCase):
         (self.data/"sleep-archive.json").write_text(json.dumps([dict(agent="claude",session=uid(1))]))
         self.assertEqual(self.main(["put",key])["done"], 0)
         self.assertEqual(orig.read_bytes(),b"changed")
+
+    def test_review_remount_preserves_advice_not_move_permission(self):
+        p=self.claude()
+        self.data.mkdir(parents=True)
+        row=self.cached(view="value",status="待分析",simpleStates=True)["rows"][0]
+        st=p.stat()
+        old=SimpleNamespace(**{k:getattr(st,k) for k in ("st_ino","st_size","st_mtime_ns","st_ctime_ns")},st_dev=st.st_dev+1)
+        self.assertNotEqual(row["key"],self.g["fingerprint"](p,old))
+        self.assertEqual(row["reviewFile"],self.g["review_fingerprint"](p,old))
+        self.g["write_advice"]({row["legacyReviewKey"]:["决策","本机"]})
+        self.assertEqual(self.cached(view="value")["kept"],1)
+        self.g["write_advice"]({row["reviewKey"]:["决策","本机"]})
+        self.assertEqual(self.cached(view="value")["kept"],1)
+        self.assertEqual(self.main(["put",self.g["fingerprint"](p,old)])["done"],0)
+        p.write_bytes(b"updated")
+        self.assertEqual(self.cached(view="value")["kept"],0)
+
+    def test_recycle_remount_accepts_only_unchanged_content(self):
+        orig=self.claude()
+        self.assertEqual(self.main(["put",self.rows()[0]["key"]])["done"],1)
+        key=self.rows("recycle")[0]["key"]
+        meta=self.bin/key/"record.json"
+        z=json.loads(meta.read_text())
+        z["stamp"][0]+=1
+        meta.write_text(json.dumps(z))
+        self.assertEqual(self.rows("recycle")[0]["key"],key)
+        z["stamp"][1]+=1
+        meta.write_text(json.dumps(z))
+        self.assertFalse(self.rows("recycle"))
+        self.assertEqual(self.main(["restore",key])["done"],0)
+        z["stamp"][1]-=1
+        meta.write_text(json.dumps(z))
+        self.assertEqual(self.main(["restore",key])["done"],1)
+        self.assertTrue(orig.exists())
 
     def test_bad_metadata_or_modified_recycle_content_is_never_expired(self):
         self.claude(1)
@@ -685,7 +829,7 @@ class Center(unittest.TestCase):
         for view in ("project","value"):
             groups=self.main(["history",json.dumps(dict(view=view,days=0,source="",only=False,old=False,page=0,term=""))])["groups"]
             if view=="value":
-                self.assertEqual(groups,[])  # 这些 Gemini 历史均未归档。
+                self.assertEqual(sum(g["count"] for g in groups),7)
             else:
                 self.assertEqual(next(g["count"] for g in groups if g["title"]=="未匹配项目"),3)
         db.write_bytes(b"corrupt")
@@ -1013,55 +1157,5 @@ class Center(unittest.TestCase):
         self.assertTrue(job["notified"] and job["acked"])
 
 
-    def test_grok_foreground_resume_overrides_old_provider_and_session(self):
-        old, new = uid(991), uid(992)
-        info = {"state":"live", "foreground":{"name":"grok","pid":12,"argv":["grok","-r",new]},
-                "status":{"app":"grok","state":"idle"},
-                "labels":{"qq.agent":"codex","qq.session":old,"qq.pid":"11"}}
-        self.assertEqual(self.g["terminal_state"](info), (("grok", new), "空闲"))
-        info["status"]["app"]="claude"
-        info["labels"]["revive.session"]=old
-        self.assertEqual(self.g["terminal_state"](info), (("grok", new), "空闲"))
-        info["foreground"]["argv"]=["grok"]
-        self.assertIsNone(self.g["terminal_state"](info))
-
-    def test_grok_prompt_index_exposes_only_read_only_session_metadata(self):
-        workspace = self.home / ".grok/sessions/%2Ftmp%2Fgrok-workspace"
-        workspace.mkdir(parents=True)
-        (workspace / "prompt_history.jsonl").write_text(json.dumps({
-            "session_id": uid(990), "timestamp": "2026-12-15T10:00:00Z", "prompt": "private prompt text"
-        }) + "\n", encoding="utf-8")
-        rows = self.g["grok_cli_sessions"]()
-        self.assertEqual(rows, [(uid(990), "/tmp/grok-workspace", 1797328800.0)])
-        history = [r for r in self.g["history"]() if r.get("source") == "Grok"]
-        self.assertEqual(len(history), 1)
-        self.assertEqual(history[0]["session"], uid(990))
-        self.assertFalse(history[0]["can"])
-        self.assertNotIn("private prompt text", json.dumps(history[0]))
-        self.g["add_status"](history, {})
-        self.assertEqual(history[0]["status"], "历史")
-        self.g["DATA"].mkdir(parents=True, exist_ok=True)
-        (self.g["DATA"] / "sleep.json").write_text(json.dumps([
-            {"agent": "grok", "session": uid(990), "title": "saved", "cwd": "/tmp/grok-workspace"}
-        ]))
-        merged = [r for r in self.g["history"]() if r.get("provider") == "grok" and r.get("session") == uid(990)]
-        self.assertEqual(len(merged), 1)
-        self.assertEqual(merged[0]["state"], "休眠")
-        self.assertEqual(merged[0]["title"], "saved")
-
-
 if __name__ == "__main__":
     unittest.main()
-
-
-class GrokTitleTest(unittest.TestCase):
-    def test_stable_grok_title(self):
-        g = runpy.run_path(str(SCRIPT))["grok_title"]
-        name = "Grok Name and Memory Recall for Chen Ji…"
-        self.assertEqual(g(f"⠧ - List session origins and sqlite tables… - {name} - grok"), name)
-        self.assertEqual(g(f"⚠ Action required - ⠧ - List session origins and sqlite tables… - {name} - grok"), name)
-        self.assertEqual(g(f"{name} - grok"), name)
-        self.assertEqual(g(f"⚠ Action required - {name} - grok"), name)
-        self.assertEqual(g("⚠ Action required - grok"), "")
-        self.assertEqual(g("⠙ - Thinking… - grok"), "")
-        self.assertIsNone(g("Codex 标题"))

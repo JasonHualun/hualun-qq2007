@@ -21,8 +21,7 @@ const PERSONAL_READY = dread("personal.json").then((x) => {
 const NONE = "";
 // 子代理能用的大模型：从 <数据文件夹>/models.json 生成（只列用户实际装了的）。
 // 本地模型（ollama）不能执行 hc send 回报，不列。
-const SPAWNABLE = new Set(["claude", "deepseek", "gemini", "codex", "pi", "codebuddy", "doubao", "grok"]);
-const uuid4 = () => "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => { const r = Math.random()*16|0; return (c === "x" ? r : (r&3|8)).toString(16); });
+const SPAWNABLE = new Set(["claude", "deepseek", "gemini", "codex", "pi", "codebuddy", "doubao"]);
 function modelOptions(cfg) {
   const out = [];
   for (const pv of cfg?.providers ?? []) {
@@ -58,7 +57,7 @@ const ROLE_SPEC = `请帮我新建一个子代理角色。我的想法：
 ---
 name: <名字>
 description: <一句话说明>
-command: claude --model <sonnet|opus|haiku>
+command: <管家当前可用的模型启动命令，先用 herdr-model-switch resolve 确认，不写死已暂停的模型>
 ---
 <正文>
 4. 先把全文给我看，我同意后再保存到 ~/.config/herdr-core/templates/<名字>.md，然后用 hc templates 确认能列出来。`;
@@ -119,46 +118,53 @@ export default class Spawn extends View {
     const task = this.task.value().trim();
     if (!p.parent) { this.error = "先在左边选中一个对话"; return cx.notify(); }
     if (!task) { this.error = "先写上要它做什么"; this.task.focus(); return cx.notify(); }
-    if (checking()) return;
-    const tail = `\n\n（你是 ${p.parent} 派出的子代理。不要再开子代理。做完或卡住时用 hc send ${p.parent} "结果或卡点" 回报；内容长就写进文件，只发路径。）`;
-    let opt = this.models.find((o) => o.key === this.model);
-    const routes = shared("hualun.routes") ?? {};
-    if (this.role && Object.keys(routes).length) { this.error="角色模板可能指定已暂停模型，请直接选模型"; return cx.notify(); }
-    const target = routes[opt?.pv?.id];
-    if (target === "ollama") { this.error="本地模型不能回传子任务结果，请用普通单聊"; return cx.notify(); }
-    if (target) opt = this.models.find((o) => o.pv.id === target && o.sub === o.pv.defaultModel) ?? this.models.find((o) => o.pv.id === target);
-    if (!this.role && !opt) { this.error = "models.json 里没有能开子代理的大模型，先运行安装脚本"; return cx.notify(); }
-    const pid = this.role ? "" : opt.pv.id;
-    const slug = pid && pid !== "claude" ? pid : /^[a-z0-9_-]+$/.test(this.role) ? this.role.slice(0, 24) : "sub";
-    const name = `${slug}-${Math.random().toString(36).slice(2, 6)}`;
-    const base = ["run", "--bg", "--json", "--parent", p.parent, "--name", name];
-    if (p.cwd) base.push("--cwd", p.cwd);
-    // Gemini / Codex：回报要求放最前面，口吻像用户本人，不提子代理/派出。
-    const gHead = `做完以后一定在终端执行 hc send ${p.parent} "你的回答"，把回答发给我，只在屏幕上说我收不到；内容长就写进文件，只发路径。任务：`;
-    let cmd;
-    if (this.role) cmd = [this.role, task + tail];
-    else if (pid === "gemini") {
-      const lv = opt.pv.defaultLevel ?? "";
-      const full = opt.sub ? (lv && !/-(low|medium|high|xhigh)$/.test(opt.sub) ? `${opt.sub}-${lv}` : opt.sub) : "";
-      cmd = ["agy", ...(full ? ["--model", full] : []), "-i", gHead + task];
-    } else if (pid === "codex") {
-      base.push("--keep", "--label", "qq.nick=Codex 子对话", "--");
-      const wanted = opt.pv.defaultLevel;
-      const lv = !opt.levels?.length || opt.levels.includes(wanted) ? wanted
-        : opt.levels.includes(opt.preferred) ? opt.preferred : opt.levels[0];
-      cmd = ["codex", "--no-daemon", ...(opt.sub ? ["--model", opt.sub] : []),
-        ...(lv ? ["-c", `model_reasoning_effort="${lv}"`] : []), task + tail];
-    }
-    else if (pid === "pi") cmd = ["pi", ...(opt.sub ? ["--model", opt.sub] : []), gHead + task];
-    else if (pid === "codebuddy" || pid === "doubao") cmd = [pid, ...(opt.sub ? ["--model", opt.sub] : []), gHead + task];
-    else if (pid === "grok") cmd = ["grok", ...(opt.sub ? ["--model", opt.sub] : []), "--no-auto-update", "--session-id", uuid4(), gHead + task];
-    else cmd = [pid === "deepseek" ? "deepseek-code" : "claude", ...(opt.sub ? ["--model", opt.sub] : []), task + tail];
-    const args = [...base, ...cmd];
+    if (checking() || this.busy) return;
+    const role = this.role, model = this.model;
     this.busy = true;
     this.error = "";
     cx.notify();
     cx.spawn(async (cx) => {
       try {
+        const tail = `\n\n（你是 ${p.parent} 派出的子代理。不要再开子代理。做完或卡住时用 hc send ${p.parent} "结果或卡点" 回报；内容长就写进文件，只发路径。）`;
+        let opt = this.models.find((o) => o.key === model);
+        const r0 = await exec(home()+"/.local/bin/herdr-model-switch", ["status"]).catch(() => null);
+        let state;
+        try { state = JSON.parse(r0?.stdout || "{}"); } catch { state = {}; }
+        const routes = state?.routes;
+        if (r0?.code !== 0 || !routes || typeof routes !== "object" || Array.isArray(routes) || !Array.isArray(state.available))
+          throw Error("无法核实管家模型状态，未派发");
+        if (role && Object.keys(routes).length) throw Error("角色模板可能指定已暂停模型，请直接选模型");
+        const target = routes[opt?.pv?.id];
+        if (target === "ollama") throw Error("本地模型不能回传子任务结果，请用普通单聊");
+        if (target && (!state.available.includes(target) || routes[target])) throw Error("管家接替模型不可用，未派发");
+        if (target) opt = this.models.find((o) => o.pv.id === target && o.sub === o.pv.defaultModel) ?? this.models.find((o) => o.pv.id === target);
+        if (!role && !opt) throw Error("未找到可用的子代理模型，未派发");
+        const pid = role ? "" : opt.pv.id;
+        const slug = pid && pid !== "claude" ? pid : /^[a-z0-9_-]+$/.test(role) ? role.slice(0, 24) : "sub";
+        const name = `${slug}-${Math.random().toString(36).slice(2, 6)}`;
+        const base = ["run", "--bg", "--json", "--parent", p.parent, "--name", name];
+        if (p.cwd) base.push("--cwd", p.cwd);
+        // Gemini / Codex：回报要求放最前面，口吻像用户本人，不提子代理/派出。
+        const gHead = `做完以后一定在终端执行 hc send ${p.parent} "你的回答"，把回答发给我，只在屏幕上说我收不到；内容长就写进文件，只发路径。任务：`;
+        let cmd;
+        if (role) cmd = [role, task + tail];
+        else if (pid === "gemini") {
+          const lv = opt.pv.defaultLevel ?? "";
+          const full = opt.sub ? (lv && !/-(low|medium|high|xhigh)$/.test(opt.sub) ? `${opt.sub}-${lv}` : opt.sub) : "";
+          cmd = ["agy", ...(full ? ["--model", full] : []), "-i", gHead + task];
+        } else if (pid === "codex") {
+          base.push("--keep", "--label", "qq.nick=Codex 子对话", "--");
+          const wanted = opt.pv.defaultLevel;
+          const lv = !opt.levels?.length || opt.levels.includes(wanted) ? wanted
+            : opt.levels.includes(opt.preferred) ? opt.preferred : opt.levels[0];
+          cmd = ["codex", "--no-daemon", "-c", "notice.hide_rate_limit_model_nudge=true", ...(opt.sub ? ["--model", opt.sub] : []),
+            ...(lv ? ["-c", `model_reasoning_effort="${lv}"`] : []), task + tail];
+        }
+        else if (pid === "pi") cmd = ["pi", ...(opt.sub ? ["--model", opt.sub] : []), gHead + task];
+        else if (pid === "codebuddy" || pid === "doubao") cmd = [pid, ...(opt.sub ? ["--model", opt.sub] : []), gHead + task];
+        else if (pid === "claude" || pid === "deepseek") cmd = [pid === "deepseek" ? "deepseek-code" : "claude", ...(opt.sub ? ["--model", opt.sub] : []), task + tail];
+        else throw Error("不支持这个模型，未派发");
+        const args = [...base, ...cmd];
         const r = await exec("hc", args, { timeout: 90000 });
         let out = {};
         try { out = JSON.parse(r.stdout || "{}"); } catch {}
@@ -167,7 +173,7 @@ export default class Spawn extends View {
         if (out.first_message && out.first_message.sent === false) {
           notify({ title: "子代理已开，但任务没发出去", body: `去终端（${out.address}）里看看，必要时手动把任务贴进去`, level: "warning" });
         } else {
-          notify({ title: "子代理已开", body: `${this.role || opt?.label || ""} · ${out.address}` });
+          notify({ title: "子代理已开", body: `${role || opt?.label || ""} · ${out.address}` });
         }
         this.close();
       } catch (e) {

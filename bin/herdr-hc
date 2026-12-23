@@ -1,0 +1,11 @@
+#!/bin/bash
+# Optional compatibility entry for the stock hc -> herdr-core symlink.
+# Non-launch operations must remain available even with broken manager state.
+set -eu
+case "${1-}" in
+  run) shift ;;
+  --json) if [[ ${2-} == run ]]; then shift 2; set -- --json "$@"
+          else exec -a hc "$HOME/.local/bin/herdr-core" "$@"; fi ;;
+  *) exec -a hc "$HOME/.local/bin/herdr-core" "$@" ;;
+esac
+exec "$HOME/.local/bin/herdr-model-switch" guard-run "$@"

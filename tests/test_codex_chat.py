@@ -18,6 +18,33 @@ question = dict(type='function_call',name='request_user_input_async',call_id='q1
     arguments=json.dumps(dict(questions=[dict(title='Pick', options=['A','B'])])))
 
 class CodexChat(unittest.TestCase):
+    def test_model_question_uses_last_valid_setting(self):
+        rows = [
+            dict(type='token_usage_record',payload={'model':'gpt-6.3-astra'}),
+            dict(type='event_msg',payload={'type':'thread_settings_applied','thread_settings':{'model':'gpt-6-luna'}}),
+            dict(type='response_item',payload={'model':'untrusted'})]
+        raw = '\n'.join(map(json.dumps,rows))+'\n{'
+        with patch.object(talk,'_codex_read',return_value=raw) as reader:
+            self.assertEqual(talk.codex_model_info('mock',False),{})
+            reader.assert_not_called()
+            self.assertEqual(talk.codex_model_info('mock',True),{'model':'gpt-6-luna'})
+        q='你是什么模型'
+        suffix='\n\n<herdr_model source="session" id="gpt-6-luna">会话型号</herdr_model>'
+        self.assertEqual(talk.clean_codex_user(q+suffix),talk.clean_codex_user(q))
+
+    def test_model_follows_session_not_message_text(self):
+        rows = []
+        def step(kind, payload):
+            rows.append(json.dumps(dict(type=kind, payload=payload)))
+            with patch.object(talk, '_codex_read', return_value='\n'.join(rows)):
+                return talk.run_codex(0, '', exact_file=__file__)['model']
+        self.assertIsNone(step('response_item', msg('final_answer', 'gpt-6-luna')))
+        self.assertEqual(step('turn_context', {'model':'gpt-6.3-astra'}), 'gpt-6.3-astra')
+        self.assertEqual(step('event_msg', {'type':'thread_settings_applied',
+            'thread_settings':{'model':'gpt-6-luna'}}), 'gpt-6-luna')
+        self.assertEqual(step('token_usage_record', {'model':'gpt-6.3-astra'}), 'gpt-6.3-astra')
+        self.assertEqual(step('event_msg', {'type':'token_count'}), 'gpt-6.3-astra')
+
     def test_memory_footer_only_in_assistant_display(self):
         footer = ('<oai-mem-citation>\n<citation_entries>\nnotes/test.md:1-1|note=[test]\n'
                   '</citation_entries>\n<rollout_ids>\n</rollout_ids>\n</oai-mem-citation>')
@@ -87,6 +114,17 @@ class CodexChat(unittest.TestCase):
         self.assertEqual(result["question"]["id"],"q2")
         self.assertIsNone(read(user,question,q2,user)["question"])
 
+    def test_structured_reply_only_closes_its_question(self):
+        def reply(call):
+            rows = [{"questionItemId":json.dumps(["request_user_input_async",call,0]),"answer":"A"}]
+            text = "<send_user_message_question_reply>"+json.dumps(rows)+"</send_user_message_question_reply>"
+            return dict(user,content=[dict(type="input_text",text=text)])
+        self.assertEqual(read(user,question,reply("other"))["question"]["id"],"q1")
+        result = read(user,question,reply("q1"),dict(type="task_complete"))
+        self.assertIsNone(result["question"])
+        self.assertEqual(result["resolvedQuestion"],"q1")
+        self.assertEqual(read(user,question,reply("q1"),dict(question,call_id="q2"))["question"]["id"],"q2")
+
     def test_grouped_questions(self):
         items = [dict(title=t, options=["甲", "乙"]) for t in ["仓库", "会话", "盘点"]]
         event = dict(question, arguments=json.dumps(dict(questions=items)))
@@ -98,6 +136,12 @@ class CodexChat(unittest.TestCase):
             self.assertIsNone(read(user, event, end)["question"])
         items[1]["options"] = []
         self.assertIsNone(talk.codex_question(dict(question, arguments=json.dumps(dict(questions=items)))))
+
+    def test_guessed_history_does_not_create_card(self):
+        raw = "\n".join(json.dumps(dict(type="response_item",payload=x)) for x in [user,question])
+        with patch.object(talk,"codex_open_records",return_value=[]), patch.object(talk,"codex_file_of",return_value="guess"), patch.object(talk,"_codex_read",return_value=raw):
+            self.assertIsNone(talk.run_codex(1,"/tmp",card_only=True)["question"])
+            self.assertEqual(talk.run_codex(1,"/tmp",card_only=True,exact_file="guess")["question"]["id"],"q1")
 
     def test_question_file_ownership(self):
         meta = {"main":{"id":"m"}, "kid":{"source":{"subagent":{}}},

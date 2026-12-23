@@ -15,10 +15,6 @@
 
 许可不授予任何 QQ、Tencent 及相关名称、商标、标识、角色形象、界面外观的权利。
 
-## Grok 侧栏识别图标
-
-`mods/hualun-agents/icons/grok.png` 是维护者提供的 Grok 品牌识别图。原始来源和授权范围未注明；仅用于标识 Grok 对话，不属于本项目原创或本项目许可证授权内容。商标及图形权利归各自权利人。
-
 ## 汉化界面插件：仍按 Apache-2.0
 
 `mods/` 下的 `zh-changes`、`zh-files`、`zh-machine-add`、`zh-new-menu`、`zh-pane`、`zh-tabs`、`zh-workspace-chrome`、`zh-workspace-status` 和 `toast-edited`，是在 Herdr（herdr.dev）0.1.18 自带的同名插件（去掉 `zh-` / `-edited`）基础上修改的：界面文字翻成中文，`zh-pane` 加了 QQ 皮肤的标题栏，`toast-edited` 屏蔽了英文的自动通知。

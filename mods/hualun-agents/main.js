@@ -5295,8 +5295,8 @@ export default class Agents extends View {
         run(pub ? "layout.show" : "layout.hide", { id: "decide" });
       }
     }
-    // 置顶的对话跨项目常驻：切到哪个项目都留在最上面。
-    if (this.filter && !collapsed) list = list.filter((a) => a.pinned || a.space === this.filter);
+    // 点「全部」显示所有项目的置顶；选了具体项目时，置顶和普通会话都只显示当前项目。
+    if (this.filter && !collapsed) list = list.filter((a) => a.space === this.filter);
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const byPriority = sort.id === "priority";

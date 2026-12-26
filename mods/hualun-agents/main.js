@@ -56,7 +56,7 @@ const hlSoft = () => ((shared("hualun.qqPalette") ?? {}).dark ? "#3b3522" : "#ff
 const DEFAULT_MODELS_CFG = {
   defaultProvider: "claude",
   providers: [
-    { id: "claude", label: "Claude", defaultModel: "opus", defaultLevel: "medium", models: [{ id: "opus", label: "Opus 5.5" }, { id: "sonnet", label: "Sonnet" }, { id: "haiku", label: "Haiku" }], levels: ["low", "medium", "high"] },
+    { id: "claude", label: "Claude", defaultModel: "opus", defaultLevel: "medium", models: [{ id: "opus", label: "Opus 5.6" }, { id: "sonnet", label: "Sonnet 5.6" }, { id: "haiku", label: "Haiku 5.5", levels: ["low", "medium", "high"] }, { id: "claude-opus-5-5", label: "Opus 5.5", levels: ["low", "medium", "high"] }], levels: ["low", "medium", "high", "xhigh", "max"] },
     { id: "gemini", label: "Gemini", defaultModel: "gemini-4-neon", defaultLevel: "medium", models: [{ id: "gemini-4-neon", label: "4 Neon" }, { id: "gemini-4-carbon", label: "4 Carbon" }, { id: "gemini-helium", label: "Helium", levels: ["low", "medium", "high", "xhigh"] }, { id: "gemini-4-hydrogen", label: "4 Hydrogen", levels: ["low", "medium", "high", "xhigh"] }, { id: "gemini-3.8-flash", label: "3.8 Flash" }], levels: ["low", "medium", "high"] },
     { id: "codex", label: "Codex", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
     { id: "pi", label: "Pi", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
@@ -66,7 +66,7 @@ const DEFAULT_MODELS_CFG = {
     { id: "ollama", label: "本地模型", defaultModel: "", defaultLevel: "", models: [], levels: [] },
   ],
 };
-const LEVEL_LABELS = { low: "低", medium: "中", high: "高", xhigh: "超高" };
+const LEVEL_LABELS = { low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高" };
 
 // Bot 记忆本（参考 Orca 的 MEMORY.md）：每个 Bot 一个文件夹，开场白里告诉它自己读、自己记。
 // QQ 群「只能看」成员：整类禁掉写文件、改文件，跑命令先过门卫 herdr-readonly-guard（只放行 hc 传话命令）。
@@ -1123,7 +1123,7 @@ export default class Agents extends View {
     this.showNew = false;
     this.modelsCfg = DEFAULT_MODELS_CFG;
     this.newWith = localStorage.getItem("newWith") || "";
-    // 若旧版本缓存了 sonnet，自动迁移到新的默认（Claude Opus 5.5 中 / Gemini 4 Neon 中）
+    // 若旧版本缓存了 sonnet，自动迁移到新的默认（Claude Opus 5.6 中 / Gemini 4 Neon 中）
     if (localStorage.getItem("newModelVer") !== "2") {
       try {
         if (localStorage.getItem("newModel") === "sonnet") localStorage.removeItem("newModel");

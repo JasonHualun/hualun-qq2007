@@ -26,7 +26,7 @@ const DEFAULT_GROUPS = ["葬爱·ゞAI家族灬"];
 const DEFAULT_MODELS_CFG = {
   defaultProvider: "claude",
   providers: [
-    { id: "claude", label: "Claude", defaultModel: "opus", defaultLevel: "medium", models: [{ id: "opus", label: "Opus 5.5" }, { id: "sonnet", label: "Sonnet" }, { id: "haiku", label: "Haiku" }], levels: ["low", "medium", "high"] },
+    { id: "claude", label: "Claude", defaultModel: "opus", defaultLevel: "medium", models: [{ id: "opus", label: "Opus 5.6" }, { id: "sonnet", label: "Sonnet 5.6" }, { id: "haiku", label: "Haiku 5.5", levels: ["low", "medium", "high"] }, { id: "claude-opus-5-5", label: "Opus 5.5", levels: ["low", "medium", "high"] }], levels: ["low", "medium", "high", "xhigh", "max"] },
     { id: "gemini", label: "Gemini", defaultModel: "gemini-4-neon", defaultLevel: "medium", models: [{ id: "gemini-4-neon", label: "4 Neon" }, { id: "gemini-4-carbon", label: "4 Carbon" }, { id: "gemini-helium", label: "Helium", levels: ["low", "medium", "high", "xhigh"] }, { id: "gemini-4-hydrogen", label: "4 Hydrogen", levels: ["low", "medium", "high", "xhigh"] }, { id: "gemini-3.8-flash", label: "3.8 Flash" }], levels: ["low", "medium", "high"] },
     { id: "codex", label: "Codex", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
     { id: "pi", label: "Pi", defaultModel: "", defaultLevel: "medium", models: [{ id: "", label: "默认" }], levels: ["low", "medium", "high"] },
@@ -36,7 +36,7 @@ const DEFAULT_MODELS_CFG = {
     { id: "ollama", label: "本地模型", defaultModel: "", defaultLevel: "", models: [], levels: [] },
   ],
 };
-const LEVEL_LABELS = { low: "低", medium: "中", high: "高", xhigh: "超高" };
+const LEVEL_LABELS = { low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高" };
 const NON_MAIN = [
   (s) => `葬爱·ゞ${s}灬`,
   (s) => `冷少·ヤ${s}丶`,

@@ -66,6 +66,9 @@ function openChat(addr, name = "") {
   run("layout.select", { stack: "main-stack", child: "chat" });
 }
 
+// 大哥正在看发起拍板的那个对话时（终端聚焦或聊天窗正打开它），说明就在眼前，卡片不再自动展开重复显示。
+const viewingSource = (addr) => Boolean(addr) && (focused()?.terminal === addr || shared("hualun.chatTarget")?.addr === addr);
+
 export default class Decide extends View {
   init(_p, cx) {
     this.ctxKey = "";
@@ -106,7 +109,7 @@ export default class Decide extends View {
       this.ctxLoading = false;
       return;
     }
-    const isOther = focused()?.terminal !== c.addr;
+    const isOther = !viewingSource(c.addr);
     // 同一道题屏幕指纹变了不算换题：不重拉说明、不改展开状态，免得卡片跳动。
     const key = `${c.addr}\0${sameQuestionKey(c) || c.token || c.summary || ""}`;
     if (key === this.ctxKey) {
@@ -161,7 +164,7 @@ export default class Decide extends View {
         }
         if (txt) {
           this.ctxText = txt.slice(0, 3500);
-          if (!this.ctxManual) this.ctxOpen = focused()?.terminal !== addr;
+          if (!this.ctxManual) this.ctxOpen = !viewingSource(addr);
         }
       } catch {}
       finally {
@@ -309,13 +312,13 @@ export default class Decide extends View {
     if (c.multi) est.push(124);
     let rows = 1, line = 0;
     for (const w of est) { if (line && line + 6 + w > availW) { rows++; line = w; } else line += (line ? 6 : 0) + w; }
-    if (c.explanation && this.explanation !== c.explanation) {
+    if (c.explanation && this.explanation !== c.explanation && !viewingSource(c.addr)) {
       this.ctxOpen = true;
       this.ctxManual = true;
     }
     this.explanation = c.explanation;
     const context = c.explanation || this.ctxText;
-    const showCtx = Boolean(context && (this.ctxOpen || (c.explanation && !this.ctxManual)));
+    const showCtx = Boolean(context && (this.ctxOpen || (c.explanation && !this.ctxManual && !viewingSource(c.addr))));
     const ctxH = showCtx ? Math.min(200, Math.max(88, Math.ceil(context.length / 44) * 20 + 22)) : 0;
     const headH = this.headH > 0 ? this.headH : 34;
     const btnsH = this.btnsH > 0 ? this.btnsH : (rows * 26 + Math.max(0, rows - 1) * 6);

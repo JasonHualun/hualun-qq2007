@@ -26,12 +26,17 @@ function fixture(win=false) {
   return {g,meta,store,reads,lookup,load:()=>load.call({reqId:1},g)};
 }
 
-test("标签指向缺失文件才用前台 PID 和目录回退，已有空记录不换会话",async()=>{
+test("当前进程登记优先于仍有记录的旧标签，缺少登记时保留恢复入口",async()=>{
+  const {g,load,reads,store}=fixture();
+  g.labels["revive.session"]="existing";
+  await load();assert.deepEqual(reads,[sid]);
+  delete store[".claude"];reads.length=0;
+  await load();assert.deepEqual(reads,["existing"]);
+});
+
+test("新会话没有标签时按当前进程读取",async()=>{
   const {g,load,reads}=fixture();
-  await load();assert.deepEqual(reads,["old",sid]);
-  g.labels["revive.session"]="empty";reads.length=0;
-  await load();assert.deepEqual(reads,["empty"]);
-  delete g.labels["revive.session"];reads.length=0;
+  delete g.labels["revive.session"];
   await load();assert.deepEqual(reads,[sid]);
 });
 

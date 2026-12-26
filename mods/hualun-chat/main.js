@@ -802,6 +802,8 @@ export default class Chat extends View {
         const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
         // 复活出来的对话：会话号写在启动命令里，或侧栏（hualun-agents）贴在终端标签 qq.session 上；交给 talk.py 认准是哪份记录
         const sessArgs = (kind) => [JSON.stringify([g.foreground?.argv ?? [], g.argv ?? []]),
+          kind === "codex" ? (codexSessionOf(g) || "") :
+          kind === "agy" && (!g.foreground?.pid || String(g.labels?.["qq.pid"]) !== String(g.foreground.pid)) ? "" :
           g.labels?.["qq.agent"] === kind ? String(g.labels?.["qq.session"] ?? "") : ""];
         let r;
         if (isHarness) {
@@ -834,7 +836,8 @@ export default class Chat extends View {
           r = await readTranscript(script, "doubao", pid, cwd, cms, ...sessArgs("doubao"));
         } else {
           const label = g.labels?.["revive.session"];
-          const sid = label || await claudeSessionForPid(g);
+          // 复用终端时旧标签可能仍指向有效文件，优先使用当前进程的登记。
+          const sid = await claudeSessionForPid(g) || label;
           contextSession = sid;
           if (myReq !== this.reqId) return;
           if (!sid && !isWin() && (isOllamaOf(app, g) || (g.status?.app && !asleepOf(g)))) {
@@ -851,12 +854,6 @@ export default class Chat extends View {
           if (!sid) { this.setTaskPanel(addr, null); this.agentLabel = nextLabel; this.title = nextTitle; this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "还没有可读取的会话记录。点「聊天记录 / 终端」看看 Claude 是否在等你登录或确认信任目录。"; this.publishFiles(addr, []); return; }
           const readClaude = (id) => readTranscript(script, "claude", id);
           r = await readClaude(sid);
-          // talk.py 只有找不到文件时才返回空 stamp。已有的空会话也有时间戳，不串到别的记录。
-          if (label && r.code === 0 && JSON.parse(r.stdout || "{}").stamp === "") {
-            const live = await claudeSessionForPid(g);
-            if (myReq !== this.reqId) return;
-            if (live && live !== label) { contextSession = live; r = await readClaude(live); }
-          }
           // 复制老记录开的对话（--resume 老会话 --fork-session）：发第一句之前新记录文件还没写出来，先显示老的那份
           const argv = g.argv ?? [];
           const ri = argv.indexOf("--resume");
@@ -1004,13 +1001,13 @@ export default class Chat extends View {
               blocked: st === "blocked",
               isAgy,
               isCodex,
-              codexHint: isCodex && g.labels?.["qq.agent"] === "codex" ? g.labels["qq.session"] : "",
+              codexHint: isCodex ? (codexSessionOf(g) || "") : "",
               isPi,
               isCodebuddy,
               isDoubao, isHarness,
               doubaoHint: isDoubao && g.labels?.["qq.agent"] === "doubao" ? g.labels["qq.session"] : "",
               harnessHint: isHarness && g.labels?.["qq.agent"] === "ollama" ? g.labels["qq.session"] : "",
-              sid: g.labels?.["revive.session"] || "",
+              sid: await claudeSessionForPid(g) || g.labels?.["revive.session"] || "",
               // 不传整条人设命令（可能很长）；只把 Pi / CodeBuddy 的会话定位参数交给读取器。
               piArgs: isPi ? [g.foreground?.argv, g.argv].map((argv) => {
                 const a = argv || [];

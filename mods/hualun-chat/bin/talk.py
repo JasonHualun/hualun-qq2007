@@ -360,92 +360,39 @@ def run_claude(sid, full=False):
 def agy_db_path():
     return os.path.expanduser("~/.gemini/antigravity-cli/conversation_summaries.db")
 
-def find_agy_cid(pid, cwd, created_ms=0, guess=True):
-    cands = []
-    lsof_ok = False
-    # 1. 用 lsof 收集该 agy 进程打开的所有 conversations/<uuid> 或 brain/<uuid>（可能同时包含子代理！）
-    if pid and str(pid).isdigit():
+def agy_open_ids(pid):
+    ids = set()
+    for path in _open_files(pid, "/antigravity-cli/"):
+        match = re.search(r"/antigravity-cli/(?:conversations|brain)/([0-9a-fA-F-]+)(?:[./]|$)", path)
+        if match and UUID_RE.fullmatch(match[1]):
+            ids.add(match[1])
+    return ids
+
+def find_agy_cid(pid, sid="", *, opened=None):
+    # 只核对当前进程和明确绑定的会话。即使只有一份记录，也可能是子任务。
+    if opened is None:
+        opened = agy_open_ids(pid)
+    candidates = opened or ({sid} if UUID_RE.fullmatch(sid or "") else set())
+    if not candidates:
+        return ""
+    try:
+        con = sqlite3.connect(f"file:{agy_db_path()}?mode=ro", uri=True, timeout=2)
         try:
-            out = subprocess.check_output(["lsof", "-Fn", "-p", str(pid)], stderr=subprocess.DEVNULL, text=True, timeout=3)
-            lsof_ok = True
-            seen = set()
-            for line in out.splitlines():
-                if not line.startswith("n"):
-                    continue
-                p = line[1:]
-                if "/antigravity-cli/conversations/" in p or "/antigravity-cli/brain/" in p:
-                    m = UUID_RE.search(p)
-                    if m and m.group(0) not in seen:
-                        seen.add(m.group(0))
-                        cands.append(m.group(0))
-        except Exception:
-            pass
-
-    db = agy_db_path()
-    # 过滤掉子代理（parent_conversation_id 非空），只选真正的主对话（优先最新修改且有 transcript 的）
-    if cands:
-        if len(cands) == 1:
-            return cands[0]
-        if os.path.exists(db):
-            try:
-                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
-                placeholders = ",".join("?" for _ in cands)
-                rows = con.execute(
-                    f"SELECT conversation_id, parent_conversation_id, last_modified_time FROM conversation_summaries WHERE conversation_id IN ({placeholders})",
-                    cands,
-                ).fetchall()
-                con.close()
-                roots = [r for r in rows if not (r[1] or "").strip()]
-                if roots:
-                    roots.sort(key=lambda r: r[2] or "", reverse=True)
-                    return roots[0][0]
-            except Exception:
-                pass
-        # 若查库失败，选 transcript.jsonl 中包含 USER_INPUT 的第一个候选
-        for cid in cands:
-            f = os.path.expanduser(f"~/.gemini/antigravity-cli/brain/{cid}/.system_generated/logs/transcript.jsonl")
-            if os.path.exists(f):
-                try:
-                    with open(f, encoding="utf-8", errors="ignore") as fh:
-                        if '"USER_INPUT"' in fh.read(65536):
-                            return cid
-                except Exception:
-                    pass
-        return cands[0]
-
-    # lsof 成功执行但该进程未打开任何会话文件 → 说明是刚拉起、还没发过消息的新对话，直接返回 None，绝不按 cwd 串台读同目录其他活跃对话。
-    # 已经知道会话号（侧栏贴的标签 / 启动参数）的也不猜：同一文件夹开着好几个 Gemini 时，按文件夹猜会读到别人的对话，一会儿串一会儿又好
-    if lsof_ok or not guess:
-        return None
-
-    # 2. 兜底：按 cwd 在 conversation_summaries.db 里找最近活跃的非子代理主对话
-    # 若提供了终端创建时间 created_ms，则只认创建时间之后（允许 5 秒误差）才活跃过的对话，避免新建对话未发言前串台读到旧对话。
-    if cwd and os.path.exists(db):
-        try:
-            norm = os.path.normpath(cwd)
-            min_ts = (int(created_ms) / 1000.0 - 5.0) if int(created_ms or 0) > 0 else 0.0
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+            marks = ",".join("?" for _ in candidates)
             rows = con.execute(
-                "SELECT conversation_id, workspace_uris, last_modified_time, parent_conversation_id FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 50"
+                f"SELECT conversation_id, parent_conversation_id FROM conversation_summaries WHERE conversation_id IN ({marks})",
+                tuple(candidates),
             ).fetchall()
+        finally:
             con.close()
-            for cid, uris_raw, lm, parent_id in rows:
-                if (parent_id or "").strip():
-                    continue
-                if min_ts > 0:
-                    lm_ts = to_ts(lm)
-                    if lm_ts <= 0 or lm_ts < min_ts:
-                        continue
-                try:
-                    uris = json.loads(uris_raw) if uris_raw else []
-                except Exception:
-                    uris = []
-                for u in uris:
-                    if isinstance(u, str) and u.startswith("file://") and os.path.normpath(unquote(u[7:])) == norm:
-                        return cid
-        except Exception:
-            pass
-    return None
+    except sqlite3.Error:
+        return ""
+    roots = {cid for cid, parent in rows if not (parent or "").strip()}
+    if sid in roots:
+        return sid
+    if len(rows) == len(candidates) and len(roots) == 1:
+        return next(iter(roots))
+    return ""
 
 def get_agy_title(cid):
     db = agy_db_path()
@@ -569,7 +516,7 @@ def _agy_prompt_fallback(tcs, artifacts):
 
 def run_agy(pid, cwd, created_ms=0, title_only=False, sid="", full=False):
     # 进程开着的会话优先（agy 里 /new 换了对话也跟得上），找不到再用启动参数 / 侧栏记下的会话号
-    cid = find_agy_cid(pid, cwd, created_ms, guess=not sid) or sid
+    cid = find_agy_cid(pid, sid)
     if not cid:
         return {"stamp": "", "cid": "", "title": "", "msgs": []}
     title = get_agy_title(cid)
@@ -688,7 +635,6 @@ def run_agy(pid, cwd, created_ms=0, title_only=False, sid="", full=False):
 # Codex 的会话记录在 ~/.codex/sessions/YYYY/MM/DD/rollout-<本地时间>-<id>.jsonl[.zst]。
 # 新版本默认 zstd 压缩；解压优先用系统 zstd 命令，其次 Python 3.14+ 的 compression.zstd，
 # 再其次 pip 的 zstandard。都没有就返回空（界面提示看终端），不影响别的功能。
-CODEX_NAME_RE = re.compile(r"rollout-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})")
 CODEX_INJECT_PREFIXES = (
     "# AGENTS.md instructions", "# Files mentioned by the user:", "<user_instructions",
     "<environment_context", "<external_codex", "<turn_aborted", "<INSTRUCTIONS>",
@@ -759,39 +705,6 @@ def _codex_meta(path):
     except Exception:
         pass
     return {}
-
-def find_codex_file(cwd, created_ms=0):
-    """按「开终端的时间 + 工作目录」找这次对话对应的会话文件。"""
-    root = codex_sessions_root()
-    if not os.path.isdir(root):
-        return ""
-    start = (created_ms or 0) / 1000.0
-    cands = []
-    for p in glob.glob(os.path.join(root, "*", "*", "*", "rollout-*.jsonl*")):
-        m = CODEX_NAME_RE.search(os.path.basename(p))
-        if not m:
-            continue
-        try:
-            # 文件名里是本地时间（不带时区），直接按本地时区换算
-            t = datetime(*[int(x) for x in m.groups()]).timestamp()
-        except Exception:
-            continue
-        if start and t < start - 120:
-            continue
-        cands.append((t, p))
-    if not cands:
-        return ""
-    cands.sort()
-    if not start:
-        return next((p for _, p in reversed(cands[-8:]) if not _codex_side(_codex_meta(p))), "")
-    want = os.path.normpath(cwd or "")
-    for _t, p in cands[:8]:
-        meta = _codex_meta(p)
-        got = os.path.normpath(str(meta.get("cwd") or ""))
-        if want and got == want and not _codex_side(meta):
-            return p
-    # 工作目录都对不上：多半是它自己的记录还没写出来，宁可先空着，也别显示成别的 Codex 对话的
-    return ""
 
 def clean_codex_user(q):
     """Codex 会把 AGENTS.md 和一堆内部 XML 当 user 消息记下来，这些不显示。"""
@@ -2052,17 +1965,19 @@ def codex_file_by_id(sid):
     if not UUID_RE.fullmatch(sid or ""):
         return ""
     fs = glob.glob(os.path.join(codex_sessions_root(), "*", "*", "*", f"rollout-*{sid}.jsonl*"))
-    return max(fs, key=os.path.getmtime) if fs else ""
+    fs = [p for p in fs if p.endswith((f"-{sid}.jsonl", f"-{sid}.jsonl.zst"))]
+    if len(fs) != 1:
+        return ""
+    meta = _codex_meta(fs[0])
+    return fs[0] if meta.get("id") == sid and not _codex_side(meta) and not _codex_subagent(meta) else ""
 
 def codex_file_of(pid, cwd, created_ms=0, sid="", records=None):
-    # 显示记录优先看进程打开的文件，闲置时再看会话号。目录和时间推测不能用于发送核验。
+    # 新窗口首发前没有记录。同目录同一时刻可能有别的主会话和子任务。
     files = codex_primary_files(pid, records)
-    if files:
+    if len(files) == 1:
         return files[0]
     saved = codex_file_by_id(sid)
-    if saved and not _codex_side(_codex_meta(saved)):
-        return saved
-    return find_codex_file(cwd, pid_start_ms(pid) or created_ms)
+    return saved if not files or saved in files else ""
 
 def pi_file_by_id(sid):
     if not UUID_RE.fullmatch(sid or ""):
@@ -2114,7 +2029,7 @@ def session_of(kind, pid, cwd, created_ms=0, argv=None, hint=""):
     # 侧栏贴的标签比开终端时的命令新（原地复活、对话里换过会话），先认标签
     sid = hint or argv_session(kind, argv or [])
     if kind == "agy":
-        return find_agy_cid(pid, cwd, created_ms, guess=not sid) or sid
+        return find_agy_cid(pid, sid)
     if kind == "codex":
         f = codex_file_of(pid, cwd, created_ms, sid)
         if not f:
@@ -2180,10 +2095,21 @@ def sessions_batch(items):
         argv_sid = argv_session(kind, it.get("argv") or [])
         sid = ""
         if kind == "agy":
-            sid = find_agy_cid(pid, cwd, cms, guess=not hint) or ""
+            if str(it.get("hintPid") or "") != pid:
+                hint = ""
+            opened = agy_open_ids(pid)
+            sid = find_agy_cid(pid, hint or argv_sid, opened=opened)
+            if sid:
+                known[it.get("addr")] = (sid, 3 if opened else 2 if sid == argv_sid else 1)
+            continue
         elif kind == "codex":
+            if it.get("hintPid") and str(it["hintPid"]) != pid:
+                hint = ""
             fs = codex_primary_files(pid)
-            sid = _file_sid(fs[0]) if fs else ""
+            if len(fs) == 1:
+                sid = _file_sid(fs[0])
+            elif len(fs) > 1 and codex_file_by_id(hint or argv_sid) not in fs:
+                continue
         elif kind == "codebuddy":
             fs = [p for p in _open_files(pid, "/.codebuddy/projects/") if p.endswith(".jsonl")]
             sid = _file_sid(fs[0]) if fs else ""
@@ -2216,12 +2142,13 @@ def sessions_batch(items):
             out[addr] = known[addr]
             continue
         kind, pid, cwd = it.get("kind"), str(it.get("pid") or ""), str(it.get("cwd") or "")
+        if kind in ("agy", "codex"):
+            out[addr] = ""
+            continue
         start = pid_start_ms(pid) or int(it.get("cms") or 0)
         f = ""
         if kind == "pi":
             f = find_pi_file(cwd, start, exclude=taken)
-        elif kind == "codex":
-            f = find_codex_file(cwd, start)
         elif kind == "codebuddy":
             f = find_codebuddy_file(cwd, start, exclude=taken)
         elif kind == "doubao":

@@ -284,8 +284,7 @@ class IdleCodexTarget(unittest.TestCase):
         folder.mkdir(parents=True)
         self.path = folder/f"rollout-2026-12-15T12-00-00-{self.sid}.jsonl"
         for target in (patch.object(talk,"codex_sessions_root",return_value=str(self.root)),
-                       patch.object(talk,"_codex_read",side_effect=AssertionError("不能读取会话正文")),
-                       patch.object(talk,"find_codex_file",side_effect=AssertionError("不能猜目录或时间"))):
+                       patch.object(talk,"_codex_read",side_effect=AssertionError("不能读取会话正文"))):
             target.start()
             self.addCleanup(target.stop)
 
@@ -297,6 +296,19 @@ class IdleCodexTarget(unittest.TestCase):
         files = "p42\nn/tmp/other\n"+"".join(f"n{p}\n" for p in opened)
         with patch.object(talk.subprocess, "check_output", return_value=files):
             return talk.codex_target("42",False,self.sid if sid is None else sid,pid)
+
+    def test_new_window_never_borrows_project_history(self):
+        item = dict(addr="new",kind="codex",pid="42",cwd="/project",hintPid="42")
+        with patch.object(talk,"codex_open_records",return_value=[]):
+            self.write(cwd="/project")
+            self.assertEqual(talk.run_codex("42","/project")["msgs"], [])
+            self.assertEqual(talk.sessions_batch([item]), {"new":""})
+            item["hint"] = self.sid
+            self.assertEqual(talk.sessions_batch([item]), {"new":self.sid})
+            self.assertEqual(talk.sessions_batch([dict(item,hintPid="41")]), {"new":""})
+            self.write(cwd="/project",thread_source="subagent")
+            self.assertEqual(talk.run_codex("42","/project",sid=self.sid)["msgs"], [])
+            self.assertEqual(talk.sessions_batch([item]), {"new":""})
 
     def test_idle_unique_main_and_fresh_untagged(self):
         self.write()

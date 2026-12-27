@@ -980,9 +980,52 @@ def codex_model_info(path, enabled):
     return {}
 
 
-def run_codex(pid, cwd, created_ms=0, sid="", *, exact_file=None, card_only=False, full=False):
+def codex_server_transcript(pid, cwd, created_ms, argv):
+    """app-server 持有记录时，只为显示匹配前台 TUI 的首发任务，不登记会话或授权发送。"""
+    from pathlib import Path
+    if not cwd or not created_ms or not argv:
+        return ""
+    args = _cli_args("codex", argv[0] if isinstance(argv[0], list) else argv)
+    # 只认有明确单条启动提问的命令，不能把选项值、resume 或 fork 当提问。
+    while len(args) >= 2 and args[0] in ("-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval",
+                                        "-C", "--cd", "-c", "--config", "-p", "--profile"):
+        args = args[2:]
+    if len(args) != 1 or not args[0] or args[0].startswith("-") or args[0] in ("resume", "fork", "exec", "review"):
+        return ""
+    root = Path(codex_sessions_root()).parent
+    logs = {Path(p) for p in _open_files(pid, "/.codex/log/tui/")
+            if Path(p).parent == root/"log/tui" and p.endswith(".log")}
+    if len(logs) != 1:
+        return ""
+    try:
+        # 信任目录可能耗时，线程创建和首帧调度先后不定，不能用终端创建时刻猜最近记录。
+        with logs.pop().open(encoding="utf-8", errors="replace") as stream:
+            line = next((l for l in stream.read(65536).splitlines()
+                         if " INFO tui startup initial frame scheduled " in l), "")
+        start = int(to_ts(line.partition(" ")[0]) * 1000)
+        if start < created_ms:
+            return ""
+        db = sqlite3.connect((root/"state_5.sqlite").as_uri()+"?mode=ro", uri=True, timeout=0.25)
+        try:
+            rows = db.execute("""SELECT id FROM threads WHERE created_at_ms BETWEEN ? AND ?
+                AND cwd=? AND first_user_message=? AND thread_source='user' AND archived=0 LIMIT 2""",
+                (max(created_ms, start - 1000), start + 1000, cwd, args[0])).fetchall()
+        finally:
+            db.close()
+    except (OSError, sqlite3.Error, ValueError):
+        return ""
+    if len(rows) != 1 or not isinstance(rows[0][0], str):
+        return ""
+    path = codex_file_by_id(rows[0][0])
+    meta = _codex_meta(path) if path else {}
+    return path if meta.get("cwd") == cwd and meta.get("originator") == "codex-tui" else ""
+
+
+def run_codex(pid, cwd, created_ms=0, sid="", *, argv=None, exact_file=None, card_only=False, full=False):
     records = [] if exact_file else codex_open_records(pid)
     f = exact_file or codex_file_of(pid, cwd, created_ms, sid, records)
+    if not f and not records and not sid and argv:
+        f = codex_server_transcript(pid, cwd, created_ms, argv)
     if not f:
         return {"stamp": "", "msgs": [], "activity": ""}
     raw = _codex_read(f)
@@ -2505,7 +2548,7 @@ def main():
         if kind == "agy":
             res = run_agy(pid, cwd, cms, title_only=(mode == "agy-title"), sid=sid)
         elif kind == "codex":
-            res = run_codex(pid, cwd, cms, sid)
+            res = run_codex(pid, cwd, cms, sid, argv=argv)
         elif kind == "codebuddy":
             res = run_codebuddy(pid, cwd, cms, sid)
         elif kind == "doubao":

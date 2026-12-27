@@ -738,7 +738,7 @@ export default class Chat extends View {
         this.isAgy = hit.isAgy;
         this.msgs = hit.msgs;
         this.activity = hit.activity;
-        this.note = hit.msgs.length ? "" : "还没有聊天记录。";
+        this.note = hit.note ?? (hit.msgs.length ? "" : "还没有聊天记录。");
         this.publishFiles(addr, hit.msgs);
         const pendingLen = (this.pendingByAddr.get(addr) || []).length;
         if (hit.msgs.length || pendingLen) this.pinBottom(cx);
@@ -763,11 +763,6 @@ export default class Chat extends View {
         }
         const app = String(g.status?.app ?? g.foreground?.name ?? "").toLowerCase();
         const st = String(g.status?.state ?? g.status ?? "").toLowerCase() || noOscState(addr);
-        // 信任提示早于会话文件，有时连 status 都还没有。
-        if (!wakeOf(addr) && (switched || !g.turn || !g.status || st === "blocked")) {
-          await this.detectTrust(cx, addr, g);
-          if (myReq !== this.reqId) return;
-        }
         const agyIdle = await agyBgOrIdle(addr, g);
         if (myReq !== this.reqId) return;
         const isBg = bgOnly(g) || Boolean(agyIdle?.bgCount);
@@ -844,6 +839,10 @@ export default class Chat extends View {
           const sid = await claudeSessionForPid(g) || label;
           contextSession = sid;
           if (myReq !== this.reqId) return;
+          if (!sid && providerOf(g) === "claude") {
+            await this.detectTrust(cx, addr, g, myReq);
+            if (myReq !== this.reqId) return;
+          }
           if (!sid && !isWin() && (isOllamaOf(app, g) || (g.status?.app && !asleepOf(g)))) {
             const fallback = await readTranscript(script, "terminal-panel", addr);
             if (myReq !== this.reqId) return;
@@ -869,6 +868,16 @@ export default class Chat extends View {
         if (myReq !== this.reqId) return;
         const data = JSON.parse(r.stdout);
         let { stamp, msgs } = data;
+        if (isCodex || providerOf(g) === "claude") {
+          const wake = wakeOf(addr);
+          if (!stamp && !data.noread && !msgs.length) {
+            await this.detectTrust(cx, addr, g, myReq);
+            if (myReq !== this.reqId) return;
+          } else if (this.viewTrustOnly(addr, wake)) {
+            // 直接启动的首轮可能已经在运行，不必等到空闲才撤下提示。
+            this.finishWake(cx, addr, wake.at);
+          }
+        }
         if ("plan" in data || data.stamp) this.setTaskPanel(addr, data.plan, st === "blocked");
         this.codexUsage = isCodex ? { addr, windows: data.windows ?? [], model: data.model } : null;
         const [predSid, predTurn] = data.predictionSource || [];
@@ -919,10 +928,11 @@ export default class Chat extends View {
           this.stamp = stamp; this.shown = addr; this.msgs = msgs;
           this.note = data.noread
             ? ("读不了 Codex 的聊天记录（会话是 zstd 压缩的）：在终端运行 brew install zstd，然后重开 Herdr。")
+            : isCodex && !stamp ? "暂未找到对应的 Codex 记录。"
             : (msgs.length ? "" : "还没有聊天记录。");
           this.publishFiles(addr, msgs);
           this.autoOpenDoc(addr, msgs, switched);
-          this.cache.set(addr, { stamp, title: this.title, agentLabel: this.agentLabel, isAgy: this.isAgy, isCodex, msgs, activity: this.activity });
+          this.cache.set(addr, { stamp, note: this.note, title: this.title, agentLabel: this.agentLabel, isAgy: this.isAgy, isCodex, msgs, activity: this.activity });
           if (stick && (grew || force) && (msgs.length || (this.pendingByAddr.get(addr) || []).length)) {
             this.pinBottom(cx);
           }
@@ -1674,15 +1684,24 @@ export default class Chat extends View {
     return changed;
   }
 
+  // 只看记录时跟随当前聊天刷新；有消息排队后交回原有唤醒核验。
+  viewTrustOnly(addr, wake) {
+    return wake?.fromView && !this.pendingByAddr.get(addr)?.some(m => m.status === "waiting");
+  }
+
   // 信任确认是启动等待的一种，直接复用唤醒的按地址计时、轮询和排队。
-  async detectTrust(cx, addr, g) {
+  async detectTrust(cx, addr, g, viewReq) {
     const wake = wakeOf(addr);
-    if (wake?.trust) return true;
+    if (viewReq != null ? wake && !this.viewTrustOnly(addr, wake) : wake?.trust) return true;
     if (g.address !== addr || !trustAgent(g)) return false;
     const card = await folderScreen(g).catch(() => null);
-    if (!card?.folder) return false;
+    if (viewReq != null && (viewReq !== this.reqId || this.shown !== addr)) return false;
+    if (!card?.folder) {
+      if (card && this.viewTrustOnly(addr, wake)) this.finishWake(cx, addr, wake.at);
+      return false;
+    }
     if (wakeOf(addr)?.at !== wake?.at || wakeOf(addr)?.trust) return Boolean(wakeOf(addr));
-    const next = wake || {at:Date.now(), created:g.created_ms, agent:card.agent, title:(g.title) || g.name};
+    const next = wake || {fromView:viewReq != null, at:Date.now(), created:g.created_ms, agent:card.agent, title:(g.title) || g.name};
     setShared("hualun.waking", {...shared("hualun.waking"), [addr]:{...next, trust:card}});
     cx.notify();
     return true;
@@ -1716,6 +1735,7 @@ export default class Chat extends View {
     this.wakeChecks ??= new Set();
     for (const [addr, wake] of Object.entries(wakes)) {
       if (this.wakeChecks.has(addr)) continue;
+      if (this.viewTrustOnly(addr, wake) && live.some(t => t.address === addr && t.state === "live")) continue;
       const started = wake.at;
       this.wakeChecks.add(addr);
       cx.spawn(async cx => {
@@ -2948,7 +2968,7 @@ export default class Chat extends View {
       body = hist.children(histItems);
     } else {
       this.lastSentinelIdx = -1;
-      body = hist.child(div().text_size(12.5).text_color(skc("#6f8aa4")).child(this.note));
+      body = hist.child(div().text_size(12.5).text_color(skc("#6f8aa4")).child(wake?.trust ? "" : this.note));
     }
     const sub = !grp?.parent ? shared("hualun.chatTarget") : null;
     const p = panes().find((x) => x.terminal === (grp?.parent || sub?.parent || this.addr));

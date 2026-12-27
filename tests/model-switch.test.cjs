@@ -103,7 +103,7 @@ function restart(){
    saveSleep(){state.disk=JSON.parse(JSON.stringify(this.sleeping))},archive(z){this.archived.unshift(z);this.saveArchive();return z},
    inRecycle:()=>false,saveArchive(){state.archive=JSON.parse(JSON.stringify(this.archived))},
    async confirmSaved(key,path,addr,id,h){if(!h || (h.phase==="pending" && !events.some(e=>e[0]==="archive")))events.push([key]);if(state.failSave===key)throw Error("save failed")},
-   expectNew(){},archiveWaking:()=>false});
+   expectNew(){},archiveWaking:()=>false,wakeBusy:()=>false});
  return {a,state,shell,events,runs,warnings,cx};
 }
 test("未暂停仍按原会话接回，用户主动退出和已接回的空壳均不重复启动",async()=>{
@@ -429,7 +429,8 @@ test("超过两分钟点击先查原前台进程，仍在或无法核实时不�
    await Promise.all([a.wake(z,cx),a.wake(z,cx)]);await state.pending;
    assert.equal(runs.length,1);assert.equal(runs[0][0],"tab.new");
    assert.equal(runs[0][1].argv[mode==="resume"?0:2],mode==="resume"?"agy":"codex");
-   assert.equal(state.disk.length,0);
+   // 原模型接回要等上线才移出休眠区；换模型接班的已转进归档。
+   assert.equal(state.disk.length,mode==="resume"?1:0);
    assert(!events.some(e=>["send","prompt","label"].includes(e[0])));
  }
 });

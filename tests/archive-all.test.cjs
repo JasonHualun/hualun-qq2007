@@ -62,6 +62,7 @@ test("超过60条时保留最新条目和受保护的最老条目，跨来源同
   assert(!a.archived.some(z=>z.session===id(1)));
   assert(!JSON.stringify(env.guardRequests).includes("private"));
   for(const i of [79,0]){
+    a.wakeActive=null;
     shared["hualun.archiveResume"]=rec(i);
     a.resumeArchived(cx);
     const [op,args]=runs.at(-1);
@@ -232,7 +233,8 @@ test("原地唤醒在启动命令发出前标记实际终端，保留其他对�
  assert.deepEqual(events,[["t1","codex"],"t1"]);
  assert.equal(shared["hualun.waking"].t2.at,10);
  assert.equal(shared["hualun.waking"].t1.created,t.created_ms);
- assert.equal(a.sleeping.length,0);
+ assert.equal(a.sleeping.length,1);
+ t.status="idle";a.finishArchiveWake([t]);assert.equal(a.sleeping.length,0);
 });
 test("另开标签唤醒只认匹配的新地址，不标记复用的旧地址或同时启动的别家",()=>{
  const old=term(1),z={...rec(2),address:old.address,newTabOnly:true};
@@ -255,6 +257,35 @@ test("归档恢复仅在同一来源且同一会话上线后移除，重按不�
  terms.push(term(3));a.finishArchiveWake(terms);assert.equal(a.archived.length,1);
  terms.push(term(1));a.finishArchiveWake(terms);await a.saveQ.archive.chain;
  assert.equal(a.archived.length,0);assert.equal(disk.history,"[]");
+});
+test("连点两个休眠对话：排队逐个打开，上线后才移出休眠区",async()=>{
+ const terms=[],z1=rec(1),z2=rec(2);
+ const {a,cx,runs,disk}=setup(terms,[z1,z2]);
+ a.wake(z1,cx);a.wake(z2,cx);a.wake(z2,cx);
+ assert.equal(runs.length,1);assert.equal(a.sleeping.length,2);
+ a.finishArchiveWake(terms);assert.equal(runs.length,1);
+ terms.push(term(11,{labels:term(1).labels}));a.finishArchiveWake(terms);
+ assert.deepEqual(a.sleeping.map(z=>z.address),["t2"]);
+ assert.equal(runs.length,2);assert(runs[1][1].argv.includes(id(2)));
+ terms.push(term(12,{labels:term(2).labels}));a.finishArchiveWake(terms);
+ await a.saveQ.sleep.chain;
+ assert.equal(a.sleeping.length,0);assert.equal(disk.sleep,"[]");assert.equal(a.archiveWakes.size,0);
+});
+test("唤醒没成功：60 秒后提示，入口仍在休眠区，可再点；前一个卡住不堵后一个",()=>{
+ const terms=[],z1=rec(1),z2=rec(2);
+ const {a,cx,runs,env,notes}=setup(terms,[z1,z2]);
+ let now=100000;env.Date={now:()=>now};
+ a.wake(z1,cx);a.wake(z2,cx);
+ now+=8000;a.finishArchiveWake(terms);assert.equal(runs.length,2);
+ now+=61000;a.finishArchiveWake(terms);
+ assert.equal(a.sleeping.length,2);assert.equal(notes.length,2);assert.match(notes[0].title,/仍留在休眠区/);
+ a.wake(z1,cx);assert.equal(runs.length,3);
+});
+test("唤醒途中重载过界面，同一会话已在新终端运行时清掉旧入口，刚睡下的不动",()=>{
+ const t=term(11,{labels:term(1).labels}),same=term(2);
+ const {a}=setup([t,same],[rec(1),rec(2)]);
+ a.finishArchiveWake([t,same]);
+ assert.deepEqual(a.sleeping.map(z=>z.address),["t2"]);
 });
 test("超出单次读取上限时从分块结果完整重建清单，保留中文和表情",async()=>{
  const rows=[{...rec(1),title:"项目🙂".repeat(190000)},rec(2)];

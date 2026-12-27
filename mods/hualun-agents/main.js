@@ -1355,6 +1355,8 @@ export default class Agents extends View {
       this.liveRec = now;
       this.advanceArchive(cx);
     });
+    // 有对话在唤醒时每秒核对一次，好让排队的下一个尽快打开。
+    cx.timer.every(1000, (cx) => { if (this.archiveWakes?.size && !checking()) { this.finishArchiveWake(terminals()); cx.notify(); } });
     cx.timer.every(5 * 60000, (cx) => this.sleepIdle(cx));
     cx.timer.every(12000, (cx) => {
       // 暂停之后才收到 SessionStart 的 Claude，也要在下次重启前通知 Revive。
@@ -3439,29 +3441,51 @@ export default class Agents extends View {
     return saved;
   }
 
-  // 启动命令发出后暂留归档。等到同一来源和会话号真正上线，才从归档列表移除。
+  // 启动命令发出后，休眠或归档里的入口先留着。等到同一来源和会话号真正上线，才从列表移除。
+  // 值是发出启动命令的时刻，还在排队的记 Infinity。
   archiveWaking(key) {
     return [...(this.archiveWakes?.keys() ?? [])].some(x => archiveKey(x) === key);
   }
 
   finishArchiveWake(all) {
-    if (!this.archiveWakes?.size) return;
-    const awake = new Set();
-    for (const a of agents()) {
+    const awake = new Map();
+    if (this.archiveWakes?.size || this.sleeping.length) for (const a of agents()) {
       const record = recOfLabels(all.find(k => k.address === a.address && k.state === "live"));
-      if (record) awake.add(archiveKey(record));
+      awake.set(a.address, record ? archiveKey(record) : null);
     }
-    for (const [z, started] of this.archiveWakes) {
-      if (awake.has(archiveKey(z))) {
-        this.archived = this.archived.filter(x => x !== z);
+    const keys = new Set(awake.values());
+    for (const [z, started] of this.archiveWakes ?? []) {
+      const asleep = this.sleeping.includes(z);
+      // 原地唤醒的终端已经跑起 AI、只是还没贴会话号，也算上线。
+      const inPlace = asleep && !z.newTabOnly && started !== Infinity && awake.get(z.address) === null;
+      if (keys.has(archiveKey(z)) || inPlace) {
         this.archiveWakes.delete(z);
-        this.saveArchive();
+        if (asleep) { this.sleeping = this.sleeping.filter(x => x !== z); this.saveSleep(); }
+        if (this.archived.includes(z)) { this.archived = this.archived.filter(x => x !== z); this.saveArchive(); }
       } else if (Date.now() - started > 60000) {
         this.archiveWakes.delete(z);
         if (this.archived.length>ARCHIVE_LIMIT) this.saveArchive();
-        notify({ title: "未确认对话已恢复，原归档仍在", level: "warning" });
+        notify({ title: asleep ? "未确认对话已唤醒，仍留在休眠区" : "未确认对话已恢复，原归档仍在", body: z.title, level: "warning" });
       }
     }
+    // 唤醒途中重载过界面，或超时后才上线：同一会话已在别的终端运行，旧入口不再保留。
+    const stale = z => z.session && !z.exitPending && [...awake].some(([addr, key]) => addr !== z.address && key === archiveKey(z));
+    if (this.sleepReady && this.sleeping.some(stale)) { this.sleeping = this.sleeping.filter(z => !stale(z)); this.saveSleep(); }
+    this.nextWake();
+  }
+
+  // 连着点几个时一个一个开：前一个上线，或等满 8 秒，再开下一个。
+  wakeBusy() {
+    const w = this.wakeActive;
+    return Boolean(w && this.archiveWakes?.has(w.z) && Date.now() - w.at < 8000);
+  }
+
+  nextWake() {
+    if (!this.wakeLine?.length || this.wakeBusy()) return;
+    const { z, cx } = this.wakeLine.shift();
+    this.archiveWakes.delete(z);
+    // 排队期间情况可能变了，重新走一遍完整核验。
+    if (this.sleeping.includes(z) || this.archived.includes(z)) this.wake(z, cx);
   }
 
   async refreshArchiveMasks(cx) {
@@ -3973,7 +3997,7 @@ export default class Agents extends View {
       if (switching && this.autoSwitch && !this.switchingAddr) {
         const viewed = viewingAddrs();
         const busy = new Set(terminals().filter(k=>k.state==="live" && k.status).map(k=>k.address));
-        const ready = this.sleeping.filter(z=>this.autoSwitch.has(z) && !z.exitPending && !z.newTabOnly &&
+        const ready = this.sleeping.filter(z=>this.autoSwitch.has(z) && !z.exitPending && !z.newTabOnly && !this.archiveWakes?.has(z) &&
           switchRoutes()[switchSource(z.agent)] && !busy.has(z.address));
         const next = ready.find(z=>viewed.has(z.address)) || ready[0];
         if (next) await this.wake(next,cx);
@@ -4555,6 +4579,12 @@ export default class Agents extends View {
       return;
     }
     if (target) { cx.spawn(async cx=>{ await this.switchWake(z,target,cx); }); return; }
+    if (this.wakeBusy()) {
+      (this.archiveWakes ??= new Map()).set(z, Infinity);
+      (this.wakeLine ??= []).push({ z, cx: this.cx0 ?? cx });
+      cx.notify();
+      return;
+    }
     const wake = { at: Date.now(), title: z.title, space: z.space_id, agent: z.agent || "claude", session: z.session };
     // 按原来那家 CLI 接回（见 CLI_KINDS）。DeepSeek 对话要用 deepseek-code 接回，不然会悄悄换成正牌 Claude（会话也在另一套配置目录里，接不上）
     const existing = terminals().find((k) => k.address === z.address && k.state === "live");
@@ -4583,9 +4613,9 @@ export default class Agents extends View {
       if (shell) open(shell);
       else exec("hc", ["get", z.address, "--json"]).then(gr=>JSON.parse(gr.stdout)).catch(()=>null).then(open);
     } else newTab();
-    this.sleeping = this.sleeping.filter((x) => x !== z);
-    this.saveSleep();
-    if (this.archived.includes(z)) (this.archiveWakes ??= new Map()).set(z, Date.now());
+    // 入口先不删，确认上线后由 finishArchiveWake 移除；没打开成就还留在原处。
+    (this.archiveWakes ??= new Map()).set(z, Date.now());
+    this.wakeActive = { z, at: Date.now() };
     cx.notify();
   }
 
@@ -4628,7 +4658,7 @@ export default class Agents extends View {
     // 已经醒着的（地址上又跑着 AI：会报状态的才在 agents() 里，退回 shell 的不在）自动移出休眠区。
     const awake = new Set(agents().map((a) => a.address));
     // 刚放进休眠的 3 分钟内不算「醒着」：/exit 要一两秒才生效，这期间它还显示在跑 Claude，以前会被当成醒了踢出休眠区，接着整条对话就丢了。
-    const isAwake = (z) => !z.exitPending && !z.newTabOnly && awake.has(z.address) && Date.now() - (z.at ?? 0) > 180000;
+    const isAwake = (z) => !this.archiveWakes?.has(z) && !z.exitPending && !z.newTabOnly && awake.has(z.address) && Date.now() - (z.at ?? 0) > 180000;
     if (this.sleepReady && this.sleeping.some(isAwake)) { this.sleeping = this.sleeping.filter((z) => !isAwake(z)); this.saveSleep(); }
     if (!this.filter) return this.sleeping;
     const sp = spaces().find((s) => s.id === this.filter);
@@ -4729,7 +4759,7 @@ export default class Agents extends View {
           .child(v_flex().flex_1().min_w(0).gap(1)
             .child(div().truncate().text_size(12.5).text_color(t.muted).child((!z.session?(this.removeSleeper===z?"再点 × 移除 · ":"缺少编号 · "):failed.includes(z)?"交接未完成 · 重试  ":"")+z.title))
             .when(Boolean(z.reply || z.ask), (el) => el.child(div().truncate().text_size(11).text_color(t.dim).child(z.reply || z.ask)))
-            .child(div().truncate().text_size(10.5).text_color(t.dim).child(`${z.space ?? ""} · ${z.exitPending ? "退出待核实" : ago(z.at)+"睡的"}`)))
+            .child(div().truncate().text_size(10.5).text_color(t.dim).child(`${z.space ?? ""} · ${z.exitPending ? "退出待核实" : this.archiveWakes?.get(z) === Infinity ? "排队等唤醒" : this.archiveWakes?.has(z) ? "正在唤醒…" : ago(z.at)+"睡的"}`)))
           .child(div().id(`zx-${z.address || i}`).flex_none().size(18).flex().items_center().justify_center().rounded(4)
             .text_size(12.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg("#fee2e2").text_color("#dc2626"))
             .tooltip(z.session?"归档，记录可找回":"查找原会话。移除入口会允许清理空终端，保留对话文件")

@@ -418,6 +418,17 @@ function nextPrompt(question, answer) {
   return subject ? "结合刚才的结论，给我一个关于" + subject[0] + "的实际例子" : "根据刚才的结论，给我一个具体的下一步建议";
 }
 
+// Claude Code 自带的下一步建议只画在终端输入框里：取最后两条横线之间「❯」后面的字，不另外请求模型。
+function claudeSuggestion(screen) {
+  const lines = String(screen || "").split("\n").map(l => l.replace(/\u00a0/g, " ").trimEnd());
+  const rules = lines.flatMap((l, i) => /^─{10,}/.test(l) ? [i] : []);
+  const [top, bottom] = rules.slice(-2);
+  if (bottom === undefined || !/^❯ /.test(lines[top + 1]) || /esc to interrupt/i.test(lines.slice(bottom).join("\n"))) return "";
+  const text = lines.slice(top + 1, bottom).map((l, i) => i ? l.trim() : l.slice(2).trim())
+    .reduce((a, b) => a + (/[\x21-\x7e]$/.test(a) && /^[\x21-\x7e]/.test(b) ? " " : "") + b, "");
+  return !text || text.length > 500 || /^[\/@!#]|^Try "|^Press up to edit|\[(?:Image|Pasted text) #/.test(text) ? "" : text;
+}
+
 export default class Chat extends View {
   init(_p, cx) {
     this.addr = null;
@@ -590,6 +601,16 @@ export default class Chat extends View {
     return c?.pct ?? null;
   }
 
+  async readClaudeHint(addr, st, myReq) {
+    const stamp = this.stamp;
+    let text = "";
+    if (["idle", "done"].includes(st) && this.canSuggest(addr)) {
+      const rd = await exec("hc", ["read", addr], {timeout:3000}).catch(() => null);
+      if (rd?.code === 0) text = claudeSuggestion(rd.stdout);
+    }
+    if (myReq === this.reqId) this.claudeHint = {key:addr, stamp, text};
+  }
+
   requestPrediction(cx, source) {
     if (!source || this.predictionSource?.id !== source.id || !this.canSuggest(source.key) ||
         this.predictions.has(source.id)) return;
@@ -624,6 +645,9 @@ export default class Chat extends View {
     if (this.isCodex && !key.startsWith("grp:")) {
       const source = this.predictionSource;
       return source?.key === key ? this.predictions.get(source.id)?.text || "" : "";
+    }
+    if (this.isClaude && !key.startsWith("grp:")) {
+      return this.claudeHint?.key === key && this.claudeHint.stamp === this.stamp ? this.claudeHint.text : "";
     }
     const last = this.msgs[this.msgs.length - 1];
     return nextPrompt(this.msgs[lastMeIdx]?.text, last.text);
@@ -730,6 +754,7 @@ export default class Chat extends View {
       this.codexUsage = null;
       this.ctxSource = null;
       this.predictionSource = null;
+      this.claudeHint = null;
       this.openProgress = new Set();
       if (hit) {
         this.stamp = hit.stamp;
@@ -786,6 +811,7 @@ export default class Chat extends View {
         let nextLabel = isHarness ? "本地模型 · DeepSeek Harness" : isAgy ? "Gemini (Antigravity)" : isCodex ? "Codex" : isPi ? "Pi" : isCodebuddy ? "CodeBuddy" : isDoubao ? "豆包" : isDS ? "DeepSeek" : shared("hualun.gateway")?.name || "Claude Code";
         this.isAgy = isAgy;
         this.isCodex = isCodex;
+        this.isClaude = providerOf(g) === "claude";
         this.codexTarget = isCodex ? { addr, pid: g.foreground?.pid, session: codexSessionOf(g) } : null;
         this.isHarness = isHarness;
         this.isPi = isPi;
@@ -942,6 +968,7 @@ export default class Chat extends View {
         const afterSide = isCodex && data.sideOpen === false && data.question?.id && st === "working";
         if ((!this.working || afterSide) && !this.asleep && (st !== "blocked" || retryable(g) || await isFalseAgyBlocked(addr, g)))
           this.flushWaiting(cx, addr, msgs, this.working);
+        if (this.isClaude) await this.readClaudeHint(addr, st, myReq);
         // 只在聊天记录与发送队列都已更新后采样。轮次 ID 去重，渲染和 Tab 均不发请求。
         if (myReq === this.reqId && this.predictionSource && !shared("hualun.group")?.parent && this.target() === addr) {
           this.requestPrediction(cx, this.predictionSource);

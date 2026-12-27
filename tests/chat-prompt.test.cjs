@@ -109,3 +109,22 @@ test("自动预测只跟随新完成的 Codex 回合，历史、草稿与待答�
   assert.equal(view.promptFor("t1",0),"");assert.equal(calls,1);
   assert.doesNotMatch(src,/ct-predict|获取下一步建议/);
 });
+
+test("Claude 单聊只搬运终端里自带的灰字建议，没有就留空",()=>{
+  const parse=Function(src.slice(src.indexOf("function claudeSuggestion("),src.indexOf("export default class Chat"))+"return claudeSuggestion")();
+  const bar="─".repeat(40), foot="  ⏵⏵ auto mode on (shift+tab to cycle)";
+  const screen=(box,tail=foot)=>["❯ 上一句","⏺ 回答",bar,box,bar,tail].join("\n");
+  assert.equal(parse(screen("❯\u00a0现在写吧")),"现在写吧");
+  assert.equal(parse(screen("❯ run the\n  tests again")),"run the tests again");
+  assert.equal(parse(screen("❯ 先跑一遍\n  测试")),"先跑一遍测试");
+  for(const box of ["❯ ","❯ /clear","❯ Try \"fix lint errors\"","❯ Press up to edit queued messages","! ls"])assert.equal(parse(screen(box)),"");
+  assert.equal(parse(screen("❯ 现在写吧",foot+" · esc to interrupt")),"");
+  assert.equal(parse("❯ 没有输入框"),"");
+  const {view}=setup();
+  Object.assign(view,{isClaude:true,stamp:"s1"});
+  assert.equal(view.promptFor("t1",0),"");
+  view.claudeHint={key:"t1",stamp:"s1",text:"现在写吧"};
+  assert.equal(view.promptFor("t1",0),"现在写吧");
+  view.stamp="s2";assert.equal(view.promptFor("t1",0),"");
+  view.stamp="s1";view.claudeHint.key="t2";assert.equal(view.promptFor("t1",0),"");
+});

@@ -650,9 +650,19 @@ test("首页分两组展示，点击已归档和待分析进入相应列表",asy
 test("项目页一键清理不传任意路径，防止重复启动并显示结果",async()=>{
  const {v,cx,replies,tap,calls,texts,draw}=mount();
  v.center="projects";v.centerData={rows:[]};
- replies.push({id:"junk1"});
- await tap("project-junk");await tap("project-junk");
- assert.deepEqual(calls,[["job-start","project-junk"]]);
+ replies.push({error:"无法核实对话状态，请稍后重试"});
+ await tap("project-junk");draw();
+ assert.ok(texts.includes("无法核实对话状态，请稍后重试"));assert.ok(!v.junkPlan);
+ calls.length=0;
+ replies.push({counts:{Antigravity:12,Codex:3}});
+ await tap("project-junk");draw();
+ assert.deepEqual(calls,[["junk-empties"]]);
+ assert.ok(texts.some(x=>x.includes("Antigravity 12 · Codex 3")));
+ tap("junk-cancel");assert.equal(v.junkPlan,"");assert.equal(calls.length,1);
+ replies.push({counts:{}},{id:"junk1"});
+ await tap("project-junk");
+ await tap("junk-ok");await tap("project-junk");
+ assert.deepEqual(calls,[["junk-empties"],["junk-empties"],["job-start","project-junk"]]);
  v.afterJob=()=>{};
  v.applyJobs([{id:"junk1",kind:"project-junk",status:"done",message:"已移入系统废纸篓 2 个文件"}],cx);
  draw();assert.ok(texts.includes("已移入系统废纸篓 2 个文件"));

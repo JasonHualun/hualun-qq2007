@@ -697,6 +697,29 @@ export default class HualunBg extends View {
     if(this.center && !this.centerBusy)return this.loadCenter(ctx,{},null,null,true);
   }
 
+  // 先数出各家 Agent 留下的空目录，确认后才开始清理。
+  planJunk(cx) {
+    if(this.junkPlanning)return;
+    this.junkPlanning=true;
+    this.junkPlan="";
+    this.junkResult="正在统计…";
+    cx.notify();
+    const work=async ctx=>{
+      try {
+        const r=await exec(home()+"/.local/bin/herdr-center",["junk-empties"],{timeout:60000});
+        const d=JSON.parse(r.stdout);
+        if(r.code!==0 || d.error || !d.counts)this.junkResult=d.error||"统计失败，未清理";
+        else {
+          const list=Object.entries(d.counts).map(([k,n])=>k+" "+n);
+          this.junkResult="";
+          this.junkPlan=(list.length?"空目录："+list.join(" · "):"没有可清的 Agent 空目录")+"，另清项目缓存和重复临时文件";
+        }
+      } catch {this.junkResult="统计失败，未清理";}
+      finally {this.junkPlanning=false;ctx.notify();}
+    };
+    return cx.spawn?cx.spawn(work):work(cx);
+  }
+
   startJob(kind,args,cx) {
     if(this.job){notify({title:"管家正在后台"+(this.job.title||"处理任务")+"，请等它结束",level:"warning"});return;}
     if(this.jobStarting)return;
@@ -1395,10 +1418,12 @@ export default class HualunBg extends View {
         .child(filter("find","搜索",{}))
         .when(project,b=>b.child(chip("project-junk","一键清理垃圾",cx=>{
           if(this.job || this.jobStarting)return;
-          this.junkResult="";
-          return this.startJob("project-junk",[],cx);
-        }).tooltip("扫描全部项目，确认无用的文件移入系统废纸篓，不受当前筛选影响"))
-          .child(muted(this.junkResult||"全部项目 · 移入系统废纸篓")))
+          return this.planJunk(cx);
+        }).tooltip("扫描全部项目，以及 Antigravity、Codex、Claude、本地模型留下的空目录，移入系统废纸篓，不受当前筛选影响"))
+          .child(muted(this.junkPlan||this.junkResult||"全部项目 · 移入系统废纸篓"))
+          .when(Boolean(this.junkPlan)&&!this.job&&!this.jobStarting,x=>x
+            .child(chip("junk-ok","确认清理",cx=>{this.junkPlan="";return this.startJob("project-junk",[],cx);}))
+            .child(chip("junk-cancel","取消",cx=>{this.junkPlan="";cx.notify();}))))
         .when(Boolean(q.agentFilter),b=>b.child(filter("reset-agent",(this.agentLabel || q.agentFilter)+" · 取消筛选",{agentFilter:"",source:""},true)))
         .when(hist,b=>b.child(filter("can","可回收",{only:!q.only,protectedOnly:false},q.only))
           .child(filter("manual","已保护",{protectedOnly:!q.protectedOnly,only:false},q.protectedOnly))

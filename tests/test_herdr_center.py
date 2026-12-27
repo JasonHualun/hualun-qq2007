@@ -52,10 +52,10 @@ class Center(unittest.TestCase):
     def junk(self):
         def run(argv,**opts):
             if argv[0]!="/usr/bin/trash":return self.run_command(argv,**opts)
-            src=Path(argv[1])
-            self.assertTrue(src.resolve().is_relative_to(self.home))
-            self.trash.mkdir(exist_ok=True)
-            src.rename(self.trash/src.name)
+            for n,src in enumerate(map(Path,argv[1:])):
+                self.assertTrue(src.resolve().is_relative_to(self.home))
+                self.trash.mkdir(exist_ok=True)
+                src.rename(self.trash/(src.name+(f"-{n}" if len(argv)>2 else "")))
         self.g["subprocess"].run=run
         self.g["UI_CONFIRMED"]=True
         return self.g["run_project_junk"]("test",[],lambda:False)
@@ -98,6 +98,37 @@ class Center(unittest.TestCase):
         self.assertTrue((project/"temp/tracked.mp4").exists())
         self.assertTrue((project/"temp/changed.mp4").exists())
         self.assertTrue((self.trash/"other.mp4").exists())
+
+    def test_junk_agent_empties(self):
+        def folder(rel,age=10):
+            p=self.home/rel
+            p.mkdir(parents=True)
+            os.utime(p,(self.now-age*DAY,)*2)
+            return p
+        brain=".gemini/antigravity-cli/brain/"
+        gone=[folder(brain+uid(1)+"/scratch"),folder(brain+uid(1)+"/.user_uploaded"),
+              folder(".codex/visualizations/2026/10/05/"+uid(2)),folder(".claude/session-env/"+uid(3)),
+              folder(".local/share/hualun-herdr-dsh/tmpabc")]
+        keep=[folder(brain+uid(1)+"/.system_generated/messages/undelivered"),
+              folder(brain+uid(4)+"/scratch",age=1),folder(".claude/session-env/"+uid(5)),
+              folder(".claude/session-env/"+uid(6)),folder(".codex/visualizations/2026/10/06"),
+              folder(".claude/projects/demo"),folder(".hermes/sessions/x")]
+        used=self.file(brain+uid(7)+"/scratch/a.txt").parent
+        os.utime(used,(self.now-10*DAY,)*2)
+        link=self.home/".claude/session-env/link"
+        link.symlink_to(keep[-1])
+        self.live=[dict(address="t1",state="live",labels={"revive.session":uid(5)})]
+        self.ps="/usr/bin/test --resume "+uid(6)
+        self.assertEqual(self.main(["junk-empties"])["counts"],{"Antigravity":2,"Codex":1,"Claude":1,"本地模型":1})
+        self.assertTrue(all(p.exists() for p in gone))
+        self.hc_error=True
+        self.assertIn("error",self.main(["junk-empties"]))
+        self.assertIn("空目录未处理",self.junk()["message"])
+        self.assertTrue(all(p.exists() for p in gone))
+        self.hc_error=False
+        self.assertIn("5 个空目录",self.junk()["message"])
+        for p in gone:self.assertFalse(p.exists())
+        for p in [*keep,used,link]:self.assertTrue(p.exists())
 
     def test_junk_guards(self):
         self.assertIn("error",self.g["run_project_junk"]("test",[],lambda:False))

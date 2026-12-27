@@ -1935,6 +1935,55 @@ def junk_identical(p,original):
             if not chunk:break
     return before if junk_snapshot(original)==before else None
 
+# 常用 Agent 按会话建的空目录。只认下面这些固定位置，其他空目录可能是软件自己要用的。
+AGENT_EMPTY=[
+    ("Antigravity",".gemini/antigravity-cli/brain",("*/scratch","*/.user_uploaded")),
+    ("Codex",".codex/visualizations",("*/*/*/*",)),
+    ("Claude",".claude/session-env",("*",)),
+    ("本地模型",".local/share/hualun-herdr-dsh",("tmp*","sessions/*","sessions/*/*")),
+]
+SESSION_ID=re.compile(r"(?i)[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+
+def old_empty(p,cutoff):
+    try:
+        return (not p.is_symlink() and p.is_dir() and p.resolve(strict=True)==p
+                and p.stat().st_mtime<cutoff and not any(p.iterdir()))
+    except (OSError,RuntimeError):return False
+
+def agent_empties():
+    """返回 {名称: [目录]}，跳过正在使用的会话。终端或进程状态查不到时抛错。"""
+    cutoff=time.time()-7*DAYS
+    found={}
+    for name,rel,patterns in AGENT_EMPTY:
+        root=HOME/rel
+        if not root.is_dir() or root.resolve()!=root:continue
+        found[name]=[p for pattern in patterns for p in sorted(root.glob(pattern)) if old_empty(p,cutoff)]
+    if not any(found.values()):return {}
+    active=" ".join(live_sessions())
+    ps=subprocess.run(["/bin/ps","-ww","-U",str(os.getuid()),"-o","command="],capture_output=True,text=True,timeout=4,check=True)
+    if not ps.stdout.strip():raise ValueError("进程状态未知")
+    used={x.lower() for x in SESSION_ID.findall(active+"\n"+ps.stdout)}
+    free=lambda p:not used.intersection(x.lower() for x in SESSION_ID.findall(str(p)))
+    return {name:kept for name,items in found.items() if (kept:=[p for p in items if free(p)])}
+
+def trash_agent_empties(jid):
+    """返回 (移走数, 失败数)。"""
+    items=[p for batch in agent_empties().values() for p in batch]
+    moved=failed=0
+    for i in range(0,len(items),100):
+        job_update(jid,stage="清理 Agent 空目录",n=i,total=len(items))
+        batch=items[i:i+100]
+        try:
+            opened=open_paths(batch)
+            cutoff=time.time()-7*DAYS
+            batch=[p for p in batch if str(p) not in opened and old_empty(p,cutoff)]
+            if batch:subprocess.run(["/usr/bin/trash",*map(str,batch)],check=True,capture_output=True,timeout=120)
+        except (OSError,ValueError,subprocess.SubprocessError):pass
+        left=sum(os.path.lexists(p) for p in batch)
+        moved+=len(batch)-left
+        failed+=left
+    return moved,failed
+
 def run_project_junk(jid,args,stopped):
     if args or not UI_CONFIRMED or bad_pointer:return dict(error="仅限管家发起清理")
     projects=[p for _,p in project_dirs() if p.resolve()==p and p!=DATA and DATA not in p.parents
@@ -1982,10 +2031,16 @@ def run_project_junk(jid,args,stopped):
                 elif snap:count+=1;size+=snap[2]
                 else:folders+=1
             except (OSError,RuntimeError,ValueError,subprocess.SubprocessError):failed+=1
+    unknown=False
+    try:
+        moved,lost=trash_agent_empties(jid)
+        folders+=moved;failed+=lost
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):unknown=True
     msg=f"已移入系统废纸篓 {count} 个文件、{folders} 个空目录，共 {human_size(size)}"
     if skipped:msg+=f"。跳过 {skipped} 个在用或无法核实的项目"
     if skipped_items:msg+=f"。保留 {skipped_items} 项引用未排除的内容"
     if failed:msg+=f"。{failed} 项占用或处理失败"
+    if unknown:msg+="。无法核实对话状态，Agent 空目录未处理"
     return dict(message=msg)
 
 JOB_RUNNERS={"project-junk":run_project_junk,"smart-clean":run_smart_clean,
@@ -2042,6 +2097,9 @@ def main(args):
     if action=="job-stop":return job_stop(args[1] if len(args)>1 else "")
     if action=="job-ack":return job_mark("acked")
     if action=="job-notified":return job_mark("notified",args[1] if len(args)>1 else None)
+    if action=="junk-empties":
+        try:return dict(counts={name:len(items) for name,items in agent_empties().items()})
+        except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):return dict(error="无法核实对话状态，请稍后重试")
     if action=="archive-guards":return archive_guards(json.loads(args[1]))
     if action=="review-sessions":
         try:return review_batch(json.loads(args[1]))

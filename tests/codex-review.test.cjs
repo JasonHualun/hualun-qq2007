@@ -76,6 +76,7 @@ function fixture() {
   const storage={getItem:k=>memory.get(k),setItem:(k,v)=>memory.set(k,v),removeItem:k=>memory.delete(k)};
   const exec=async(cmd,args)=>{
     if(cmd==="python3"){
+      if(args[1]==="codex-question")return {code:0,stdout:JSON.stringify(env.liveQuestion || null)};
       if(args[1]==="close-codex-side"){
         (env.closeCalls??=[]).push(args.slice(2));
         if(env.closed)env.side=false;
@@ -612,4 +613,16 @@ test("首轮型号注明启动来源，恢复、普通聊天和斜杠命令不�
   const t={turn:0,foreground:{argv:["codex","--model","gpt-6.3-astra"]}};
   assert.match(msg("q",{},t),/source="launch" id="gpt-6.3-astra"/);
   t.foreground.argv.push("resume");assert.match(msg("q",{},t),/source="unknown"/);
+});
+
+test("旁问关闭后只在主线确实等拍板时放行原消息，不重复发送",async()=>{
+  for (const background of [true,false]) for(const pending of [true,false]){
+    const {Chat,cx,settle,sends,env}=fixture(),c=new Chat();
+    env.side=true;c.load(cx,true);await settle();c.send(cx,"不用了");
+    env.state="working";env.side=false;env.liveQuestion=pending?{id:"q"}:null;
+    env.transcriptResult={msgs:[],sideOpen:false,question:{id:"q"}};
+    if(background)c.shown="two";
+    for(let n=0;n<2;n++){if(background)c.flushWaitingBg(cx);else c.load(cx,true);await settle();}
+    assert.deepEqual(sends,pending?["不用了"]:[]);
+  }
 });

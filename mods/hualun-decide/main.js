@@ -494,7 +494,7 @@ export default class Decide extends View {
       .child(control("write", "其他 / 自己填写"))
       .child(control("ask", "先问清楚"))
       .child(div().relative().truncate().text_size(11).text_color(qq ? skc("#5b7898") : t.muted)
-        .child(c.busy ? "处理中…" : this.mode === "ask" ? "只追问，不提交答案" : last ? "选定后提交" : "选定后进入下一题")) : null;
+        .child(c.busy ? (this.mode === "ask" ? "正在追问，暂不能提交答案…" : "正在提交…") : this.mode === "ask" ? "只追问，不提交答案" : last ? "选定后提交" : "选定后进入下一题")) : null;
     const sayRow = (c.codex || otherN) && this.sayOn ? h_flex().relative().flex_none().w_full().h(26).px(8).gap(6).items_center().rounded(4).border_1()
       .bg(qq ? skc("#ffffff") : t.background).border_color(qq ? skc("#9cc3e6") : t.border)
       .child(div().relative().flex_none().text_size(11.5).font_semibold().text_color(qq ? skc("#175599") : t.accent).child(c.codex ? (this.mode === "ask" ? "想问什么？" : "我的回答") : "✍ 改口 / 自己说："))

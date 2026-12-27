@@ -243,6 +243,30 @@ class CodexChat(unittest.TestCase):
                     "noFocus":[["ctrl+x","right"]],"changed":expected[:1],"lost":expected[:2],
                     "stillOpen":expected}.get(mode,[]))
 
+    def test_numbered_archive_menu_and_working_parent(self):
+        pair = [("main", {"id":"p"}), ("side", {"id":"s", "forked_from_id":"p", "thread_source":"tui_side_chat"})]
+        menu = "Archive this session?\nThis will remove it from Side chats.\n› 1. No, don't archive\n2. Yes, archive\nenter select · esc back"
+        yes = menu.replace("› 1.", "1.").replace("2. Yes", "› 2. Yes")
+        for mode in ("resume","auto","stuck","lost"):
+            keys = []
+            def hc(argv, **kw):
+                if argv[1] == "get":
+                    return json.dumps(dict(state="live",foreground=dict(pid=42),status=dict(app="codex",state="working" if "enter" in keys else "idle")))
+                if argv[1] == "read":
+                    if not keys and mode == "auto":
+                        return "main │ tab × +\n │› Ask a follow-up question\n │ ? for shortcuts"
+                    if "down" not in keys or mode=="stuck":
+                        return menu
+                    return "" if mode=="lost" else yes
+                keys.append(argv[-1])
+                return ""
+            with patch.dict("os.environ",{"HC_TERMINAL_ID":""}), patch("time.sleep"), \
+                 patch.object(talk,"codex_open_records",side_effect=lambda pid:pair[:1] if "enter" in keys else pair), \
+                 patch.object(talk,"codex_side_answer",return_value="answer"), patch.object(talk.subprocess,"check_output",side_effect=hc):
+                result = talk.close_codex_side("t1", "42", "s", opened=("p","side","s") if mode=="auto" else None)
+            self.assertEqual(result["ok"],mode in ("resume","auto"))
+            self.assertEqual(keys, (["ctrl+c"] if mode=="auto" else []) + ["down"] + (["enter"] if result["ok"] else []))
+
     def test_open_side_is_not_a_changed_question(self):
         main=("m",{"id":"p"})
         side=("s",{"id":"s","thread_source":"tui_side_chat","forked_from_id":"p"})

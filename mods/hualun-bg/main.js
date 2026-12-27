@@ -63,7 +63,9 @@ export default class HualunBg extends View {
     if (this.overlayId && !initProps.agentFilter) setShared("hualun.hubOverlayId", this.overlayId);
     this.filterOwner = initProps.ownerId || "all";
     this.initOwnerName = initProps.ownerName || "";
-    this.tab = "all"; // all | daemons | schedules
+    this.filterProject = typeof initProps.filterProject === "string" && initProps.filterProject ? initProps.filterProject : "all";
+    this.collapsedProjects = {};
+    this.tab = ["all", "daemons", "schedules"].includes(initProps.tab) ? initProps.tab : "all"; // all | daemons | schedules
     this.showPaused = true; // 默认展开暂停/已停止，方便一眼看到全部与已过期项
     this.loading = true;
     this.error = "";
@@ -1557,7 +1559,7 @@ export default class HualunBg extends View {
         ))
         .child(this.renderChip(pal, "bg-f-unowned", "本地服务 / 未归属", this.filterOwner === "__unowned__", (_e, cx) => { this.filterOwner = "__unowned__"; cx.notify(); })))
       // Sub-tab bar
-      .child(h_flex().w_full().px(10).py(5).gap(6).items_center().bg(pal.msgBg).border_b(1).border_color(pal.borderSoft)
+      .child(h_flex().w_full().px(10).py(5).gap(6).flex_wrap().items_center().bg(pal.msgBg).border_b(1).border_color(pal.borderSoft)
         .child(this.renderChip(pal, "bg-t-all", `全部 (${daemons.length + schedules.length})`, this.tab === "all", (_e, cx) => { this.tab = "all"; cx.notify(); }))
         .child(this.renderChip(pal, "bg-t-daemons", `常驻与脚本 (${daemons.length})`, this.tab === "daemons", (_e, cx) => { this.tab = "daemons"; cx.notify(); }))
         .child(this.renderChip(pal, "bg-t-sched", `定时任务 (${schedules.length})`, this.tab === "schedules", (_e, cx) => { this.tab = "schedules"; cx.notify(); }))
@@ -1633,43 +1635,195 @@ export default class HualunBg extends View {
                   .tooltip("停止并把该后台配置移入废纸篓")
               ));
           }))))
-        // Schedules section
-        .when(showSchedules, (el) => el.child(v_flex().gap(5)
-          .child(h_flex().items_center().justify_between().px(2)
-            .child(div().text_size(12).font_bold().text_color(pal.navText).child(`📅 定时任务 (${schedules.length})`)))
-          .when(schedules.length === 0, (b) => b.child(div().p(10).rounded(4).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
-            .text_size(11.5).text_color(pal.headSub).child(this.loading ? "正在扫描…" : "当前筛选下没有定时任务")))
-          .children(schedules.map((s, i) => {
-            const busy = Boolean(this.busyId || this.batchView);
-            const canToggle = s.control?.kind === "launchd" || s.control?.kind === "hermes" || s.control?.kind === "project";
-            return h_flex().id(`bg-s-${i}`).w_full().px(9).py(7).gap(8).items_center().rounded(4)
-              .bg(pal.msgBg).border_1().border_color(s.expired ? "#f5b5b0" : pal.borderSoft)
-              .when(!s.enabled && !s.expired, (row) => row.opacity(0.72))
-              .child(this.renderBadge(
-                s.expired ? "已过期" : (s.enabled ? "已启用" : "已暂停"),
-                s.expired ? "#fff1f0" : (s.enabled ? (pal.dark ? "#1b3a24" : "#e6f9ec") : pal.secTop),
-                s.expired ? "#cf1322" : (s.enabled ? "#1f7a34" : pal.headSub),
-                s.expired ? "#f5b5b0" : (s.enabled ? "#8fd19e" : pal.borderSoft)
-              ))
-              .child(v_flex().flex_1().min_w(0).gap(3)
-                .child(h_flex().gap(5).items_center().flex_wrap()
-                  .child(div().text_size(12).font_semibold().text_color(pal.text).truncate().child(s.name))
-                  .when(Boolean(s.engine), (t) => t.child(this.renderBadge(s.engine, pal.dark ? "#2c2440" : "#f3edff", pal.dark ? "#d3bfff" : "#5b2c83", pal.dark ? "#54427a" : "#d9c6f7")))
-                  .child(this.renderBadge(s.ownerName, pal.navBg, pal.navText, null))
-                  .child(this.renderBadge(SOURCE_LABEL[s.source] || s.source, pal.secTop, pal.headSub, null)))
-                .child(h_flex().gap(8).items_center()
-                  .child(div().text_size(11).text_color(pal.headSub).child(s.schedule))
-                  .when(Boolean(s.timeInfo), (t) => t.child(div().text_size(10.5).text_color(pal.headSub).child(`· ${s.timeInfo}`)))))
-              .when(Boolean(canToggle && !s.enabled), (t) => t.child(
-                this.renderActionBtn(pal, `bg-son-${i}`, this.busyId === s.id ? "…" : "启用", "green", busy, (cx) => { this.confirmAct = { action: "enable", item: s }; cx.notify(); })
-              ))
-              .when(Boolean(canToggle && s.enabled), (t) => t.child(
-                this.renderActionBtn(pal, `bg-soff-${i}`, this.busyId === s.id ? "…" : "暂停", "danger", busy, (cx) => { this.confirmAct = { action: "pause", item: s }; cx.notify(); })
-              ))
-              .when(Boolean(canToggle), (t) => t.child(
-                this.renderActionBtn(pal, `bg-sdel-${i}`, "🗑", "danger", busy, (cx) => { this.confirmAct = { action: "delete", item: s }; cx.notify(); })
-                  .tooltip("停止并彻底删除此定时任务（移入废纸篓或备份后移除）")
-              ));
-          })))));
+        // Schedules section (grouped by project)
+        .when(showSchedules, (el) => el.child(this.renderScheduleGroups(pal, schedules))));
+  }
+
+  groupSchedulesByProject(schedules) {
+    const map = new Map();
+    for (const s of schedules || []) {
+      const key = (s.projectKey && String(s.projectKey)) || "builtin:other";
+      const name = (s.projectName && String(s.projectName)) || "其他 / 系统";
+      let g = map.get(key);
+      if (!g) {
+        g = { key, name, items: [], enabled: 0, expired: 0, total: 0 };
+        map.set(key, g);
+      }
+      g.items.push(s);
+      g.total += 1;
+      if (s.enabled) g.enabled += 1;
+      if (s.expired) g.expired += 1;
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      const aOther = a.key === "builtin:other" ? 1 : 0;
+      const bOther = b.key === "builtin:other" ? 1 : 0;
+      if (aOther !== bOther) return aOther - bOther;
+      if (b.enabled !== a.enabled) return b.enabled - a.enabled;
+      if (b.total !== a.total) return b.total - a.total;
+      return a.name.localeCompare(b.name, "zh-CN");
+    });
+  }
+
+  isProjectExpanded(group, activeFilter, anyEnabled) {
+    if (activeFilter === group.key) return true;
+    const state = this.collapsedProjects || {};
+    if (Object.prototype.hasOwnProperty.call(state, group.key)) return !state[group.key];
+    return anyEnabled ? group.enabled > 0 : true;
+  }
+
+  toggleProjectGroup(group, activeFilter, anyEnabled, cx) {
+    if (!this.collapsedProjects) this.collapsedProjects = {};
+    const expanded = this.isProjectExpanded(group, activeFilter, anyEnabled);
+    this.collapsedProjects[group.key] = expanded;
+    cx.notify();
+  }
+
+  configureCompat(cx, args) {
+    if (this.busyId || this.batchView) return;
+    this.busyId = "herdr-client-compat";
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const path = home()+"/.config/herdr-app/mods/hualun-chat/bin/compat.py";
+        const result = await exec("python3", ["-B",path,...args], {timeout:15000});
+        if (result.code !== 0 || !JSON.parse(result.stdout).agent) throw new Error();
+        await this._doRefresh(cx);
+      } catch {
+        notify({title:"未确认设置生效，请核对 Agent 是否可用并刷新管家",level:"warning"});
+      } finally { this.busyId=""; cx.notify(); }
+    });
+  }
+
+  renderCompat(pal, s, busy) {
+    const actions = h_flex().gap(5).items_center()
+      .children([["codex","Codex"],["gemini","Gemini"],["claude","Claude"]].map(([id,label]) =>
+        this.renderActionBtn(pal,"compat-"+id,label,s.agent===id?"green":"",busy,
+          cx=>this.configureCompat(cx,["select",id])).tooltip("下次适配优先使用 "+label+"，服从管家暂停及接替设置")))
+      .child(this.renderActionBtn(pal,"compat-toggle",s.enabled?"暂停":"启用",s.enabled?"danger":"green",busy,
+        cx=>this.configureCompat(cx,[s.enabled?"pause":"resume"])).tooltip("只影响后续检查，不打断进行中的适配"));
+    return v_flex().id("bg-client-compat").w_full().px(9).py(7).gap(5).rounded(4)
+      .bg(pal.msgBg).border_1().border_color(pal.borderSoft)
+      .child(h_flex().w_full().items_center().justify_between()
+        .child(div().font_semibold().text_size(12).text_color(pal.text).child(s.name+" · "+s.engine+(s.enabled?"":" · 已暂停")))
+        .child(actions))
+      .child(div().text_size(11).text_color(pal.headSub).child(s.schedule))
+      .child(div().text_size(11).text_color(pal.navText).child(s.timeInfo).tooltip((s.history||[]).slice().reverse().join("\n")));
+  }
+
+  renderScheduleRow(pal, s, rowIdx) {
+    const busy = Boolean(this.busyId || this.batchView);
+    if (s.id === "herdr-client-compat") return this.renderCompat(pal,s,busy);
+    const canToggle = s.control?.kind === "launchd" || s.control?.kind === "hermes" || s.control?.kind === "project";
+    const enBg = pal.dark ? "#1b3a24" : "#e6f9ec";
+    const enFg = pal.dark ? "#7ee29a" : "#1f7a34";
+    const enBd = pal.dark ? "#2f6b41" : "#8fd19e";
+    const expBg = pal.dark ? "#4a1d1d" : "#fff1f0";
+    const expFg = pal.dark ? "#ff9c97" : "#cf1322";
+    const expBd = pal.dark ? "#8c3535" : "#f5b5b0";
+    return h_flex().id(`bg-s-${rowIdx}`).w_full().px(9).py(7).gap(8).items_center().rounded(4)
+      .bg(pal.msgBg).border_1().border_color(s.expired ? expBd : pal.borderSoft)
+      .when(!s.enabled && !s.expired, (row) => row.opacity(0.72))
+      .child(this.renderBadge(
+        s.expired ? "已过期" : (s.enabled ? "已启用" : "已暂停"),
+        s.expired ? expBg : (s.enabled ? enBg : pal.secTop),
+        s.expired ? expFg : (s.enabled ? enFg : pal.headSub),
+        s.expired ? expBd : (s.enabled ? enBd : pal.borderSoft)
+      ))
+      .child(v_flex().flex_1().min_w(0).gap(3)
+        .child(h_flex().gap(5).items_center().flex_wrap()
+          .child(div().min_w(0).text_size(12).font_semibold().text_color(pal.text).truncate().tooltip(s.name).child(s.name))
+          .when(Boolean(s.engine), (t) => t.child(this.renderBadge(s.engine, pal.dark ? "#2c2440" : "#f3edff", pal.dark ? "#d3bfff" : "#5b2c83", pal.dark ? "#54427a" : "#d9c6f7")))
+          .child(this.renderBadge(s.ownerName, pal.navBg, pal.navText, null))
+          .child(this.renderBadge(SOURCE_LABEL[s.source] || s.source, pal.secTop, pal.headSub, null)))
+        .child(h_flex().gap(8).items_center()
+          .child(div().text_size(11).text_color(pal.headSub).truncate().child(s.schedule))
+          .when(Boolean(s.timeInfo), (t) => t.child(div().flex_none().text_size(10.5).text_color(pal.headSub).child(`· ${s.timeInfo}`)))))
+      .child(h_flex().flex_none().gap(4).items_center()
+        .when(!canToggle, (t) => t.child(this.renderBadge("只读", pal.secTop, pal.headSub, pal.borderSoft)))
+        .when(Boolean(canToggle && !s.enabled), (t) => t.child(
+          this.renderActionBtn(pal, `bg-son-${rowIdx}`, this.busyId === s.id ? "…" : "启用", "green", busy, (cx) => { this.confirmAct = { action: "enable", item: s }; cx.notify(); })
+        ))
+        .when(Boolean(canToggle && s.enabled), (t) => t.child(
+          this.renderActionBtn(pal, `bg-soff-${rowIdx}`, this.busyId === s.id ? "…" : "暂停", "danger", busy, (cx) => { this.confirmAct = { action: "pause", item: s }; cx.notify(); })
+        ))
+        .when(Boolean(canToggle), (t) => t.child(
+          this.renderActionBtn(pal, `bg-sdel-${rowIdx}`, "🗑", "danger", busy, (cx) => { this.confirmAct = { action: "delete", item: s }; cx.notify(); })
+            .tooltip("停止并彻底删除此定时任务（移入废纸篓或备份后移除）")
+        )));
+  }
+
+  renderScheduleGroups(pal, schedules) {
+    const groups = this.groupSchedulesByProject(schedules);
+    const activeFilter = (this.filterProject && this.filterProject !== "all" && groups.some((g) => g.key === this.filterProject))
+      ? this.filterProject : "all";
+    const visibleGroups = activeFilter === "all" ? groups : groups.filter((g) => g.key === activeFilter);
+    const anyEnabled = groups.some((g) => g.enabled > 0);
+    const totalEnabled = groups.reduce((acc, g) => acc + g.enabled, 0);
+    const allExpanded = visibleGroups.length > 0 && visibleGroups.every((g) => this.isProjectExpanded(g, activeFilter, anyEnabled));
+    const enBg = pal.dark ? "#1b3a24" : "#e6f9ec";
+    const enFg = pal.dark ? "#7ee29a" : "#1f7a34";
+    const enBd = pal.dark ? "#2f6b41" : "#8fd19e";
+    const expBg = pal.dark ? "#4a1d1d" : "#fff1f0";
+    const expFg = pal.dark ? "#ff9c97" : "#cf1322";
+    const expBd = pal.dark ? "#8c3535" : "#f5b5b0";
+
+    let rowIdx = 0;
+    return v_flex().gap(7)
+      .child(h_flex().items_center().justify_between().gap(8).px(2)
+        .child(h_flex().items_center().gap(6).min_w(0)
+          .child(div().text_size(12).font_bold().text_color(pal.navText).child(`📅 定时任务 (${schedules.length})`))
+          .when(groups.length > 0, (t) => t.child(div().text_size(11).text_color(pal.headSub).child(`${totalEnabled} 启用 · ${groups.length} 个项目`))))
+        .when(activeFilter === "all" && groups.length > 1, (t) => t.child(
+          div().id("bg-pg-toggle-all").flex_none().px(7).h(20).flex().items_center().rounded(3).cursor_pointer()
+            .text_size(11).text_color(pal.headSub).border_1().border_color(pal.borderSoft).bg(pal.msgBg)
+            .hover((s) => s.opacity(0.85))
+            .on_click((_e, cx) => {
+              if (!this.collapsedProjects) this.collapsedProjects = {};
+              for (const g of groups) this.collapsedProjects[g.key] = allExpanded;
+              cx.notify();
+            })
+            .child(allExpanded ? "全部折叠" : "全部展开")
+        )))
+      .when(groups.length > 1, (t) => t.child(h_flex().w_full().gap(5).flex_wrap().items_center().px(2)
+        .child(this.renderChip(pal, "bg-pf-all", `全部 (${schedules.length})`, activeFilter === "all", (_e, cx) => {
+          this.filterProject = "all";
+          cx.notify();
+        }))
+        .children(groups.map((g, gi) => this.renderChip(
+          pal,
+          `bg-pf-${gi}`,
+          `${g.name} ${g.enabled}/${g.total}`,
+          activeFilter === g.key,
+          (_e, cx) => {
+            this.filterProject = activeFilter === g.key ? "all" : g.key;
+            cx.notify();
+          }
+        )))))
+      .when(schedules.length === 0, (b) => b.child(div().p(10).rounded(4).bg(pal.msgBg).border_1().border_color(pal.borderSoft)
+        .text_size(11.5).text_color(pal.headSub).child(this.loading ? "正在扫描…" : "当前筛选下没有定时任务")))
+      .children(visibleGroups.map((g, gi) => {
+        const expanded = this.isProjectExpanded(g, activeFilter, anyEnabled);
+        const startIdx = rowIdx;
+        rowIdx += g.items.length;
+        return v_flex().id(`bg-pg-${gi}`).w_full().rounded(5).border_1().border_color(pal.borderSoft).bg(pal.secTop).overflow_hidden()
+          .child(h_flex().id(`bg-pgh-${gi}`).w_full().px(10).py(6).gap(6).items_center().cursor_pointer()
+            .bg(pal.secTop).hover((s) => s.opacity(0.9))
+            .when(expanded, (h) => h.border_b(1).border_color(pal.borderSoft))
+            .on_click((_e, cx) => {
+              if (activeFilter === g.key) return;
+              this.toggleProjectGroup(g, activeFilter, anyEnabled, cx);
+            })
+            .child(div().flex_none().text_size(11).text_color(pal.headSub).child(expanded ? "▾" : "▸"))
+            .child(div().flex_1().min_w(0).text_size(12).font_bold().text_color(pal.navText).truncate().tooltip(g.name).child(g.name))
+            .when(g.expired > 0, (h) => h.child(this.renderBadge(`${g.expired} 过期`, expBg, expFg, expBd)))
+            .child(this.renderBadge(
+              `${g.enabled}/${g.total} 启用`,
+              g.enabled > 0 ? enBg : pal.msgBg,
+              g.enabled > 0 ? enFg : pal.headSub,
+              g.enabled > 0 ? enBd : pal.borderSoft
+            )))
+          .when(expanded, (box) => box.child(v_flex().p(6).gap(5).bg(pal.chatBg)
+            .children(g.items.map((s, idx) => this.renderScheduleRow(pal, s, startIdx + idx)))));
+      }));
   }
 }

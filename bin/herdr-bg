@@ -118,13 +118,9 @@ KNOWN_LABELS = [
     ("browser_harness", "浏览器自动化守护", "供后台 Agent 操控浏览器的守护进程"),
     ("media-workbench", "自媒体工作台", "内容发布、各平台播放数据与评论区定时抓取"),
     ("access-gateway", "外网访问网关", "本地服务的远程访问转发网关"),
-    ("wechat-butler", "微信管家监听", "后台监听微信消息并执行定时提醒"),
     ("knowledge-library-web", "Obsidian 知识库网页", "本地知识库网页浏览服务"),
     ("jianying-mcp", "剪映 MCP 桥接（豆包）", "豆包附带的剪映草稿控制接口，跟着豆包一起运行"),
     ("shared-sync", "全员共享规则同步", "每日自动清理过期的近期事项"),
-    ("x-outreach", "X 平台定时推广", "按计划去 X 评论区推广并发送汇报"),
-    ("boss-job", "求职自动化脚本", "定时检查求职投递状态"),
-    ("zili.bridge.worker", "字里桥（Chrome 网页收纳）", "Chrome「字里」插件把网页存入知识库的中转监听，平时 0 内存"),
     ("claude-wake", "一次性定时唤醒", "到点自动执行一次收尾任务，跑完自动删除自己"),
 ]
 
@@ -312,6 +308,165 @@ def match_owners(text: str, friends: list, cfg: dict) -> tuple:
         return primary["id"], primary["name"], ids, primary
 
     return None, "本地服务 / 未归属", [], None
+
+
+PROJECT_CONTAINER_DIRS = {
+    "项目", "projects", "project", "code", "workspace", "workspaces", "repos", "repo", "dev", "work",
+}
+HOME_NON_PROJECT_DIRS = {
+    "library", "applications", "desktop", "documents", "downloads", "movies", "music",
+    "pictures", "public", "tools", "bin", "tmp", "opt", "var", "usr", "system", "backups",
+}
+KNOWLEDGE_PROJECT_HINTS = (
+    "obsidian", "llm wiki", "shared_sync", "shared-sync", "知识库", "全员共享",
+)
+HERDR_PROJECT_HINTS = (
+    "herdr-center", "herdr-bg", "herdr-local-backup", "recycle-expire",
+    "cron_session_prune", "cron会话", ".config/herdr-app", "herdr-qq",
+)
+
+
+def project_hints(cfg):
+    """个人的项目关键词写在数据目录 bg-config.json 的 projectHints，不进代码：
+    [{"match": ["关键词"], "friendDirs": ["好友目录里的字"], "name": "项目名", "key": "可省"}]"""
+    out = []
+    raw = cfg.get("projectHints")
+    for r in raw if isinstance(raw, list) else []:
+        if not isinstance(r, dict) or not str(r.get("name") or "").strip():
+            continue
+        words = lambda k: tuple(str(x).strip().lower() for x in (r.get(k) if isinstance(r.get(k), list) else []) if str(x).strip())
+        if words("match"):
+            out.append((words("match"), words("friendDirs"), str(r["name"]).strip(), str(r.get("key") or "").strip()))
+    return out
+
+
+def _extract_project_from_paths(text: str) -> str:
+    if not text:
+        return ""
+    home_str = str(HOME).rstrip("/")
+    candidates = []
+    for raw_path in re.findall(r"/(?:[^\s\"'<>|;`\\]|\\ )+", text):
+        cleaned = raw_path.replace("\\ ", " ").rstrip(".,:;)]}")
+        if not cleaned.startswith(home_str + "/"):
+            continue
+        rel = cleaned[len(home_str) + 1:]
+        parts = [p for p in rel.split("/") if p]
+        if not parts:
+            continue
+        for i, seg in enumerate(parts[:-1]):
+            if seg.lower() in PROJECT_CONTAINER_DIRS and i + 1 < len(parts):
+                cand = parts[i + 1]
+                if cand and not cand.startswith("."):
+                    candidates.append(cand)
+                    break
+        else:
+            top = parts[0]
+            if not top.startswith(".") and top.lower() not in HOME_NON_PROJECT_DIRS:
+                candidates.append(top)
+    return candidates[0] if candidates else ""
+
+
+def _find_friend_project_by_keywords(friends: list, keywords: tuple) -> str:
+    for f in friends or []:
+        rc = f.get("realCwd") or f.get("cwd") or ""
+        if not rc:
+            continue
+        name = Path(rc).name
+        low = name.lower()
+        if any(k.lower() in low for k in keywords):
+            return name
+    return ""
+
+
+def infer_project(
+    match_text: str,
+    owner_friend: dict = None,
+    source: str = "",
+    raw_name: str = "",
+    cn_name: str = "",
+    cfg: dict = None,
+    friends: list = None,
+    project_dir: str = "",
+    head_text: str = "",
+) -> tuple:
+    """Infer stable (projectKey, projectName) for a scheduled task."""
+    cfg = cfg or {}
+    combined = f"{raw_name} {cn_name} {match_text}".strip()
+    decoded = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), combined)
+    low = decoded.lower()
+    head_low = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16)),
+        f"{raw_name} {cn_name} {head_text}".strip(),
+    ).lower()
+
+    # 1. Explicit rules in bg-config.json
+    custom_rules = cfg.get("projectRules") or []
+    if isinstance(custom_rules, list):
+        for r in custom_rules:
+            if not isinstance(r, dict):
+                continue
+            pat = str(r.get("match") or "").strip().lower()
+            pname = str(r.get("name") or "").strip()
+            if pat and pname and pat in low:
+                pkey = str(r.get("key") or f"proj:{pname}").strip()
+                return pkey, pname
+
+    # 2. Direct project directory (e.g. project reminders file under a friend's realCwd)
+    if project_dir:
+        pname = Path(project_dir).name
+        if pname:
+            return f"proj:{pname}", pname
+
+    # 3. Matched friend cwd path in text (longest prefix wins)
+    best_len = 0
+    best_name = ""
+    for f in friends or []:
+        for base in (f.get("realCwd"), f.get("cwd")):
+            if not base or len(base) < 4:
+                continue
+            if base in decoded and len(base) > best_len:
+                best_len = len(base)
+                best_name = Path(f.get("realCwd") or base).name
+    if best_name:
+        return f"proj:{best_name}", best_name
+
+    # 4. High-signal title/script hints (before scanning long prompt bodies for Obsidian paths)
+    if any(k in head_low for k in KNOWLEDGE_PROJECT_HINTS):
+        return "builtin:knowledge", "知识库与共享"
+    if any(k in head_low for k in HERDR_PROJECT_HINTS):
+        return "builtin:herdr", "Herdr 与后台"
+    for hints, friend_kw, fallback_name, hint_key in project_hints(cfg):
+        if any(h in head_low for h in hints):
+            matched_name = _find_friend_project_by_keywords(friends, friend_kw) or fallback_name
+            return hint_key or f"proj:{matched_name}", matched_name
+
+    # 5. Built-in shared categories across full command/prompt text
+    if any(k in low for k in KNOWLEDGE_PROJECT_HINTS):
+        return "builtin:knowledge", "知识库与共享"
+    if any(k in low for k in HERDR_PROJECT_HINTS):
+        return "builtin:herdr", "Herdr 与后台"
+
+    # 6. Standalone local project directory inferred from paths under HOME
+    extracted = _extract_project_from_paths(decoded)
+    if extracted:
+        return f"proj:{extracted}", extracted
+
+    # 7. Domain hints across full text
+    for hints, friend_kw, fallback_name, hint_key in project_hints(cfg):
+        if any(h in low for h in hints):
+            matched_name = _find_friend_project_by_keywords(friends, friend_kw) or fallback_name
+            return hint_key or f"proj:{matched_name}", matched_name
+
+    # 8. Owner friend's realCwd fallback
+    if owner_friend:
+        rc = owner_friend.get("realCwd") or owner_friend.get("cwd") or ""
+        if rc:
+            pname = Path(rc).name
+            if pname:
+                return f"proj:{pname}", pname
+
+    return "builtin:other", "其他 / 系统"
 
 
 def fmt_etime(etime: str) -> str:
@@ -586,6 +741,7 @@ def scan_launch_agents(friends: list, cfg: dict, ps_table: dict, launchctl_map: 
             if has_watch:
                 sched_parts.append("监听目录变化")
             time_note = plist_last_activity(d, p)
+            proj_key, proj_name = infer_project(match_text, owner_friend, "launchd", short_key, cn_name, cfg, friends)
             schedules.append({
                 "id": f"launchd:{label}",
                 "modelRefs": model_refs(match_text),
@@ -602,6 +758,8 @@ def scan_launch_agents(friends: list, cfg: dict, ps_table: dict, launchctl_map: 
                 "ownerId": owner_id,
                 "ownerIds": owner_ids,
                 "ownerName": owner_name,
+                "projectKey": proj_key,
+                "projectName": proj_name,
                 "control": {"kind": "launchd", "label": label, "plist": str(p)},
             })
 
@@ -647,6 +805,7 @@ def scan_crontab(friends: list, cfg: dict, now: datetime) -> list:
         expr = " ".join(parts[:5])
         cmd = parts[5]
         owner_id, owner_name, owner_ids, owner_friend = match_owners(cmd, friends, cfg)
+        proj_key, proj_name = infer_project(cmd, owner_friend, "crontab", cmd[:44], cmd[:44], cfg, friends)
         out.append({
             "id": f"crontab:{idx}",
             "modelRefs": model_refs(cmd),
@@ -663,6 +822,8 @@ def scan_crontab(friends: list, cfg: dict, now: datetime) -> list:
             "ownerId": owner_id,
             "ownerIds": owner_ids,
             "ownerName": owner_name,
+            "projectKey": proj_key,
+            "projectName": proj_name,
             "control": None,
         })
     return out
@@ -690,6 +851,10 @@ def scan_hermes_cron(friends: list, cfg: dict, now: datetime) -> list:
         else:
             expr = str(sched)
         prompt = str(j.get("prompt") or j.get("command") or "")
+        script_val = str(j.get("script") or "")
+        workdir_val = str(j.get("workdir") or "")
+        skills_raw = j.get("skills") or j.get("skill") or ""
+        skills_str = " ".join(str(x) for x in skills_raw) if isinstance(skills_raw, list) else str(skills_raw)
         owner_id, owner_name, owner_ids, owner_friend = match_owners(f"{name} {prompt}", friends, cfg)
         if not owner_id:
             owner_name = "Hermes 定时引擎"
@@ -699,6 +864,9 @@ def scan_hermes_cron(friends: list, cfg: dict, now: datetime) -> list:
             engine = f"Hermes · {model_tag}"
         last_run = j.get("last_run_at") or j.get("lastRunAt") or ""
         time_info = f"上次运行 {str(last_run)[:16]}" if last_run else ""
+        proj_head = f"{script_val} {workdir_val} {skills_str}"
+        proj_match = f"{name} {proj_head} {prompt}"
+        proj_key, proj_name = infer_project(proj_match, owner_friend, "hermes", job_id, name, cfg, friends, head_text=proj_head)
         out.append({
             "id": f"hermes:{job_id}",
             "modelRefs": model_refs(f"{name} {prompt} {j.get('command','')} {model_tag}"),
@@ -715,6 +883,8 @@ def scan_hermes_cron(friends: list, cfg: dict, now: datetime) -> list:
             "ownerId": owner_id,
             "ownerIds": owner_ids,
             "ownerName": owner_name,
+            "projectKey": proj_key,
+            "projectName": proj_name,
             "control": {"kind": "hermes", "id": job_id},
         })
     return out
@@ -786,6 +956,7 @@ def scan_project_schedules(friends: list, now: datetime) -> list:
                     sched_str = str(sched_val or "项目内定时")
                     engine_tag = "纯脚本 · 零Token" if it.get("run") else detect_engine(raw_text, "project", primary)
                     item_id = str(it.get("id") if it.get("id") is not None else idx)
+                    proj_key, proj_name = infer_project(f"{fp} {raw_text}", primary, "project", item_id, title, None, friends, project_dir=rc)
                     out.append({
                         "id": f"project:{fp}:{item_id}",
                         "modelRefs": model_refs(f"{raw_text} {it.get('run','')} {it.get('command','')} {it.get('model','')}"),
@@ -802,6 +973,8 @@ def scan_project_schedules(friends: list, now: datetime) -> list:
                         "ownerId": primary["id"],
                         "ownerIds": owner_ids,
                         "ownerName": primary["name"],
+                        "projectKey": proj_key,
+                        "projectName": proj_name,
                         "control": {"kind": "project", "file": str(fp), "id": item_id},
                     })
     return out
@@ -859,6 +1032,29 @@ def scan_extra_processes(friends: list, cfg: dict, ps_table: dict, claimed_pids:
     return out
 
 
+def compat_schedule(data_dir):
+    path = data_dir/"client-compat.json"
+    if not path.is_file():
+        return []
+    try:
+        state = json.loads(path.read_text())
+        source = state["agent"]
+        routes = data_dir/"model-switch.json"
+        target = json.loads(routes.read_text()).get(source,source) if routes.exists() else source
+        labels = {"codex":"Codex","gemini":"Gemini","claude":"Claude"}
+        engine = labels[source] + (" → "+labels.get(target,"不可用") if source!=target else "")
+        active = state.get("active") or {}
+        latest = "、".join(state.get("issues",[])) or state.get("last","")
+        return [dict(id="herdr-client-compat", name="客户端升级适配", projectKey="proj:Herdr",
+                     projectName="Herdr", source="Herdr", enabled=state["enabled"], expired=False,
+                     ownerName="管家",ownerId=None,control=None,engine=engine,
+                     status="running" if active else "idle", agent=source,
+                     schedule="启动及每小时 · 上次检查 "+state.get("checked","尚未运行"),
+                     timeInfo=latest, history=state.get("history",[]))]
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):
+        return []
+
+
 def collect_scan():
     now = datetime.now()
     data_dir = get_data_dir()
@@ -869,6 +1065,7 @@ def collect_scan():
 
     la_scheds, la_daemons, claimed_pids = scan_launch_agents(friends, cfg, ps_table, launchctl_map, now)
     schedules = la_scheds + scan_crontab(friends, cfg, now) + scan_project_schedules(friends, now) + scan_hermes_cron(friends, cfg, now)
+    schedules.extend(compat_schedule(data_dir))
     daemons = la_daemons + scan_extra_processes(friends, cfg, ps_table, claimed_pids)
 
     daemons.sort(key=lambda x: (not x["running"], -x["memoryMb"], x["name"]))

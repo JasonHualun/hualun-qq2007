@@ -310,5 +310,88 @@ class Bulk(unittest.TestCase):
             self.assertEqual(list(bg.idle_models(["small"])), ["small"])
 
 
+class ProjectClassification(unittest.TestCase):
+    def test_infer_project_priority_and_rules(self):
+        home = str(bg.HOME)
+        friends = [
+            {"id": "f1", "name": "生活助手", "cwd": f"{home}/work/示例甲", "realCwd": f"{home}/work/示例甲"},
+            {"id": "f2", "name": "媒体助手", "cwd": f"{home}/work/示例乙", "realCwd": f"{home}/work/示例乙"},
+        ]
+        # 1. Custom projectRules take precedence
+        cfg = {"projectRules": [{"match": "special-job", "key": "custom:ops", "name": "运维专项"}]}
+        self.assertEqual(
+            bg.infer_project(f"{home}/work/示例甲/run.sh", friends[0], "launchd", "special-job", "特别任务", cfg, friends),
+            ("custom:ops", "运维专项"),
+        )
+        # 2. Direct project_dir (project reminders)
+        self.assertEqual(
+            bg.infer_project("提醒", friends[0], "project", "1", "打卡", {}, friends, project_dir=f"{home}/work/示例甲"),
+            ("proj:示例甲", "示例甲"),
+        )
+        # 3. Matched friend cwd path in launchd command
+        self.assertEqual(
+            bg.infer_project(f"com.demo.feed {home}/work/示例乙/scripts/ingest.py", friends[1], "launchd", "feed", "入库", {}, friends),
+            ("proj:示例乙", "示例乙"),
+        )
+        # 4. Built-in Knowledge & Herdr categories
+        self.assertEqual(
+            bg.infer_project(f"{home}/Documents/Obsidian Vault/LLM Wiki/shared/shared_sync.py", None, "launchd", "shared-sync", "全员共享规则同步", {}, friends),
+            ("builtin:knowledge", "知识库与共享"),
+        )
+        self.assertEqual(
+            bg.infer_project(f"{home}/.local/bin/herdr-center expire", None, "launchd", "recycle-expire", "回收站到期转送", {}, friends),
+            ("builtin:herdr", "Herdr 与后台"),
+        )
+        hints = {"projectHints": [
+            {"match": ["daily_checkin"], "friendDirs": ["示例甲"], "name": "示例甲"},
+            {"match": ["daily_digest"], "friendDirs": ["不存在"], "name": "示例乙"},
+            {"match": "写错的格式", "name": "忽略"}, None]}
+        # 5. Title/script domain hints win over Obsidian references in long Hermes prompts
+        self.assertEqual(
+            bg.infer_project("每日打卡 请读取 Obsidian Vault 里的日记", None, "hermes", "j1", "每日打卡", hints, friends, head_text="daily_checkin.py"),
+            ("proj:示例甲", "示例甲"),
+        )
+        self.assertEqual(
+            bg.infer_project("每日汇总", None, "hermes", "j2", "每日汇总", hints, friends, head_text="daily_digest.sh"),
+            ("proj:示例乙", "示例乙"),
+        )
+        # 6. Standalone project directory under HOME or container folder, ignoring Library/dotfiles
+        self.assertEqual(
+            bg.infer_project(f"/bin/zsh {home}/示例丙/scripts/run.sh", None, "launchd", "job-run", "示例脚本", {}, friends),
+            ("proj:示例丙", "示例丙"),
+        )
+        self.assertEqual(
+            bg.infer_project(f"python3 {home}/Documents/Projects/alpha-bot/main.py", None, "launchd", "alpha", "Alpha", {}, friends),
+            ("proj:alpha-bot", "alpha-bot"),
+        )
+        self.assertEqual(
+            bg.infer_project(f"python3 {home}/Library/Application Support/misc/run.py", None, "launchd", "misc", "杂项脚本", {}, friends),
+            ("builtin:other", "其他 / 系统"),
+        )
+
+    def test_scan_sources_emit_project_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            proj_dir = base / "demo-life"
+            proj_dir.mkdir()
+            (proj_dir / "schedules.json").write_text(json.dumps([{"id": "r1", "name": "喝水提醒", "cron": "0 9 * * *"}]), encoding="utf-8")
+            jobs_file = base / "jobs.json"
+            jobs_file.write_text(json.dumps({"jobs": [
+                {"id": "h1", "name": "cron会话月清理", "script": "cron_session_prune.sh", "schedule": "0 3 1 * *", "enabled": True},
+                {"id": "h2", "name": "普通日报", "schedule": "0 8 * * *", "enabled": False, "state": "paused"},
+            ]}), encoding="utf-8")
+            friends = [{"id": "b1", "name": "Bot", "realCwd": str(proj_dir)}]
+            now = bg.datetime.now()
+            proj_rows = bg.scan_project_schedules(friends, now)
+            self.assertEqual(len(proj_rows), 1)
+            self.assertEqual(proj_rows[0]["projectKey"], "proj:demo-life")
+            self.assertEqual(proj_rows[0]["projectName"], "demo-life")
+            with patch.object(bg, "HERMES_JOBS_FILE", jobs_file):
+                hermes_rows = bg.scan_hermes_cron(friends, {}, now)
+            by_id = {r["rawName"]: r for r in hermes_rows}
+            self.assertEqual((by_id["h1"]["projectKey"], by_id["h1"]["projectName"]), ("builtin:herdr", "Herdr 与后台"))
+            self.assertEqual((by_id["h2"]["projectKey"], by_id["h2"]["projectName"]), ("builtin:other", "其他 / 系统"))
+
+
 if __name__ == "__main__":
     unittest.main()

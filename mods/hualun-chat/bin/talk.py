@@ -1789,6 +1789,14 @@ def codex_side_answer(path, question):
 def codex_side_screen(text):
     """0.177.4 右栏只有在获得焦点时才在右下角显示快捷键。隐藏标签仍占用记录。"""
     lines = text.splitlines()
+    # 新版确认框覆盖在右栏上方，底下仍能读到输入框，必须先判菜单。
+    if "This will remove it from Side chats" in text and "Archive this session?" in text:
+        if all(x in text for x in ("1. No, don't archive", "2. Yes, archive", "enter select", "esc back")):
+            if "› 1. No, don't archive" in text:
+                return "archive-no"
+            if "› 2. Yes, archive" in text:
+                return "archive-yes"
+        return ""
     if all(x in text for x in ("This will remove it from Side chats", "Enter confirm", "Cancel", "Archive")):
         return "confirm"
     if all(x in text for x in ("Side from main thread", "⌃c to archive", "Ask a follow-up question")):
@@ -1806,18 +1814,19 @@ def codex_side_screen(text):
 
 def close_codex_side(addr, pid, side_id, *, opened=None):
     import time
-    failed = {"ok": False, "error": "未确认旁问已关闭，请在终端核对右栏。消息仍在排队"}
+    failed = {"ok": False, "error": "未确认追问已关闭。请在终端核对右栏的归档提示，消息仍在排队"}
     if os.environ.get("HC_TERMINAL_ID") or not re.fullmatch(r"t[a-z0-9]+", addr):
         return failed
     def hc(*args):
         return subprocess.check_output(["hc", *args], text=True, timeout=3, stderr=subprocess.DEVNULL)
 
-    def current():
+    def current(after_close=False):
         g = json.loads(hc("get", addr, "--json"))
         status = g.get("status") or {}
         return (g.get("address", addr) == addr and g.get("state") == "live"
                 and str((g.get("foreground") or {}).get("pid")) == str(pid)
-                and status.get("app") == "codex" and status.get("state") in ("idle", "done"))
+                and status.get("app") == "codex" and (status.get("state") in ("idle", "done")
+                    or (after_close and status.get("state") == "working")))
 
     def screen():
         if not current() or codex_side_pair(codex_open_records(pid)) != pair:
@@ -1836,21 +1845,28 @@ def close_codex_side(addr, pid, side_id, *, opened=None):
             hc("keys", addr, "ctrl+x", "right")
             time.sleep(0.35)
             mode = screen()
-        if mode not in ("focused", "legacy"):
-            return failed
-        hc("keys", addr, "ctrl+c")
-        time.sleep(0.5)
-        if screen() != "confirm":
-            return failed
-        hc("keys", addr, "right")
-        time.sleep(0.2)
-        if screen() != "confirm":
+        if mode in ("focused", "legacy"):
+            hc("keys", addr, "ctrl+c")
+            time.sleep(0.5)
+            mode = screen()
+        if mode == "confirm":
+            hc("keys", addr, "right")
+            time.sleep(0.2)
+            if screen() != "confirm":
+                return failed
+        elif mode in ("archive-no", "archive-yes"):
+            if mode == "archive-no":
+                hc("keys", addr, "down")
+                time.sleep(0.25)
+            if screen() != "archive-yes":
+                return failed
+        else:
             return failed
         hc("keys", addr, "enter")
         for _ in range(5):
             time.sleep(0.4)
             remaining = codex_open_records(pid)
-            if len(remaining) == 1 and remaining[0][1].get("id") == pair[0] and current():
+            if len(remaining) == 1 and remaining[0][1].get("id") == pair[0] and current(after_close=True):
                 return {"ok": True}
     except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
         pass
@@ -1954,6 +1970,7 @@ def btw_codex(addr, pid, question):
             return fail("未确认旁问结果，" + warning)
         if close_codex_side(addr, pid, pair[2], opened=pair)["ok"]:
             return {"ok": True, "text": answer}
+        warning = "追问已回答，未确认归档。请点「关闭旁问」，如仍失败请检查 Codex 右栏界面是否变化"
     except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
         pass
     if answer:

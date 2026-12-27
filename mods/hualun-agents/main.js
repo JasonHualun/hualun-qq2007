@@ -1392,7 +1392,34 @@ export default class Agents extends View {
       this.cx0?.notify?.();
     }).catch(() => {});
     cx.timer.after(120000, wtCheck);
-    cx.timer.every(3600000, wtCheck);
+    // 任务登记、派活去重和回报保存在管家数据目录。仅运行中等待回报。
+    const showCompat = state => {
+      const key = "compat.lastNotice";
+      const body = [state.last,...(state.issues||[])].filter(Boolean).join("\n");
+      if (body && localStorage.getItem(key) !== body) {
+        if (state.history?.length > 1 || state.issues?.length)
+          notify({title:"客户端升级适配",body,level:/受阻|未确认|未回报|未完成|需检查|无法/.test(body)?"warning":"info"});
+        localStorage.setItem(key,body);
+      }
+      if (state.active && !this.compatWaiting) {
+        this.compatWaiting = true;
+        cx.timer.after(15000,async () => {
+          this.compatWaiting = false;
+          try { showCompat(JSON.parse(await dread("client-compat.json"))); }
+          catch { notify({title:"升级适配回报读取失败，请查看管家",level:"warning"}); }
+        });
+      }
+    };
+    const checkClients = async () => {
+      if (window()?.platform === "windows") return;
+      try {
+        const r = await exec("python3", ["-B", TALK().replace(/talk\.py$/, "compat.py"), "tick"], {timeout:90000});
+        if (r.code !== 0) throw new Error();
+        showCompat(JSON.parse(r.stdout));
+      } catch { notify({title:"客户端升级检查未完成，请查看管家",level:"warning"}); }
+    };
+    cx.timer.after(15000, checkClients);
+    cx.timer.every(3600000, () => { wtCheck(); checkClients(); });
     // 每日本机备份：好友名单、记忆本、人设等（只在本机，不上传），脚本是本 mod 自带的 bin/backup.py。
     // 个人设置 backup.enabled=false 可关；每 6 小时看一次，当天已有就跳过。
     const backup = () => PERSONAL_READY.then((p) => (p.backup?.enabled === false ? null

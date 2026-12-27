@@ -55,6 +55,11 @@ try {
 // 换皮肤：下面代码里写的是冰蓝配色，显示时按当前皮肤换成对应颜色（皮肤表在 hualun-agents 的 SKINS）
 const SKIN_KEY = {"#ffffff": "msgBg", "#2475c9": "primary", "#2f84d4": "barBot", "#17579d": "barBorder", "#175599": "primaryDark", "#15569c": "primaryDark", "#14365a": "btnText", "#5b7898": "headSub", "#6f8aa4": "headSub", "#79a7d4": "border", "#7aaed8": "border", "#8abae8": "border", "#4b8bc5": "btnBorder", "#e6f2ff": "navBg", "#e8f3ff": "navBg", "#e4f2fd": "navBg", "#9cc3e6": "borderSoft", "#b8d4ee": "borderSoft", "#a9cbea": "borderSoft", "#b5d4f0": "borderSoft", "#a6c9e8": "secBorder", "#0b2c52": "headText", "#f3f9ff": "headTop", "#f7fbff": "headTop", "#f6fbff": "toolTop", "#dbeeff": "btnBot", "#d4e8fa": "btnBot", "#f5faff": "btnTop", "#fbfdff": "btnTop", "#f3f8fd": "btnTop", "#174370": "navText", "#eff7fe": "chatBg", "#eef7ff": "codeBg", "#eef5fc": "secTop", "#e1f0fc": "secTop", "#cde2f5": "secBot", "#cce4f8": "secBot", "#e2f0fc": "toolBot", "#dceefc": "codeHead", "#d7ebfb": "headBot", "#0b5cb8": "aiColor"};
 // AI 消息里出现的文档路径（.md/.txt），在气泡下面显示成「📝 文件名 · 批注」小卡片，点了在右侧面板「批注」页打开（hualun-drawer 看 shared("hualun.openDoc")）。
+const showChatDoc = (path) => {
+  setShared("hualun.openDoc", { path, t: Date.now() });
+  run("layout.select", { stack: "panel-body", child: "drawer" });
+  run("layout.show", { id: "panel" });
+};
 const DOC_RE = /(?:~|\/Users|\/Volumes|\/private|\/tmp)\/[^\n`*<>"|\[\]]*?\.(?:md|markdown|txt)(?=$|[\s`*，。、；）)：:!！?？)#])/gm;
 const docPaths = (t) => {
   const out = [];
@@ -695,9 +700,7 @@ export default class Chat extends View {
       const ts = Number(last.ts || 0);
       if (!ts || Date.now() / 1000 - ts > 120) return;
     }
-    setShared("hualun.openDoc", { path: fresh[0], t: Date.now() });
-    run("layout.select", { stack: "panel-body", child: "drawer" });
-    run("layout.show", { id: "panel" });
+    showChatDoc(fresh[0]);
   }
 
   setTaskPanel(key, plan, blocked = false) {
@@ -752,6 +755,7 @@ export default class Chat extends View {
       try {
         const g = currentChatTerm(JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout));
         if (myReq !== this.reqId) return;
+        this.docFolder = { addr, cwd: g.foreground?.cwd || g.cwd };
         if (g.foreground?.pid && !shellOf(g) && !providerOf(g)) {
           this.msgs = []; this.stamp = "";
           this.note = "无法核验当前对话身份。";
@@ -925,7 +929,9 @@ export default class Chat extends View {
         }
         // 排队消息自动发：必须放在 this.msgs = msgs 更新之后，并用最新 msgs 拍快照，避免快照滞后导致排队消息被误消。
         if (this.expireStaleQueued(addr, g)) cx.notify();
-        if (!this.working && !this.asleep && (st !== "blocked" || retryable(g) || await isFalseAgyBlocked(addr, g))) this.flushWaiting(cx, addr, msgs);
+        const afterSide = isCodex && data.sideOpen === false && data.question?.id && st === "working";
+        if ((!this.working || afterSide) && !this.asleep && (st !== "blocked" || retryable(g) || await isFalseAgyBlocked(addr, g)))
+          this.flushWaiting(cx, addr, msgs, this.working);
         // 只在聊天记录与发送队列都已更新后采样。轮次 ID 去重，渲染和 Tab 均不发请求。
         if (myReq === this.reqId && this.predictionSource && !shared("hualun.group")?.parent && this.target() === addr) {
           this.requestPrediction(cx, this.predictionSource);
@@ -1337,6 +1343,21 @@ export default class Chat extends View {
   openLink(cx, url) {
     const raw = String(url || "").trim();
     if (!raw) return;
+    // 相对文档链接属于消息所在会话，不能交给系统按 Herdr 进程目录解析。
+    const localFile = /^file:\/\/(?:localhost)?\//i;
+    if (localFile.test(raw) || !/^(?:[a-z][\w+.-]*:|\/\/)/i.test(raw)) {
+      let doc = raw.replace(localFile, "/").split(/[?#]/, 1)[0];
+      try { doc = decodeURIComponent(doc); } catch {}
+      if (/\.(?:md|markdown|txt)$/i.test(doc)) {
+        if (doc.startsWith("~/")) doc = home() + doc.slice(1);
+        if (!doc.startsWith("/")) {
+          const cwd = this.docFolder?.addr === this.shown && this.docFolder?.cwd;
+          if (!cwd || !cwd.startsWith("/")) return notify({ title: "找不到这条消息的工作目录，请使用完整文档路径", level: "warning" });
+          doc = cwd.replace(/\/+$/, "") + "/" + doc.replace(/^\.\//, "");
+        }
+        return showChatDoc(doc);
+      }
+    }
     if (/^file:\/\//i.test(raw)) {
       let p = raw.replace(/^file:\/\/localhost/i, "").replace(/^file:\/\//i, "").replace(/#[^#]*$/, "");
       try { p = decodeURIComponent(p); } catch {}
@@ -1761,13 +1782,13 @@ export default class Chat extends View {
   }
 
   // 把指定对话本地排队区（waiting）的第一条消息发出去（仅在当前无在途消息时触发）。
-  flushWaiting(cx, addr, freshMsgs = null) {
+  flushWaiting(cx, addr, freshMsgs = null, onlySide = false) {
     if (wakeOf(addr) || this.codexSide.has(addr) || this.sideRunning.has(addr)) return;
     const q = this.pendingByAddr.get(addr);
     if (!q || !q.length) return;
     if (q.some((p) => p.status === "sending" || p.status === "queued")) return;
     const next = q.find((p) => p.status === "waiting");
-    if (!next || next.paused) return;
+    if (!next || next.paused || (onlySide && !next.waitedForSide)) return;
     if (codexItem(next) && q.slice(0, q.indexOf(next)).some((p) => p.status === "failed")) return;
     const snap = this.snapshotBase(addr, freshMsgs);
     next.baseMeCount = snap.baseMeCount;
@@ -1788,8 +1809,12 @@ export default class Chat extends View {
           const gr = await exec("hc", ["get", key, "--json"]);
           const g = JSON.parse(gr.stdout);
           if (q.some(codexItem)) {
-            if (this.sideRunning.has(key) || g.status?.app !== "codex" || !g.foreground?.pid || !["idle", "done"].includes(stateOf(g))) return;
+            const waitingSide = q.find(p => p.status === "waiting")?.waitedForSide;
+            if (this.sideRunning.has(key) || g.status?.app !== "codex" || !g.foreground?.pid ||
+                !(["idle", "done"].includes(stateOf(g)) || (waitingSide && stateOf(g) === "working"))) return;
+            if (stateOf(g) === "working" && !this.codexSide.has(key)) return;
             if (!await this.checkCodexTarget(key, g.foreground.pid, false, g)) return;
+            if (stateOf(g) === "working") return this.flushWaiting(cx, key, null, true);
             if (q.some((p) => p.status === "queued" || p.status === "failed")) {
               const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
               const result = await readTranscript(script, "codex", String(g.foreground.pid), g.cwd || "", String(g.created_ms || 0));
@@ -1923,6 +1948,14 @@ export default class Chat extends View {
           const ready = Boolean(pid && (!item.codexSession || session)) &&
             await this.checkCodexTarget(item.addr, pid, checked.turn === 0, checked, identity);
           if (item.attempt !== attempt) return;
+          // 主线等拍板时仍显示 working。只恢复被旁问拦住的普通消息，先重新核实主线确实有待答问题。
+          let waitingForAnswer = false;
+          if (ready && autoFlush && item.waitedForSide && effSt === "working") {
+            const check = await exec("python3", [`${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`, "codex-question", String(pid)], {timeout:6000});
+            if (item.attempt !== attempt) return;
+            const q = check.code === 0 && JSON.parse(check.stdout || "null");
+            waitingForAnswer = Boolean(q?.id && !q.sideOpen);
+          }
           if (ready) {
             const latest = await exec("hc", ["get", item.addr, "--json"]);
             if (latest.code !== 0) throw new Error("Codex 会话已变化，请核对目标");
@@ -1934,7 +1967,7 @@ export default class Chat extends View {
               throw new Error("Codex 会话已变化，请核对目标");
             effSt = stateOf(lastG);
           }
-          if (!ready || this.codexSide.has(item.addr) || this.sideRunning.has(item.addr) || (effSt === "working" && autoFlush)) {
+          if (!ready || this.codexSide.has(item.addr) || this.sideRunning.has(item.addr) || (effSt === "working" && autoFlush && !waitingForAnswer)) {
             item.status = "waiting";
             item.targetWait = !ready && !this.codexSide.has(item.addr) && !this.sideRunning.has(item.addr);
             this.saveCodexOutbox();
@@ -2542,6 +2575,7 @@ export default class Chat extends View {
       baseMeCount,
       baseTail,
       codexPid,
+      waitedForSide: Boolean(codexPid && (this.codexSide.has(to) || this.sideRunning.has(to))),
       codexSession: codexPid ? this.codexTarget.session : null,
       isCodexTarget,
       paused: Boolean(isCodexTarget && queue.some((p) => p.status === "waiting" && p.paused)),
@@ -2771,11 +2805,7 @@ export default class Chat extends View {
             .children(docPaths(m.text).map((p, j) => div().id(`doc-${this.shown || "c"}-${i}-${j}`).px(8).h(24).flex().items_center().rounded(4).cursor_pointer()
               .border_1().border_color(skc("#7aaed8")).bg(skc("#e6f2ff")).text_size(11.5).font_semibold().text_color(skc("#175599"))
               .hover((s) => s.bg(skc("#dbeeff"))).tooltip(`在右侧面板「批注」里打开：${p}`)
-              .on_click(() => {
-                setShared("hualun.openDoc", { path: p, t: Date.now() });
-                run("layout.select", { stack: "panel-body", child: "drawer" });
-                run("layout.show", { id: "panel" });
-              })
+              .on_click(() => showChatDoc(p))
               .child(`📝 ${p.split("/").pop()} · 批注`))));
         }
         if ((m.media?.length ?? 0) > 0) {
@@ -2996,7 +3026,7 @@ export default class Chat extends View {
       .child(head)
       .when(Boolean(showSide), el => el.child(h_flex().mx(8).mt(4).px(9).py(4).gap(8).items_center()
         .bg("#fff3c4").text_color("#7a3d00").text_size(12).rounded(4)
-        .child(div().flex_1().child("旁问仍在右栏，关闭并归档后会继续发送排队消息"))
+        .child(div().flex_1().child("临时追问还开着。关闭后返回主聊天，继续处理排队消息"))
         .child(tbtn("ct-close-side", "关闭旁问", cx => this.closeCodexSide(cx, side)).bg(pal.msgBg))))
       .when(Boolean(wake) && !trustCardShown(curAddr, wake), el => el.child(this.wakeBanner(curAddr, wake)))
       .when(Boolean(planBar), (el) => el.child(planBar))

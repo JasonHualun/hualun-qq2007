@@ -62,9 +62,9 @@ function fixture(count = 3) {
   };
   const input = {raw:"",focused:false,value(){return this.raw},set_value(v){this.raw=v},
     focus(){this.focused=true},blur(){this.focused=false}};
-  const Decide = Function("View","shared","setShared","run","div","v_flex","h_flex","Input","TextView","theme",
+  const Decide = Function("View","shared","setShared","run","div","v_flex","h_flex","Input","TextView","theme","focused",
     decide.slice(decide.indexOf("const SKIN_KEY")).replace("export default class Decide","return class Decide"))(
-      class {}, shared,setShared,run,div,div,div,{new:div},{markdown:div},()=>({}));
+      class {}, shared,setShared,run,div,div,div,{new:div},{markdown:div},()=>({}),()=>null);
   const d = new Decide();
   d.say = input;
   a.readChoice = function(target) {

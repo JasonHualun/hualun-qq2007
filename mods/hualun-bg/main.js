@@ -80,6 +80,49 @@ export default class HualunBg extends View {
     return `${home()}/.local/bin/herdr-bg`;
   }
 
+  // Only watch services that supplied a snapshot at the last scan.
+  async refreshHealth(cx, discover = false) {
+    if (this.center || this.tab === "schedules" && !discover) return;
+    const data = this.data;
+    let changed = false;
+    await Promise.all(data.daemons.map(async d => {
+      const label = d.control?.label;
+      if (!d.running || d.control?.kind !== "launchd" || typeof label !== "string" ||
+          !/^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}$/.test(label) || label.includes("..") ||
+          (!discover && !d.hasHealth)) return;
+      let raw;
+      try { raw = await readTextFile(`${home()}/Library/Logs/${label}.health.json`); } catch {}
+      if (raw != null) d.hasHealth = true;
+      if (!d.hasHealth) return;
+      let health = null;
+      try {
+        const h = JSON.parse(raw);
+        const age = Date.now() / 1000 - h.at;
+        if (Number.isFinite(h.at) && age >= 0 && age <= 90 && typeof h.phone === "boolean") {
+          health = [h.phone, h.wechat, h.model].map(x => typeof x === "boolean" ? x : null);
+        }
+      } catch {}
+      if (d.health === undefined || String(d.health) !== String(health)) {
+        d.health = health;
+        changed = true;
+      }
+    }));
+    if (changed && data === this.data) cx.notify();
+  }
+
+  healthBadges(d, pal) {
+    if (!d.hasHealth) return [];
+    if (!d.health) return [this.renderBadge("自检未知", pal.secTop, pal.headSub, null)];
+    const titles = [["手机", "已连接", "断开"], ["微信进程", "运行中", "未运行"], ["模型", "可用", "不可用"]];
+    return titles.map(([name, ok, fail], i) => {
+      const value = d.health[i];
+      if (value == null) return this.renderBadge(name + "未知", pal.secTop, pal.headSub, null);
+      return value
+        ? this.renderBadge(name + ok, pal.dark ? "#1b3a24" : "#e6f9ec", pal.dark ? "#93e7b1" : "#1f7a34", null)
+        : this.renderBadge(name + fail, pal.dark ? "#4a1d1d" : "#fff1f0", pal.dark ? "#ffc4bd" : "#b42318", null);
+    });
+  }
+
   async _doRefresh(cx) {
     this.loading = true;
     this.error = "";
@@ -90,6 +133,7 @@ export default class HualunBg extends View {
       const parsed = JSON.parse(text || "{}");
       if (parsed && Array.isArray(parsed.schedules) && Array.isArray(parsed.daemons)) {
         this.data = parsed;
+        await this.refreshHealth(cx, true);
       } else {
         this.error = parsed?.error || "扫描返回格式异常";
       }
@@ -650,7 +694,9 @@ export default class HualunBg extends View {
     if (this.jobTimer || this.modelsOnly || !cx?.timer) return;
     const bin=home()+"/.local/bin/herdr-center";
     this.jobTick=0;
+    let healthTick = 0;
     const poll=async ctx=>{
+      if (++healthTick % 10 === 0) await this.refreshHealth(ctx);
       try {
         // 平时只读进度文件；每隔一阵让后台核对一次进程是否还在。
         if(!this.jobFile || this.jobTick++%20===0){
@@ -1636,6 +1682,7 @@ export default class HualunBg extends View {
               .child(v_flex().flex_1().min_w(0).gap(3)
                 .child(h_flex().gap(5).items_center().flex_wrap()
                   .child(div().text_size(12).font_semibold().text_color(pal.text).child(d.name))
+                  .children(this.healthBadges(d, pal))
                   .when(Boolean(d.engine), (t) => t.child(this.renderBadge(d.engine, pal.dark ? "#2c2440" : "#f3edff", pal.dark ? "#d3bfff" : "#5b2c83", pal.dark ? "#54427a" : "#d9c6f7")))
                   .child(this.renderBadge(d.ownerName, pal.navBg, pal.navText, null)))
                 .child(h_flex().gap(8).items_center()

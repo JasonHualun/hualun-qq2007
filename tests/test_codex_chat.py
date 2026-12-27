@@ -1,4 +1,4 @@
-import json,sys,unittest
+import json,sqlite3,sys,unittest
 import shutil,subprocess,tempfile
 from unittest.mock import patch
 from pathlib import Path
@@ -18,6 +18,46 @@ question = dict(type='function_call',name='request_user_input_async',call_id='q1
     arguments=json.dumps(dict(questions=[dict(title='Pick', options=['A','B'])])))
 
 class CodexChat(unittest.TestCase):
+    def test_server_held_record_matches_only_exact_launch(self):
+        sid='11111111-2222-4333-8444-555555555555'
+        start=1797739200000  # 2026-12-20T04:00:00Z
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/'.codex'
+            log=root/'log/tui/one.log'
+            record=root/'sessions/2026/12/20'/f'rollout-x-{sid}.jsonl'
+            for p in (log,record):p.parent.mkdir(parents=True)
+            log.write_text('2026-12-20T04:00:00.000Z  INFO tui startup initial frame scheduled now\n')
+            def meta(**extra):
+                record.write_text(json.dumps(dict(type='session_meta',payload=dict(
+                    id=sid,cwd='/work',originator='codex-tui',**extra)))+'\n')
+            meta()
+            db=sqlite3.connect(root/'state_5.sqlite')
+            self.addCleanup(db.close)
+            db.execute('CREATE TABLE threads(id,created_at_ms,cwd,first_user_message,thread_source,archived)')
+            def rows(*items):
+                db.execute('DELETE FROM threads')
+                db.executemany("INSERT INTO threads VALUES(?,?,?,?,'user',0)",items)
+                db.commit()
+            def find(argv=('codex','-m','gpt','修一下'),cwd='/work',created=start-5000,logs=(str(log),)):
+                with patch.object(talk,'codex_sessions_root',return_value=str(root/'sessions')), \
+                     patch.object(talk,'_open_files',return_value=list(logs)):
+                    return talk.codex_server_transcript(42,cwd,created,list(argv))
+            hit=(sid,start+200,'/work','修一下')
+            rows(hit)
+            self.assertEqual(find(),str(record))
+            for argv in (('codex',),('codex','resume'),('codex','resume',sid),('codex','--yolo'),('codex','别的任务')):
+                self.assertEqual(find(argv),'')
+            self.assertEqual(find(cwd='/other'),'')
+            self.assertEqual(find(created=start+1),'')
+            self.assertEqual(find(logs=()),'')
+            rows(hit,('other',start,'/work','修一下'))
+            self.assertEqual(find(),'')
+            rows((sid,start+5000,'/work','修一下'))
+            self.assertEqual(find(),'')
+            rows(hit)
+            record.write_text(record.read_text().replace('codex-tui','other'))
+            self.assertEqual(find(),'')
+
     def test_model_question_uses_last_valid_setting(self):
         rows = [
             dict(type='token_usage_record',payload={'model':'gpt-6.3-astra'}),

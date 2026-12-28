@@ -2,6 +2,7 @@
 // 花伦版：原「进度」面板并进来——每个助手下面显示它的进度条；右键可关掉这个对话；
 // 每 20 秒跑本 mod 自带的 bin/scan.py 汇总最近项目和进度条（写 hualun-desk.json，群聊顶部也读这份），窗口不在前台时助手等你/做完会发系统通知。
 
+import { exists } from "fs/promises";
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import * as win from "./windows.js";
@@ -1392,6 +1393,8 @@ export default class Agents extends View {
       this.cx0?.notify?.();
     }).catch(() => {});
     cx.timer.after(120000, wtCheck);
+    // 只核对黄条里的目录，不重复运行会自动清理的完整巡检。
+    cx.timer.every(1000, (cx) => this.refreshWorktreeReminders(cx));
     // 任务登记、派活去重和回报保存在管家数据目录。仅运行中等待回报。
     const showCompat = state => {
       const key = "compat.lastNotice";
@@ -4693,6 +4696,20 @@ export default class Agents extends View {
   }
 
   // 点黄条：用默认大模型开一个新对话去收拾没收尾的工作台。做没做完它判断不了，只负责查清楚、讲给用户、按用户选的办。
+  async refreshWorktreeReminders(cx) {
+    const rows = this.wtRemind;
+    if (!rows?.length || this.wtRefreshing) return;
+    this.wtRefreshing = true;
+    try {
+      const present = await Promise.all(rows.map(row => exists(row.path).catch(() => true)));
+      if (this.wtRemind !== rows || !present.includes(false)) return;
+      this.wtRemind = rows.filter((_, i) => present[i]);
+      cx.notify();
+    } finally {
+      this.wtRefreshing = false;
+    }
+  }
+
   async tidyWorktrees(wt) {
     if (!PERSONAL_DONE) { PERSONAL_READY.then(() => this.tidyWorktrees(wt)); return; }  // 个人设置还没读完（刚打开界面）：读完再开
     const list = wt.map((x, i) => `${i + 1}. 工作台 ${x.path}（主项目 ${x.repo}，分支 ${x.branch}，${x.state}，${Math.floor(x.idle_days)} 天没动）`).join("\n");
@@ -4722,7 +4739,7 @@ export default class Agents extends View {
   }
 
   sleepRows(t, items = this.visibleSleeping()) {
-    // 没收尾的工作台：常驻一条，收拾干净（下次巡检不再报）就自己消失
+    // 没收尾的工作台：仅显示仍在的工作台
     const wt = this.wtRemind ?? [];
     const wtBar = wt.length ? [h_flex().id("wt-remind").mx(8).mt(8).px(8).py(5).gap(6).rounded(6).items_center()
       .bg("#fff3c4").border_1().border_color("#d69d2c").text_size(11.5).text_color("#7a3d00")

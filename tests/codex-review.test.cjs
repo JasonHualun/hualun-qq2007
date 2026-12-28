@@ -89,12 +89,12 @@ function fixture() {
     if(args[0]==="get" && env.termByAddr?.[args[1]]) return {code:0,stdout:JSON.stringify(env.termByAddr[args[1]])};
     if(args[0]==="get")return {code:0,stdout:JSON.stringify({...env.term,address:args[1],turn:env.turn,
       labels:env.labels,status:env.shell||env.noStatus?null:{app:env.app||"codex",state:env.state},foreground:env.shell?{name:"zsh",pid:9}:{pid:env.pid||42,name:env.app||"codex"}})};
-    if(args[0]==="read")return {code:env.readError?1:0,stdout:env.screen||""};
+    if(args[0]==="read"){(env.reads??=[]).push(args[1]);return {code:env.readError?1:0,stdout:env.screen||""};}
     if(args[0]==="keys"){env.keys.push(args.slice(1));return {code:env.keyError?1:0}}
     assert.equal(args[0],"send");sends.push(args.at(-1));return {code:0};
   };
   const Chat=Function("exec","sessionStorage","env",providerSource+trustSource+cut("const normMsg =", "// 48 个")+ `
-    const isWin=()=>false,home=()=>"",shared=k=>env.store[k],setShared=(k,v)=>env.store[k]=v,
+    const isWin=()=>false,claudeSessionForPid=()=>env.sid,home=()=>"",shared=k=>env.store[k],setShared=(k,v)=>env.store[k]=v,
       terminals=()=>env.terms || [env.term],nowHM=()=>"test",notify=()=>{},
       readTranscript=async(...args)=>{(env.transcriptCalls??=[]).push(args);return {code:0,stdout:JSON.stringify(env.transcriptResult || {msgs:env.history,sideOpen:env.side,sideId:env.side?"s":null})}};
     ${cut("const bgOnly =", "// 先 hc get 确认在干活")}
@@ -104,7 +104,7 @@ function fixture() {
         this.reqId=0;this.draftAddr=this.addr;
         ${cut("    this.pendingByAddr = new Map", "    this.compactingByAddr =")}
       }
-      pinBottom(){} target(){return this.addr} botNameOf(){} syncCodexQuestion(){}
+      setTaskPanel(){} pinBottom(){} target(){return this.addr} botNameOf(){} syncCodexQuestion(){}
       isNearBottom(){return true} publishFiles(){} autoOpenDoc(){}
       ${method(chat,"  load(cx, force)")}
       ${method(chat,"  loadGroup(cx, grp, force)")}
@@ -142,6 +142,41 @@ function trustFixture() {
   const cardOf=w=>({addr:"one",kind:"trust",trust:{agent:w.trust.agent,folder:w.trust.folder,pid:w.trust.pid,created:f.env.term.created_ms,turn:f.env.turn??null}});
   return {...f,c,wake,cardOf,answer:(allow,card=cardOf(wake()))=>agentsSide.answerTrustCard(card,allow)};
 }
+test("直接启动未匹配记录时只查当前窗口，手动确认后首轮记录出现即撤卡",async()=>{
+  for(const app of ["codex","claude-code"]){
+    const {c,env,cx,settle,wake,answer}=trustFixture();
+    env.app=app;env.turn=1;env.state="working";
+    if(app==="claude-code")env.screen="Do you trust the files in this folder?\n/work/新 项目\n❯ 1. Yes, I trust this folder\n  2. No, exit\nEnter to confirm · Esc to cancel";
+    env.transcriptResult={stamp:"",msgs:[]};
+    c.load(cx,false);await settle();
+    assert.equal(wake()?.trust.folder,env.term.cwd);
+    assert.deepEqual(env.reads,["one"]);assert.deepEqual(env.keys,[]);
+    c.shown="two";c.pollWakes(cx);await settle();assert.deepEqual(env.reads,["one"]);c.shown="one";
+    await answer(true);assert.deepEqual(env.keys,[["one","enter"]]);
+    env.screen="› Ask";env.sid="demo";env.term.labels={"revive.session":"demo"};
+    env.transcriptResult={stamp:"ok",msgs:[{who:"me",text:"start"}]};
+    env.reads=[];c.load(cx,false);await settle();
+    assert(!wake());assert.equal(c.msgs[0]?.text,"start");assert.deepEqual(env.reads,[]);
+  }
+});
+test("直接启动的信任菜单退出后，即使仍无记录也撤卡并恢复提示",async()=>{
+  const {c,env,cx,settle,wake,answer}=trustFixture();
+  env.transcriptResult={stamp:"",msgs:[]};
+  c.load(cx,true);await settle();assert(wake()?.trust);
+  await answer(false);assert.deepEqual(env.keys,[["one","esc"]]);
+  env.screen="Agent Command Center";c.load(cx,false);await settle();
+  assert(!wake());assert.match(c.note,/暂未找到对应/);
+});
+test("无记录的普通屏幕与正文引用保留提示，已有记录不读屏",async()=>{
+  for(const screen of ["› Ask","正文引用 Folder access / Trust this folder?",trustText+"\n› Ask"]){
+    const {c,env,cx,settle,wake}=trustFixture();
+    env.turn=2;env.screen=screen;env.transcriptResult={stamp:"",msgs:[]};
+    c.load(cx,true);await settle();
+    assert.deepEqual(env.reads,["one"]);assert(!wake());assert.match(c.note,/暂未找到对应/);
+    env.turn=0;env.screen=trustText;env.reads=[];env.transcriptResult={stamp:"ok",msgs:[]};
+    c.load(cx,true);await settle();assert.deepEqual(env.reads,[]);assert(!wake());
+  }
+});
 test("Codex 无状态时也认出信任提示，拍板卡双击只按一次 Enter，等正常输入框和主对话核验后自动发",async()=>{
   const {c,env,cx,settle,sends,wake,answer}=trustFixture();
   env.noStatus=true;c.load(cx,true);await settle();

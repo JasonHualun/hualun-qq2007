@@ -1,4 +1,4 @@
-import json,sqlite3,sys,unittest
+import io,json,sqlite3,sys,unittest
 import shutil,subprocess,tempfile
 from unittest.mock import patch
 from pathlib import Path
@@ -336,6 +336,65 @@ class CodexChat(unittest.TestCase):
                             ("示例"+footer+"下文","示例"+footer+"下文")]:
             events[2]["payload"] = msg("final_answer", body)
             self.assertEqual(result("test"), shown)
+
+class ServerTranscript(unittest.TestCase):
+    def test_live_first_turn_and_shared_directory(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(talk.os.environ, HOME=tmp):
+            root = Path(tmp)/".codex"
+            folder = root/"sessions/2026/01/01"
+            folder.mkdir(parents=True)
+            logs = root/"log/tui"
+            logs.mkdir(parents=True)
+            cwd = str(Path(tmp)/"中文 项目")
+            db = sqlite3.connect(root/"state_5.sqlite")
+            db.execute("create table threads(id, cwd, created_at_ms, first_user_message, thread_source, archived)")
+            def create(i, prompt, second, offset_ms=2):
+                sid = f"01234567-89ab-cdef-0123-{i:012d}"
+                path = folder/f"rollout-test-{sid}.jsonl"
+                log = logs/f"{sid}.1.log"
+                log.write_text(f"2026-01-01T00:00:{second:02d}.000Z INFO tui startup initial frame scheduled duration_ms=5\n")
+                db.execute("insert into threads values(?,?,?,?,?,0)",
+                           (sid,cwd,1767225600000+second*1000+offset_ms,prompt,"user"))
+                db.commit()
+                path.write_text(json.dumps(dict(type="session_meta",payload=dict(
+                    id=sid,cwd=cwd,originator="codex-tui",thread_source="user")))+"\n")
+                append(path,dict(type="message",role="user",content=[dict(type="input_text",text=prompt)]))
+                return path,log
+            def append(path,payload):
+                with path.open("a") as stream:
+                    print(json.dumps(dict(type="response_item",payload=payload)),file=stream)
+            def view(log,prompt):
+                args=["codex","-m","example","-s","workspace-write","-a","never",prompt]
+                argv=["talk.py","codex","42",cwd,"1767225600000",json.dumps([args,args]),""]
+                with patch.object(talk.subprocess,"check_output",return_value=f"p42\nn{log}\n"), \
+                     patch.object(sys,"argv",argv), patch("sys.stdout",new_callable=io.StringIO) as out:
+                    talk.main()
+                    return json.loads(out.getvalue())
+            a,log = create(1,"alpha",15)
+            b,other = create(2,"beta",15)
+            before = view(log,"alpha")
+            self.assertEqual([m["text"] for m in before["msgs"]],["alpha"])
+            append(a,msg("commentary","running"))
+            after = view(log,"alpha")
+            self.assertNotEqual(before["stamp"],after["stamp"])
+            self.assertEqual(after["msgs"][-1]["text"],"running")
+            self.assertEqual(view(other,"beta")["msgs"][0]["text"],"beta")
+            _,later = create(3,"alpha",25)
+            self.assertEqual(len(view(later,"alpha")["msgs"]),1)
+            for i, (second, offset, expected) in enumerate([
+                (15, -1, True), (15, -450, True), (15, -1000, True),
+                (15, -1001, False), (15, 1001, False), (0, -1, False),
+            ], start=5):
+                with self.subTest(second=second, offset_ms=offset):
+                    prompt = f"case-{i}"
+                    _, case_log = create(i, prompt, second, offset)
+                    self.assertEqual(bool(view(case_log, prompt)["msgs"]), expected)
+            # 同一首句在首帧前后各命中一次，不能选其中任何一条。
+            create(4,"alpha",15,-1)
+            db.close()
+            self.assertEqual(view(log,"alpha")["msgs"],[])
+            self.assertEqual(view(log,"unknown")["msgs"],[])
+
 
 class IdleCodexTarget(unittest.TestCase):
     sid = "01234567-89ab-cdef-0123-123456789abc"

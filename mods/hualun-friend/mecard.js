@@ -79,6 +79,26 @@ export const RANDOM_POOL = {
 
 const pickR = (arr, rng) => arr[Math.floor(rng() * arr.length) % arr.length];
 
+// QQ 等级图标换算：1 星 = 1 级，4 级 = 1 个月亮，16 级 = 1 个太阳，64 级 = 1 个皇冠。
+// 每类最多显示 3 个（再多也只画 3 个，跟 QQ 客户端一致），返回 [{ kind, count }]，kind 对应 hualun-agents/icons/grade-<kind>.png。
+export function gradeParts(lv) {
+  let n = Math.floor(Number(lv) || 0);
+  if (!Number.isFinite(n) || n <= 0) return [];
+  n = Math.min(n, 9999);
+  const out = [];
+  for (const [unit, kind] of [[64, "crown"], [16, "sun"], [4, "moon"], [1, "star"]]) {
+    const c = Math.floor(n / unit);
+    n -= c * unit;
+    if (c > 0) out.push({ kind, count: Math.min(c, 3) });
+  }
+  return out;
+}
+
+// 没自定义等级时按名字算一个稳定等级（同人同名永远一样，4~59：月亮、太阳档），跟 textHash 一个思路。
+export function gradeOf(name) {
+  return 4 + (textHash(String(name ?? "")) % 56);
+}
+
 // rng 可传入（测试用），默认 Math.random。返回编辑弹窗的表单内容（原文，火星文由开关决定）。
 export function randomProfile(rng = Math.random) {
   const P = RANDOM_POOL;
@@ -109,6 +129,7 @@ export function meToForm(me, callName = "") {
     skills: s("skills"),
     qzoneUrl: s("qzoneUrl"),
     qzoneLabel: s("qzoneLabel"),
+    grade: Number(m.grade) > 0 ? Math.floor(Number(m.grade)) : "",
     martian: m.martian !== false,
   };
 }
@@ -133,5 +154,6 @@ export function formToMe(old, form) {
   const url = t(form.qzoneUrl);
   set("qzoneUrl", /^https?:\/\//.test(url) ? url : "");
   set("qzoneLabel", t(form.qzoneLabel));
+  set("grade", Number(form.grade) > 0 ? Math.floor(Number(form.grade)) : 0);
   return base;
 }

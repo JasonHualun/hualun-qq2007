@@ -108,10 +108,20 @@ const DEFAULT_PAL = {
 };
 const qqPal = () => shared("hualun.qqPalette") ?? DEFAULT_PAL;
 const gloss = (el, top, bottom, h) => el.relative().bg(bottom).child(div().absolute().top(0).left(0).right(0).h(h / 2).bg(top));
-const tbtn = (id, label, click) => {
+const tbtn = (id, label, click, icon) => {
   const pal = qqPal();
+  const kid = icon
+    ? h_flex().gap(4).items_center().child(image(icon).w(16).h(16).flex_none()).child(label)
+    : label;
   return div().id(id).px(6).h(22).flex().items_center().rounded(3).cursor_pointer()
-    .text_size(11.5).text_color(pal.btnText).hover((s) => s.bg(pal.dark ? "#2b3547" : skc("#dbeeff"))).on_click((_e, cx) => click(cx)).child(label);
+    .text_size(11.5).text_color(pal.btnText).hover((s) => s.bg(pal.dark ? "#2b3547" : skc("#dbeeff"))).on_click((_e, cx) => click(cx)).child(kid);
+};
+// 工具条图标按钮：只显示 PNG 图标（QQ 2007 原版样式），功能名放进 tooltip；悬停底色和 tbtn 一致。
+const tico = (id, icon, tip, click) => {
+  const pal = qqPal();
+  return div().id(id).px(5).h(22).flex().items_center().rounded(3).cursor_pointer()
+    .hover((s) => s.bg(pal.dark ? "#2b3547" : skc("#dbeeff"))).on_click((_e, cx) => click(cx))
+    .tooltip(tip).child(image(`mods/hualun-chat/icons/${icon}.png`).w(16).h(16).flex_none());
 };
 const nowHM = () => {
   try {
@@ -808,7 +818,7 @@ export default class Chat extends View {
         const bgN = bgOnly(g) ? bgCount(g) : (agyIdle?.bgCount || 0);
         this.working = (busyOf(g) && !agyIdle?.idle) || noOscState(addr) === "working";
         this.asleep = asleepOf(g);
-        this.bgNote = isBg ? `这一轮已经停下等你了，后台还挂着 ${bgN} 个任务（计时、渲染之类），消息可以直接发；想看它在跑什么，点右下「聊天记录 / 终端」。` : "";
+        this.bgNote = isBg ? `这一轮已经停下等你了，后台还挂着 ${bgN} 个任务（计时、渲染之类），消息可以直接发；想看它在跑什么，点右下「终端」。` : "";
         let contextSession = "";
         const isAgy = providerOf(g) === "agy";
         const isCodex = providerOf(g) === "codex";
@@ -894,7 +904,7 @@ export default class Chat extends View {
             this.note = "聊天记录请在终端查看。";
             return;
           }
-          if (!sid) { this.setTaskPanel(addr, null); this.agentLabel = nextLabel; this.title = nextTitle; this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "还没有可读取的会话记录。点「聊天记录 / 终端」看看 Claude 是否在等你登录或确认信任目录。"; this.publishFiles(addr, []); return; }
+          if (!sid) { this.setTaskPanel(addr, null); this.agentLabel = nextLabel; this.title = nextTitle; this.shown = addr; this.stamp = ""; this.msgs = []; this.note = "还没有可读取的会话记录。点「终端」看看 Claude 是否在等你登录或确认信任目录。"; this.publishFiles(addr, []); return; }
           const readClaude = (id) => readTranscript(script, "claude", id);
           r = await readClaude(sid);
           // 复制老记录开的对话（--resume 老会话 --fork-session）：发第一句之前新记录文件还没写出来，先显示老的那份
@@ -3110,41 +3120,47 @@ export default class Chat extends View {
         .child(tbtn("cf-x", "✕", (cx) => this.toggleFind(cx, false)))))
       .child(body)
       .child(gloss(h_flex().mx(8).mt(6).h(28).px(4).gap(2).items_center().border_1().border_color(pal.borderSoft), pal.toolTop, pal.toolBot, 28)
-        .child(div().relative().child(tbtn("ct-font", "A 字体", (cx) => { this.fontBar = !this.fontBar; if (this.fontBar) this.emoji = false; cx.notify(); })))
-        .child(div().relative().child(tbtn("ct-emo", "☺ 表情", (cx) => { this.emoji = !this.emoji; if (this.emoji) this.fontBar = false; cx.notify(); })))
-        .child(div().relative().child(tbtn("ct-pic", "🖼 发图", (cx) => this.pickPic(cx))))
-        .child(div().relative().child(tbtn("ct-shake", "⚡ 抖动", (cx) => this.shakeWindow() ?? this.send(cx, `（${PCALL}抖了你一下）进度怎么样了？用一两句话说说。`))))
-        .child(div().relative().child(tbtn("ct-btw", "顺便问", (cx) => { if (!/^(\/btw|顺便问)/.test(this.input.value())) { this.input.set_value("顺便问：" + this.input.value()); this.saveDraft(); } cx.notify(); })))
-        .child(div().relative().child(tbtn("ct-compact", compacting ? "⏳ 压缩中" : "🗜 压缩", (cx) => this.compact(cx))
-          .tooltip("把前面的长对话整理成精简摘要，给 AI 腾脑容量、省额度，不丢重点（页面聊天记录还在；Claude / Gemini / DeepSeek / Codex / Pi 通用）")))
-        .child(div().relative().child(tbtn("ct-quick", "▶ 快捷", (cx) => this.toggleQuick(cx))))
+        .child(div().relative().child(tico("ct-font", "font", "字体", (cx) => { this.fontBar = !this.fontBar; if (this.fontBar) this.emoji = false; cx.notify(); })))
+        .child(div().relative().child(tico("ct-emo", "emoji", "表情", (cx) => { this.emoji = !this.emoji; if (this.emoji) this.fontBar = false; cx.notify(); })))
+        .child(div().relative().child(tico("ct-pic", "pic", "发图", (cx) => this.pickPic(cx))))
+        .child(div().relative().child(tico("ct-shake", "shake", "抖动", (cx) => this.shakeWindow() ?? this.send(cx, `（${PCALL}抖了你一下）进度怎么样了？用一两句话说说。`))))
+        .when(!isWin(), el => el.child(div().relative().child(this.capturing
+          ? tbtn("ct-shot", "截图中", cx => this.captureScreen(cx))
+          : tico("ct-shot", "cut", "截图：拖动框选，空格截窗口，Esc 取消。截图加入待发送栏", cx => this.captureScreen(cx)))))
+        .child(div().relative().child(tico("ct-btw", "btw", "顺便问（回答不进聊天记录）", (cx) => { if (!/^(\/btw|顺便问)/.test(this.input.value())) { this.input.set_value("顺便问：" + this.input.value()); this.saveDraft(); } cx.notify(); })))
+        .child(div().relative().child(compacting
+          ? tbtn("ct-compact", "⏳ 压缩中", (cx) => this.compact(cx)).tooltip("正在把前面的长对话整理成精简摘要，稍等一下")
+          : tbtn("ct-compact", "压缩", (cx) => this.compact(cx), "mods/hualun-chat/icons/compact.png")
+            .tooltip("把前面的长对话整理成精简摘要，给 AI 腾脑容量、省额度，不丢重点（页面聊天记录还在；Claude / Gemini / DeepSeek / Codex / Pi 通用）")))
+        .child(div().relative().child(tbtn("ct-quick", "快捷", (cx) => this.toggleQuick(cx), "mods/hualun-chat/icons/quick.png")))
         .child(div().relative().child((() => {
           const exp = shared("hualun.walletExpiring") || [];
           const hasExp = exp.length > 0;
           const hasUrgent = exp.some((x) => x.days <= 0);
           const tip = hasExp
-            ? `会员到期提醒：${exp.map((x) => x.desc).join("；")}（点击打开「💰 额度账本」）`
-            : "打开「💰 额度账本」：看 Claude/Gemini 多账号切号倒计时、会员到期提醒、DeepSeek 余额、CodeBuddy/豆包积分";
-          let el = tbtn("ct-wallet", hasExp ? `💰 账本 ⏰${exp.length}` : "💰 账本", () => {
-            const prev = shared("hualun.hubOverlayId");
-            if (prev) closeOverlay(prev);
-            const id = openOverlay({ mod: "hualun-wallet", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84 });
-            setShared("hualun.hubOverlayId", id);
-          }).tooltip(tip);
-          if (hasUrgent) el = el.text_color("#c9382e").font_semibold();
-          else if (hasExp) el = el.text_color("#b87a00").font_semibold();
+            ? `会员到期提醒：${exp.map((x) => x.desc).join("；")}（点击打开「额度」）`
+            : "打开「额度」：看 Claude/Gemini 多账号切号倒计时、会员到期提醒、DeepSeek 余额、CodeBuddy/豆包积分";
+          let el = h_flex().id("ct-wallet").px(6).h(22).flex().items_center().gap(4).rounded(3).cursor_pointer()
+            .text_size(11.5).text_color(pal.btnText)
+            .hover((s) => s.bg(pal.dark ? "#2b3547" : skc("#dbeeff"))).on_click(() => {
+              const prev = shared("hualun.hubOverlayId");
+              if (prev) closeOverlay(prev);
+              const id = openOverlay({ mod: "hualun-wallet", kind: "dialog", key: "hualun-hub", width: 840, height: 0.84 });
+              setShared("hualun.hubOverlayId", id);
+            }).tooltip(tip)
+            .child(image("mods/hualun-chat/icons/wallet.png").w(16).h(16).flex_none())
+            .child("额度");
+          if (hasExp) el = el.child(div().text_size(9.5).font_bold().text_color(hasUrgent ? "#c9382e" : "#b87a00").child(`⏰${exp.length}`));
           return el;
         })()))
-        .when(!isWin(), el => el.child(div().relative().child(tbtn("ct-shot", this.capturing ? "截图中" : "✂️ 截图", cx => this.captureScreen(cx))
-          .tooltip("拖动框选，空格截窗口，Esc 取消。截图加入待发送栏"))))
         .when(this.working, (el) => el.child(div().relative().child(div().id("ct-stop").px(7).h(21).flex().items_center().rounded(3).cursor_pointer()
           .border_1().border_color("#e58c86").bg("#fff5f5").text_size(11.5).font_semibold().text_color("#c9382e")
           .hover((s) => s.bg("#c9382e").text_color("#ffffff"))
           .tooltip("立刻打断当前正在进行的回复（Esc）")
           .on_click((_e, cx) => this.stopWorking(cx)).child("⏹ 停止"))))
         .child(div().relative().flex_1())
-        .child(div().relative().child(tbtn("ct-term", "📜 聊天记录 / 终端", () => (sub?.addr ? run("terminal.peek", { terminal: sub.addr }) : run("layout.select", { stack: "main-stack", child: "main" })))))
-        .child(div().relative().child(tbtn("ct-find", "🔍 查找聊天内容", (cx) => this.toggleFind(cx)).tooltip("在这个对话的聊天记录里搜关键词（⌘F）"))))
+        .child(div().relative().child(tico("ct-term", "terminal", "聊天记录 / 终端", () => (sub?.addr ? run("terminal.peek", { terminal: sub.addr }) : run("layout.select", { stack: "main-stack", child: "main" })))))
+        .child(div().relative().child(tico("ct-find", "find", "查找聊天内容（⌘F）", (cx) => this.toggleFind(cx)).tooltip("在这个对话的聊天记录里搜关键词（⌘F）"))))
       .when(Boolean(this.previewPic), (el) => el.child(v_flex().mx(8).p(8).gap(6).bg(skc("#ffffff")).border_1().border_color(skc("#4b8bc5"))
         .child(h_flex().items_center().justify_between().text_size(11.5)
           .child(div().text_color(skc("#14365a")).font_semibold().child("图片预览（确认无误再发送）"))

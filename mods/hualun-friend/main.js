@@ -3,7 +3,7 @@
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { exec, home, props, closeOverlay, readTextFile, writeTextFile, pickFolder, pickFiles, setShared, shared, notify } from "herdr";
-import { toMartian, randomProfile, meToForm, formToMe } from "./mecard.js";
+import { toMartian, randomProfile, meToForm, formToMe, gradeParts, gradeOf } from "./mecard.js";
 // 数据文件夹：先看指针 ~/.config/herdr-app/hualun-qq2007.json 里的 dataDir，没有就用旧位置 ~/.claude/herdr-quota。
 // DATA 先给旧位置，指针读到后改掉；一启动就要读数据的地方先 await DATA_READY。
 let DATA = `${home()}/.claude/herdr-quota`;
@@ -94,6 +94,19 @@ const PERSONA_POOL = {
 };
 const gloss = (el, top, bottom, h) => el.relative().bg(bottom).child(div().absolute().top(0).left(0).right(0).h(h / 2).bg(top));
 
+// QQ 等级图标行：按等级数字画出皇冠/太阳/月亮/星星（切片在 hualun-agents/icons/grade-*.png）。
+const gradeRow = (lv, size = 14) => h_flex().gap(1).items_center().flex_wrap()
+  .children(gradeParts(lv).flatMap(({ kind, count }) => Array.from({ length: count }, () => image(`mods/hualun-agents/icons/grade-${kind}.png`).w(size).h(size).flex_none())));
+
+// 编辑弹窗里的等级预览：留空按昵称自动算；固定宽度给图标留够位置，图标再多也不挤输入框。
+const gradePreview = (lv, name) => {
+  const n = Math.floor(Number(lv));
+  const use = n > 0 ? n : gradeOf(name || "");
+  return h_flex().w(180).flex_none().items_center()
+    .tooltip(n > 0 ? `QQ 等级 ${use} 级` : `留空按昵称自动：${use} 级`)
+    .child(gradeRow(use));
+};
+
 export default class FriendDialog extends View {
   init(_p, cx) {
     const p = props() ?? {};
@@ -131,6 +144,9 @@ export default class FriendDialog extends View {
     if (f?.sig) this.sigIn.set_value(f.sig);
     this.skillsIn = InputState.new({ placeholder: "擅长什么（鼠标悬停好友卡片时显示，例：粗剪节奏、挑刺审稿）" });
     if (f?.skills) this.skillsIn.set_value(f.skills);
+    this.gradeIn = InputState.new({ placeholder: "QQ 等级数字，留空按昵称自动" });
+    this.gradeIn.on("change", (_e, cx) => cx.notify());
+    if (f?.grade) this.gradeIn.set_value(String(f.grade));
     this.saving = false;
     this.roleIn = TextareaState.new({ placeholder: "身份与职责：它是谁、专门帮你做什么任务？" });
     this.roleIn.set_auto_grow(3, 6);
@@ -171,6 +187,9 @@ export default class FriendDialog extends View {
     if (this.saving) return;
     const name = this.nameIn.value().trim();
     if (!name) { this.error = "先给这位 Bot 好友起个名字吧"; cx.notify(); return; }
+    const gradeTxt = this.gradeIn.value().trim();
+    const grade = Math.floor(Number(gradeTxt));
+    if (gradeTxt && (!Number.isFinite(grade) || grade <= 0)) { this.error = "QQ 等级要填正整数（例：16）"; cx.notify(); return; }
     this.saving = true;
     const customGroup = this.newGroupIn.value().trim();
     const grp = customGroup || this.group || "葬爱·ゞAI家族灬";
@@ -196,6 +215,7 @@ export default class FriendDialog extends View {
           ...(this.profile ? { profile: this.profile } : {}),
           ...(sig ? { sig } : {}),
           ...(skills ? { skills } : {}),
+          ...(grade > 0 ? { grade } : {}),
           role,
           output,
           cwd: this.cwd,
@@ -254,6 +274,7 @@ export default class FriendDialog extends View {
     const watch = (st) => { st.on("change", (_e, cx) => cx.notify()); return st; };
     this.nameIn = watch(InputState.new({ placeholder: "卡上显示的名字，例：不睡觉的人" }));
     this.sigIn = watch(InputState.new({ placeholder: "个性签名，例：不要迷恋我，我只是个传说" }));
+    this.gradeIn = watch(InputState.new({ placeholder: "QQ 等级数字，留空按昵称自动" }));
     this.skillsIn = InputState.new({ placeholder: "擅长领域，例：剪片、熬夜、讲冷笑话" });
     this.tagIn = InputState.new({ placeholder: "星座 / MBTI / 城市 / 爱好…" });
     this.tagIn.on("submit", (_e, cx) => this.addTag(cx));
@@ -280,6 +301,7 @@ export default class FriendDialog extends View {
     this.conv = this.martian ? { name: f.name || "", sig: f.sig || "" } : { name: null, sig: null };
     this.nameIn.set_value(f.name || "");
     this.sigIn.set_value(f.sig || "");
+    this.gradeIn.set_value(f.grade ? String(f.grade) : "");
     this.skillsIn.set_value(f.skills || "");
     if (f.qzoneUrl !== undefined) this.qzUrlIn.set_value(f.qzoneUrl || "");
     if (f.qzoneLabel !== undefined) this.qzLabelIn.set_value(f.qzoneLabel || "");
@@ -318,7 +340,7 @@ export default class FriendDialog extends View {
 
   meForm() {
     const rawOf = (k, st) => (this.martian && st.value() === this.conv[k] ? this.raw[k] : st.value());
-    return { name: this.nameIn.value(), sig: this.sigIn.value(), nameRaw: rawOf("name", this.nameIn), sigRaw: rawOf("sig", this.sigIn), avatar: this.avatar, tags: this.tags, skills: this.skillsIn.value(), qzoneUrl: this.qzUrlIn.value(), qzoneLabel: this.qzLabelIn.value(), martian: this.martian };
+    return { name: this.nameIn.value(), sig: this.sigIn.value(), nameRaw: rawOf("name", this.nameIn), sigRaw: rawOf("sig", this.sigIn), avatar: this.avatar, tags: this.tags, skills: this.skillsIn.value(), qzoneUrl: this.qzUrlIn.value(), qzoneLabel: this.qzLabelIn.value(), grade: this.gradeIn.value(), martian: this.martian };
   }
 
   async writeData(rel, text) {
@@ -335,6 +357,9 @@ export default class FriendDialog extends View {
     if (this.meBroken) { this.error = "me.json 格式坏了，先手动修好再存（不覆盖）"; cx.notify(); return; }
     const url = this.qzUrlIn.value().trim();
     if (url && !/^https?:\/\//.test(url)) { this.error = "QQ 空间网址要以 http:// 或 https:// 开头"; cx.notify(); return; }
+    const gradeTxt = this.gradeIn.value().trim();
+    const gradeNum = Math.floor(Number(gradeTxt));
+    if (gradeTxt && (!Number.isFinite(gradeNum) || gradeNum <= 0)) { this.error = "QQ 等级要填正整数（例：16）"; cx.notify(); return; }
     this.saving = true;
     cx.spawn(async (cx) => {
       try {
@@ -391,6 +416,11 @@ export default class FriendDialog extends View {
             .border_color(this.avatar === a ? skc("#2475c9") : skc("#b8d4ee")).bg(this.avatar === a ? "#ffe899" : "#ffffff")
             .on_click((_e, cx) => { this.avatar = a; cx.notify(); })
             .child(image(`mods/hualun-agents/avatars/${a}.png`).size(24))))))
+        .child(v_flex().gap(4)
+          .child(label("QQ 等级"))
+          .child(h_flex().gap(8).items_center()
+            .child(div().flex_1().min_w(0).child(box(this.gradeIn, "#9cc3e6")))
+            .child(gradePreview(this.gradeIn.value(), this.nameIn.value()))))
         .child(v_flex().gap(5)
           .child(label("标签（星座、MBTI、城市、爱好…，点 × 删）"))
           .when(this.tags.length > 0, (el) => el.child(h_flex().flex_wrap().gap(4).children(this.tags.map((t, i) => h_flex().id(`me-tag-${i}`).px(6).h(20).gap(4).items_center().rounded(10)
@@ -580,6 +610,11 @@ export default class FriendDialog extends View {
           .child(label("个性签名 / 擅长领域（列表显示签名，悬停看详情）"))
           .child(div().px(6).py(2).bg("#ffffff").border_1().border_color(skc("#79a7d4")).rounded(4).child(Input.new(this.sigIn).w_full().text_size(11.5).text_color("#112233")))
           .child(div().px(6).py(2).bg("#ffffff").border_1().border_color(skc("#9cc3e6")).rounded(4).child(Input.new(this.skillsIn).w_full().text_size(11.5).text_color("#112233"))))
+        .child(v_flex().gap(4)
+          .child(label("QQ 等级"))
+          .child(h_flex().gap(8).items_center()
+            .child(div().flex_1().min_w(0).px(6).py(2).bg("#ffffff").border_1().border_color(skc("#9cc3e6")).rounded(4).child(Input.new(this.gradeIn).w_full().text_size(11.5).text_color("#112233")))
+            .child(gradePreview(this.gradeIn.value(), this.nameIn.value()))))
         .child(v_flex().gap(4)
           .child(h_flex().justify_between().items_center()
             .child(label("身份与任务（它是谁、专门干什么）"))

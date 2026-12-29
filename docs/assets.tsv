@@ -300,3 +300,19 @@ docs/screenshots/overview.png	b5c7fc8601b79f76cdef0e21677c492b70c01f5faa4d88b80d
 mods/hualun-agents/avatars/dafeiyu.png	a95e0f921fb981c967307320ed4cf5aa290c93043cb2d60a884fab5f46bdcde2	第三方开源	「大肥鱼」头像：截自 YunYueSama 的 codex-deepseek-pet 项目角色立绘 assets/whale/portrait.png（https://github.com/YunYueSama/codex-deepseek-pet），头部居中裁剪、缩放到 128×128；按大肥鱼项目署名许可 1.0 使用，须署名，见 NOTICE.md
 mods/hualun-agents/icons/codebuddy.png	753959a00390586cd4e375534e8caefd889a90a51847fbee69042b359424a439	第三方商标图标	CodeBuddy 侧栏识别图标（仓库提交 a8bd24b，原始来源未注明），权利归各自权利人
 mods/hualun-agents/icons/doubao.png	9435b4e65181473d8654360fb2d3e324fab5a00597b85bdf9fff3174d112c0f8	第三方商标图标	豆包 侧栏识别图标（仓库提交 a8bd24b，原始来源未注明），权利归各自权利人
+mods/hualun-chat/icons/btw.png	2b7d812dea096ad40373e7ac79e48c28591b8a08adf907d68396947d1fc95b5d	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理；入库时按内容边界等比缩放居中到 16×16 画布
+mods/hualun-chat/icons/compact.png	3c073ab0a65415a15d26ac17da2859c3ed50c3d39fa83f8db02d3bb7b7eacea7	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理；入库时按内容边界等比缩放居中到 16×16 画布
+mods/hualun-chat/icons/emoji.png	5a86548e655217617ba54661469cc386f6fbab072ff7cac78326a81b595694c9	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理；入库时按内容边界等比缩放居中到 16×16 画布
+mods/hualun-chat/icons/find.png	67f3a9cd5cc1c1743f5e4e63446ea2906d58907350c977fb53c26378b2531d87	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理；入库时按内容边界等比缩放居中到 16×16 画布
+mods/hualun-chat/icons/font.png	1403516541f77cc9598fe11e2b8264e03a9b2f060245a13adfa243c364d3ef45	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理；入库时按内容边界等比缩放居中到 16×16 画布
+mods/hualun-chat/icons/pic.png	34473f83ff48ae56ce9e92061036230290fa947f947363fa9d76f903873c31c1	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理；入库时按内容边界等比缩放居中到 16×16 画布
+mods/hualun-chat/icons/quick.png	914f77a71bce92f72f5a990a7096a563546563ae4feddc5bd9e9191e948c83ff	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理；入库时按内容边界等比缩放居中到 16×16 画布
+mods/hualun-chat/icons/shake.png	faffa6efe18b0471f6c533e1bbd8d3c5d1b38520db7b7cd2e194436a666551b7	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理；入库时按内容边界等比缩放居中到 16×16 画布
+mods/hualun-chat/icons/terminal.png	2ab5c233cc4df4f6abab25bb13080e88995d908b8eb4d2e6f2524c148b0a5f16	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理；入库时按内容边界等比缩放居中到 16×16 画布
+mods/hualun-chat/icons/wallet.png	1e0f0393115969885adac1b9c0997030266bb7c6d10f8e3ab24a050c43d6f016	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理；入库时按内容边界等比缩放居中到 16×16 画布
+mods/hualun-agents/icons/grade.png	0bc0f4b9fa0256fc9e1e1f68c9183fa2c4f95f84359d4c307d347f4391376277	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理
+mods/hualun-agents/icons/grade-crown.png	32f6247f2a038cb4338ab8690617905b447979a8b342ba365e1647df7a10bac8	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理
+mods/hualun-agents/icons/grade-sun.png	e7c3cc73b0ff7feaf7cead1c18126ca3c0a31153546dd06667c93107178a1002	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理
+mods/hualun-agents/icons/grade-moon.png	f138cb38b2cfe647d688c060c1b526742bdf8f444d615d3969ecfc562c834493	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理
+mods/hualun-agents/icons/grade-star.png	8b5248c4b20ad57a471d6b65db9ffdb940b4e0a47ddc8b4953954e75c644748e	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理
+mods/hualun-chat/icons/cut.png	a8999e38f5dc71e50ea632055190f21e0ac0cdae52272cb00ea4086f66729285	第三方历史素材	从 QQ 经典版软件解包提取的界面图标，非原创，版权归腾讯/各自权利人所有；仅用于本非官方怀旧项目，与仓库内 QQ 头像同类处理；入库时按内容边界等比缩放居中到 16×16 画布

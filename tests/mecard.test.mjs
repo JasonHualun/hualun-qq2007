@@ -30,6 +30,38 @@ ok("关掉火星文保留原文", () => { const me = M.formToMe({}, { name: "我
 ok("非法空间网址丢弃；旧 me.json 无 raw 字段也能读", () => { assert.equal(M.formToMe({}, { qzoneUrl: "javascript:1" }).qzoneUrl, undefined); assert.equal(M.meToForm({ sig: "老签名" }, "你").sig, "老签名"); assert.equal(M.meToForm(null, "阿强").nameRaw, "阿强"); });
 ok("框里改过的火星文照存，原文没给就用框里的", () => { const me = M.formToMe({}, { name: "尛明改", martian: true }); assert.equal(me.name, "尛明改"); assert.equal(me.nameRaw, "尛明改"); });
 ok("新用户默认开火星文，称呼直接显示成火星文", () => { const f = M.meToForm(null, "阿强"); assert.equal(f.nameRaw, "阿强"); assert.equal(f.name, M.toMartian("阿强", "name")); });
+ok("QQ 等级换算：星星/月亮/太阳/皇冠", () => {
+  assert.deepEqual(M.gradeParts(0), []);
+  assert.deepEqual(M.gradeParts(1), [{ kind: "star", count: 1 }]);
+  assert.deepEqual(M.gradeParts(4), [{ kind: "moon", count: 1 }]);
+  assert.deepEqual(M.gradeParts(16), [{ kind: "sun", count: 1 }]);
+  assert.deepEqual(M.gradeParts(64), [{ kind: "crown", count: 1 }]);
+  assert.deepEqual(M.gradeParts(21), [{ kind: "sun", count: 1 }, { kind: "moon", count: 1 }, { kind: "star", count: 1 }]);
+  assert.deepEqual(M.gradeParts(85), [{ kind: "crown", count: 1 }, { kind: "sun", count: 1 }, { kind: "moon", count: 1 }, { kind: "star", count: 1 }]);
+});
+ok("QQ 等级：非法输入不算、每类 3 个封顶", () => {
+  assert.deepEqual(M.gradeParts(-5), []);
+  assert.deepEqual(M.gradeParts("abc"), []);
+  assert.deepEqual(M.gradeParts("12"), [{ kind: "moon", count: 3 }]);
+  assert.deepEqual(M.gradeParts(12.9), [{ kind: "moon", count: 3 }]);
+  const big = M.gradeParts(9999);
+  assert.equal(big[0].kind, "crown"); assert.equal(big[0].count, 3);
+  for (const p of big) assert.ok(p.count <= 3);
+});
+ok("按名字自动等级稳定且在 4~59", () => {
+  assert.equal(M.gradeOf("小明"), M.gradeOf("小明"));
+  assert.notEqual(M.gradeOf("小明"), M.gradeOf("小红"));
+  for (const n of ["", "阿强", "葬爱·ゞ测试灬"]) { const g = M.gradeOf(n); assert.ok(g >= 4 && g <= 59, `${g}`); }
+});
+ok("等级随表单保存：填了存数字，清空删字段", () => {
+  const me = M.formToMe({}, { name: "测试", grade: "21", martian: false });
+  assert.equal(me.grade, 21);
+  assert.equal(M.meToForm(me).grade, 21);
+  const cleared = M.formToMe({ grade: 21 }, { name: "测试", grade: "", martian: false });
+  assert.equal(cleared.grade, undefined);
+  const bad = M.formToMe({}, { name: "测试", grade: "abc", martian: false });
+  assert.equal(bad.grade, undefined);
+});
 console.log(`全部通过：${n} 项`);
 for (const [t, k] of samples.slice(0, 6)) console.log(`  ${k}: ${t} → ${M.toMartian(t, k)}`);
 for (let i = 0; i < 3; i++) { const r = M.randomProfile(); console.log("  随机:", JSON.stringify({ ...r, nameM: M.toMartian(r.name), sigM: M.toMartian(r.sig, "sig") })); }

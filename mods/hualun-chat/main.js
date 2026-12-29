@@ -207,6 +207,19 @@ async function escIfWorking(addr) {
     return true;
   } catch { return false; }
 }
+// 「停止」用：Claude Code 被打断后会马上接着处理已经插进去的消息，看着就像没停。
+// 每隔 1.2 秒复查，还在干活就再按，最多 4 次。返回 "idle"（本来就没干活）/ "stopped" / "running"（没停下来）。
+async function stopUntilIdle(cx, addr) {
+  if (!await escIfWorking(addr)) return "idle";
+  for (let k = 0; k < 4; k++) {
+    await new Promise((res) => cx.timer.after(1200, () => res()));
+    let busy = true;
+    try { busy = busyOf(JSON.parse((await exec("hc", ["get", addr, "--json"])).stdout)); } catch {}
+    if (!busy) return "stopped";
+    if (k < 3) await escIfWorking(addr);
+  }
+  return "running";
+}
 // 发之前看一眼对方：睡着了 / 关了 / 正等拍板，直接给人话，不往终端里打字。返回 null 表示可以发。
 async function whyCantSend(addr) {
   let g;
@@ -1664,11 +1677,10 @@ export default class Chat extends View {
     if (!grp?.parent) this.pauseCodexQueue(cx, addrs[0], true);
     cx.spawn(async (cx) => {
       // 只给正在干活的发 Esc：对等拍板的按 Esc 等于点了「拒绝」，对空闲的按也没意义
-      let n = 0;
-      for (const a of addrs) {
-        if (await escIfWorking(a)) n++;
-      }
-      notify({ title: n ? "已打断当前回复" : "没有正在干活的，不用打断" });
+      const res = await Promise.all(addrs.map((a) => stopUntilIdle(cx, a)));
+      const stuck = res.includes("running");
+      notify({ title: stuck ? "按了停止，但它还在干活，请去终端看看" : res.includes("stopped") ? "已停止" : "没有正在干活的，不用打断",
+        ...(stuck ? { level: "warning" } : {}) });
       cx.timer.after(500, (cx) => this.load(cx, true));
       cx.timer.after(1500, (cx) => this.load(cx, true));
     });

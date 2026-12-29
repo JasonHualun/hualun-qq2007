@@ -288,6 +288,8 @@ def run_claude(sid, full=False):
                 q, relay_from = clean_user(text(c))
                 if re.search(r"\[Request interrupted by user", q):  # Claude 内部英文提示，换成中文并说明打断时它在干嘛
                     q = re.sub(r"\[Request interrupted by user[^\]]*\]", "", q).strip()
+                    if rounds and not full:
+                        rounds[-1][1].pop("_mid", None)  # 下面的「它刚说到」会带上，不重复显示
                     q = q if full else ("（打断了）" + (f"\n它当时正在：{last_doing}" if last_doing else "") + (f"\n它刚说到：{last_mid[:300]}" if last_mid else "") + (f"\n{q}" if q else "")).strip()
                 if not q or q.startswith("This session is being continued"):
                     continue
@@ -309,7 +311,8 @@ def run_claude(sid, full=False):
                         me = {"who": "me", "t": hm(raw_ts), "ts": ts, "text": q if full else clip_msg(q, USER_MSG_MAX, True)}
                         if relay_from:
                             me.update({"sender": relay_from, "color": "#7a5af5", "relay": True})
-                        rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0}])
+                        rounds.append([me, {"who": "ai", "t": "", "ts": ts + 0.01, "text": [], "tools": 0, "_inserted": True}])
+                        last_mid = ""
             elif rounds:
                 ai = rounds[-1][1]
                 sr = (e.get("message") or {}).get("stop_reason")
@@ -327,9 +330,15 @@ def run_claude(sid, full=False):
                     last_mid = ""
                 if a and (sr != "tool_use" or has_prompt_tool):
                     ai["text"].append(a if full else clip_msg(a, AI_MSG_MAX))
+                    ai.pop("_inserted", None)
+                    last_mid = ""
+                elif a and ai.pop("_inserted", False):
+                    # 干活途中插队问的话，它答完会接着干活；这第一句就是回答，必须留在聊天框
+                    ai["text"].append(a if full else clip_msg(a, AI_MSG_MAX))
                     last_mid = ""
                 elif a:
                     last_mid, last_mid_id = a, mid
+                    ai["_mid"] = a
                 if not ai["t"]:
                     ai["t"] = hm(e.get("timestamp", ""))
                     t_ai = to_ts(e.get("timestamp", ""))
@@ -346,6 +355,10 @@ def run_claude(sid, full=False):
                 rounds = rounds[-30:]
     msgs = []
     for me, ai in (rounds if full else rounds[-30:]):
+        ai.pop("_inserted", None)
+        mid = ai.pop("_mid", "")
+        if mid and not ai["text"] and not full:  # 还没有正式回复：先显示它最近说的一句，正式回复出来后自动替换
+            ai["text"].append(clip_msg(mid, AI_MSG_MAX))
         if me:
             msgs.append(me)
         if ai["text"] or ai["tools"]:

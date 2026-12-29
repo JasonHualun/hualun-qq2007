@@ -980,10 +980,8 @@ def codex_model_info(path, enabled):
     return {}
 
 
-def codex_server_transcript(pid, cwd, created_ms, argv):
-    """app-server 持有记录时，只为显示匹配前台 TUI 的首发任务，不登记会话或授权发送。"""
-    from pathlib import Path
-    if not cwd or not created_ms or not argv:
+def _codex_launch_task(argv):
+    if not argv:
         return ""
     args = _cli_args("codex", argv[0] if isinstance(argv[0], list) else argv)
     # 只认有明确单条启动提问的命令，不能把选项值、resume 或 fork 当提问。
@@ -991,6 +989,15 @@ def codex_server_transcript(pid, cwd, created_ms, argv):
                                         "-C", "--cd", "-c", "--config", "-p", "--profile"):
         args = args[2:]
     if len(args) != 1 or not args[0] or args[0].startswith("-") or args[0] in ("resume", "fork", "exec", "review"):
+        return ""
+    return args[0]
+
+
+def codex_server_transcript(pid, cwd, created_ms, argv):
+    """app-server 持有记录时，按前台 TUI 首发任务匹配唯一记录，供显示和发送前核验。"""
+    from pathlib import Path
+    task = _codex_launch_task(argv)
+    if not cwd or not created_ms or not task:
         return ""
     root = Path(codex_sessions_root()).parent
     logs = {Path(p) for p in _open_files(pid, "/.codex/log/tui/")
@@ -1009,7 +1016,7 @@ def codex_server_transcript(pid, cwd, created_ms, argv):
         try:
             rows = db.execute("""SELECT id FROM threads WHERE created_at_ms BETWEEN ? AND ?
                 AND cwd=? AND first_user_message=? AND thread_source='user' AND archived=0 LIMIT 2""",
-                (max(created_ms, start - 1000), start + 1000, cwd, args[0])).fetchall()
+                (max(created_ms, start - 1000), start + 1000, cwd, task)).fetchall()
         finally:
             db.close()
     except (OSError, sqlite3.Error, ValueError):
@@ -1771,14 +1778,20 @@ def _tagged_codex_target(pid, sid, tagged_pid, with_model=False):
     return {"ready": True, "sideOpen": False, "fromLabel": True, **codex_model_info(files[0], with_model)}
 
 
-def codex_target(pid, include_question=False, sid="", tagged_pid="", *, with_model=False):
-    """普通消息仅在确认没有打开的 rollout 时允许标签核验。回答卡片仍必须命中打开的主线。"""
+def codex_target(pid, include_question=False, sid="", tagged_pid="", *, with_model=False, cwd="", created_ms=0, argv=None):
+    """普通消息仅在没有打开的 rollout 时按标签或首发任务核验。回答卡片仍须命中打开的主线。"""
     try:
         opened = codex_open_records(pid, strict=not include_question)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None if include_question else {"ready": False, "sideOpen": False, "empty": False}
-    if not include_question and not opened and (sid or tagged_pid):
-        return _tagged_codex_target(pid, sid, tagged_pid, with_model)
+    if not include_question and not opened:
+        if sid or tagged_pid:
+            return _tagged_codex_target(pid, sid, tagged_pid, with_model)
+        if _codex_launch_task(argv):
+            # 已带首发任务，匹配失败也不能当作首轮空窗口放行。
+            path = codex_server_transcript(pid, cwd, created_ms, argv)
+            sid = _codex_meta(path).get("id") if path else ""
+            return _tagged_codex_target(pid, sid, pid, with_model)
     records = [(p,m) for p,m in opened if not _codex_subagent(m) or _codex_side(m)]
     primary = codex_primary_files(pid, records)
     if len(primary) != 1 or len(records) != 1:
@@ -2536,7 +2549,10 @@ def main():
     elif mode == "codex-card":
         res = codex_card(args[1])
     elif mode in ("codex-question", "codex-target", "codex-target-model"):
-        res = codex_target(args[1], mode == "codex-question", *args[2:4], with_model=mode == "codex-target-model")
+        # <pid> [session tagged_pid [cwd created_ms argv_json]]
+        pid, cwd, cms, argv, _ = tail([args[1], *args[4:]])
+        res = codex_target(pid, mode == "codex-question", *args[2:4], with_model=mode == "codex-target-model",
+                           cwd=cwd, created_ms=cms, argv=argv)
     elif mode == "ollama":
         res = run_local_dsh(args[-1])
     elif mode == "claude":

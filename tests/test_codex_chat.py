@@ -42,9 +42,28 @@ class CodexChat(unittest.TestCase):
                 with patch.object(talk,'codex_sessions_root',return_value=str(root/'sessions')), \
                      patch.object(talk,'_open_files',return_value=list(logs)):
                     return talk.codex_server_transcript(42,cwd,created,list(argv))
+            def target(mode="codex-target", labels=("", ""), opened=()):
+                argv=[["codex","-m","gpt","修一下"],["zsh"]]
+                args=["talk.py",mode,"42",*labels,"/work",str(start-5000),json.dumps(argv)]
+                with patch.object(sys,"argv",args), patch("builtins.print") as output, \
+                     patch.object(talk,"codex_sessions_root",return_value=str(root/"sessions")), \
+                     patch.object(talk,"codex_open_records",return_value=opened), \
+                     patch.object(talk,"_open_files",return_value=[str(log)]):
+                    talk.main()
+                    return json.loads(output.call_args.args[0])
             hit=(sid,start+200,'/work','修一下')
             rows(hit)
             self.assertEqual(find(),str(record))
+            ready=dict(ready=True,sideOpen=False,fromLabel=True)
+            self.assertEqual(target(),ready)
+            self.assertEqual(target(labels=(sid,"42")),ready)
+            self.assertFalse(target(labels=(sid,"41"))["ready"])
+            side=target(opened=[("side",dict(thread_source="tui_side_chat"))])
+            self.assertTrue(side["sideOpen"])
+            self.assertFalse(side["ready"])
+            event=dict(type="turn_context",payload=dict(model="example"))
+            record.write_text(record.read_text()+json.dumps(event)+"\n")
+            self.assertEqual(target("codex-target-model"),dict(ready,model="example"))
             for argv in (('codex',),('codex','resume'),('codex','resume',sid),('codex','--yolo'),('codex','别的任务')):
                 self.assertEqual(find(argv),'')
             self.assertEqual(find(cwd='/other'),'')
@@ -52,8 +71,11 @@ class CodexChat(unittest.TestCase):
             self.assertEqual(find(logs=()),'')
             rows(hit,('other',start,'/work','修一下'))
             self.assertEqual(find(),'')
+            denied=dict(ready=False,sideOpen=False,empty=False)
+            self.assertEqual(target(),denied)
             rows((sid,start+5000,'/work','修一下'))
             self.assertEqual(find(),'')
+            self.assertEqual(target(),denied)
             rows(hit)
             record.write_text(record.read_text().replace('codex-tui','other'))
             self.assertEqual(find(),'')

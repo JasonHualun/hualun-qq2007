@@ -88,7 +88,7 @@ function fixture() {
     if(args[0]==="get" && env.getFailures?.has(args[1])) throw Error("unavailable");
     if(args[0]==="get" && env.termByAddr?.[args[1]]) return {code:0,stdout:JSON.stringify(env.termByAddr[args[1]])};
     if(args[0]==="get")return {code:0,stdout:JSON.stringify({...env.term,address:args[1],turn:env.turn,
-      labels:env.labels,status:env.shell||env.noStatus?null:{app:env.app||"codex",state:env.state},foreground:env.shell?{name:"zsh",pid:9}:{pid:env.pid||42,name:env.app||"codex"}})};
+      labels:env.labels,status:env.shell||env.noStatus?null:{app:env.app||"codex",state:env.state},foreground:env.shell?{name:"zsh",pid:9}:{pid:env.pid||42,name:env.app||"codex",...env.foreground}})};
     if(args[0]==="read"){(env.reads??=[]).push(args[1]);return {code:env.readError?1:0,stdout:env.screen||""};}
     if(args[0]==="keys"){env.keys.push(args.slice(1));return {code:env.keyError?1:0}}
     assert.equal(args[0],"send");sends.push(args.at(-1));return {code:0};
@@ -416,6 +416,28 @@ test("闲置单聊带上进程和会话标签，核验后标签改变或打开�
     assert.deepEqual(env.checks[0],["codex-target","42",...(["wrongAgent","first"].includes(mode)?[]:[sid,"42"])],mode);
     assert.equal(sends.length,["idle","done","first"].includes(mode)?1:0,mode);
     if(mode==="side")assert(c.codexSide.has("one"));
+  }
+});
+
+test("无标签 Codex 子对话核对启动任务，旁问、目标变化或匹配不明时不发",async()=>{
+  for(const mode of ["idle","model","ambiguous","side","pid","shell","working","hidden","tagged"]){
+    const {Chat,cx,settle,sends,env}=fixture(),c=new Chat();
+    env.turn=3;env.term.argv=["zsh"];env.term.cwd="/other";
+    env.foreground={cwd:"/work",argv:["codex","-m","gpt","修一下"]};
+    env.state=["working","hidden"].includes(mode)?"working":"idle";
+    env.screen=mode==="side"?"│ › Ask a follow-up question":mode==="hidden"?"Working":"› ";
+    env.result=mode==="ambiguous"?{ready:false,empty:false}:{ready:true,fromLabel:true,model:"example"};
+    if(mode==="pid")env.onCheck=()=>{env.pid=43};
+    if(mode==="shell")env.onCheck=()=>{env.shell=true};
+    if(mode==="tagged")env.labels={"qq.agent":"codex","qq.session":"old","qq.pid":"41"};
+    if(mode==="tagged")env.result={ready:false,empty:false};
+    c.codexTarget={addr:"one",pid:42};
+    c.working=env.state==="working";
+    c.send(cx,mode==="model"?"你背后运行的是什么模型":"补充");await settle();
+    const hint=mode==="tagged"?["old","41"]:["","","/work","7",JSON.stringify([env.foreground.argv,env.term.argv])];
+    assert.deepEqual(env.checks[0],[mode==="model"?"codex-target-model":"codex-target","42",...hint],mode);
+    assert.equal(sends.length,["idle","model","working"].includes(mode)?1:0,mode);
+    if(mode==="model")assert.match(sends[0],/source="session" id="example"/);
   }
 });
 

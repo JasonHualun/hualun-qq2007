@@ -339,6 +339,7 @@ function codexModelMessage(text, info, terminal) {
   return text + `\n\n<herdr_model source="${source}" id="${id}">${note}</herdr_model>`;
 }
 const codexItem = (item) => Boolean(item.codexPid || item.isCodexTarget);
+const sessionArgv = g => JSON.stringify([g.foreground?.argv ?? [], g.argv ?? []]);
 const codexSessionOf = g => g.labels?.["qq.agent"] === "codex" && g.foreground?.pid &&
   String(g.labels["qq.pid"]) === String(g.foreground.pid) ? g.labels["qq.session"] : null;
 const wakeOf = addr => shared("hualun.waking")?.[addr];
@@ -826,7 +827,7 @@ export default class Chat extends View {
         if (myReq !== this.reqId) return;
         const script = `${home()}/.config/herdr-app/mods/hualun-chat/bin/talk.py`;
         // 复活出来的对话：会话号写在启动命令里，或侧栏（hualun-agents）贴在终端标签 qq.session 上；交给 talk.py 认准是哪份记录
-        const sessArgs = (kind) => [JSON.stringify([g.foreground?.argv ?? [], g.argv ?? []]),
+        const sessArgs = (kind) => [sessionArgv(g),
           kind === "codex" ? (codexSessionOf(g) || "") :
           kind === "agy" && (!g.foreground?.pid || String(g.labels?.["qq.pid"]) !== String(g.foreground.pid)) ? "" :
           g.labels?.["qq.agent"] === kind ? String(g.labels?.["qq.session"] ?? "") : ""];
@@ -2152,9 +2153,13 @@ export default class Chat extends View {
       const labels = terminal?.labels || {};
       const tagged = !!(labels["qq.session"] || labels["qq.pid"]);
       const status = stateOf(terminal);
-      // daemon 模式下工作中的 rollout 也可能只在 app-server 打开。沿用空闲时的 PID + 会话号核验。
-      const hint = ["idle","done","working"].includes(status) && !this.codexSide.has(addr) && tagged && labels["qq.agent"] === "codex"
-        ? [String(labels["qq.session"] || ""), String(labels["qq.pid"] || "")] : [];
+      const hint = [];
+      if (["idle","done","working"].includes(status) && !this.codexSide.has(addr)) {
+        if (tagged && labels["qq.agent"] === "codex")
+          hint.push(String(labels["qq.session"] || ""), String(labels["qq.pid"] || ""));
+        else if (!tagged && !labels["qq.agent"] && terminal.foreground.argv?.length)
+          hint.push("", "", String(terminal.foreground.cwd ?? terminal.cwd ?? ""), String(terminal.created_ms ?? 0), sessionArgv(terminal));
+      }
       const r = await exec("python3", [script, identity ? "codex-target-model" : "codex-target", String(pid), ...hint], { timeout: 6000 });
       const result = JSON.parse(r.stdout);
       if (r.code !== 0 || this.sideRunning.has(addr)) return false;

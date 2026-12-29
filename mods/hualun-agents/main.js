@@ -1114,6 +1114,7 @@ export default class Agents extends View {
     // 拖动排序与群置顶，记在本机：会话顺序、群顺序、置顶的群（好友顺序直接存 friends.json）
     const lsArr = (k) => { try { const v = JSON.parse(localStorage.getItem(k) ?? "[]"); return Array.isArray(v) ? v : []; } catch { return []; } };
     this.sessOrder = lsArr("sessOrder");
+    this.subOrder = new Map(lsArr("subOrder").filter(row => Array.isArray(row) && Array.isArray(row[1])));
     this.grpOrder = lsArr("grpOrder");
     this.grpPins = lsArr("grpPins");
     this.dragView = {};
@@ -2246,9 +2247,13 @@ export default class Agents extends View {
 
   // ---- 拖动排序（会话、好友、群聊通用）：按住一行，移到另一行上松手，就挪到那一行的位置 ----
   // kind 分列表；sec 是分区（会话按分区、群按置顶与否），会话和群只能在同一分区里挪，好友可以拖进别的分类。
+  dragList(kind, sec) {
+    return (kind === "sub" ? this.dragView.sub?.get(sec) : this.dragView[kind]) ?? [];
+  }
+
   dragRow(el, kind, key, sec = "") {
     const d = this.drag;
-    const view = this.dragView?.[kind] ?? [];
+    const view = this.dragList(kind, sec);
     const crossOk = kind === "fr";
     const isTarget = d && d.kind === kind && d.key !== key && d.over === key && (crossOk || d.sec === sec);
     const down = isTarget && view.indexOf(key) > view.indexOf(d.key);
@@ -2269,10 +2274,14 @@ export default class Agents extends View {
     if (!d) return;
     if (!d.over || d.over === d.key) return cx.notify();
     if (d.kind !== "fr" && d.sec !== d.overSec) {
+      if (d.kind === "sub") {
+        notify({ title: d.sec.slice(1) === d.overSec.slice(1) ? "请先置顶或取消置顶，再拖动排序" : "只能在同一个上级对话下排序", level: "warning" });
+        return cx.notify();
+      }
       notify({ title: d.kind === "grp" ? "置顶的群和没置顶的群之间不能拖，先点📌置顶或取消" : "只能在同一个分区里拖动换位置", level: "warning" });
       return cx.notify();
     }
-    const view = this.dragView?.[d.kind] ?? [];
+    const view = this.dragList(d.kind, d.sec);
     const from = view.indexOf(d.key), to = view.indexOf(d.over);
     if (from < 0 || to < 0) return cx.notify();
     const next = [...view];
@@ -2282,6 +2291,9 @@ export default class Agents extends View {
       // 没显示出来的（别的项目筛掉的）原样接在后面，不丢它们的顺序
       this.sessOrder = [...next, ...this.sessOrder.filter((x) => !next.includes(x))];
       localStorage.setItem("sessOrder", JSON.stringify(this.sessOrder));
+    } else if (d.kind === "sub") {
+      this.subOrder.set(d.sec, next);
+      localStorage.setItem("subOrder", JSON.stringify([...this.subOrder]));
     } else if (d.kind === "grp") {
       this.grpOrder = next;
       localStorage.setItem("grpOrder", JSON.stringify(next));
@@ -2702,8 +2714,11 @@ export default class Agents extends View {
   }
 
   // 闲了一天以上、没置顶、没在看的对话：点「清理」才关，不会自动关。
-  stale(list, now) {
-    return list.filter((a) => (a.status === "idle" || a.status === "done") && !a.pinned && !a.focused && now - this.since(a) > 86400000);
+  stale(list, now, all) {
+    const idle = list.filter((a) => (a.status === "idle" || a.status === "done") && !a.pinned && !a.focused && now - this.since(a) > 86400000);
+    if (!idle.length) return idle;
+    const pinned = this.archivePinCheck(all);
+    return idle.filter(a => !pinned(a.address));
   }
 
   // 一个标签里全是要关的就关标签，否则只关那个窗格；Space 里只剩要关的标签和没用过的空命令行时，整个 Space 一起关。
@@ -5046,14 +5061,37 @@ export default class Agents extends View {
       .child(trust ? "等你确认是否信任文件夹" : stalled ? "⚠ 唤醒好像卡住了，点这里看看" : `⏳ 正在唤醒… 已等 ${seconds} 秒`);
   }
 
-  // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
-  tree(all, addr, lead = []) {
-    const kids = all.filter((k) => k.parent === addr && k.state === "live");
+  // 子对话只在同一上级、同一置顶状态内排序。先排同级，再展开树，后代跟着整支移动。
+  subGroups(all) {
+    const groups = new Map();
+    this.dragView.sub = new Map();
+    for (const k of all) {
+      if (!k.parent || k.state !== "live") continue;
+      if (!groups.has(k.parent)) groups.set(k.parent, [[], []]);
+      const pinned = Boolean(k.pinned || k.labels?.["herdr.pinned"]);
+      const sec = (pinned ? "1" : "0") + k.parent;
+      groups.get(k.parent)[pinned ? 0 : 1].push({ t: k, pinned, sec });
+    }
+    const key = s => s.t.address;
+    for (const [parent, sections] of groups) {
+      groups.set(parent, sections.flatMap(rows => {
+        if (!rows.length) return [];
+        const sec = rows[0].sec;
+        const sorted = this.byOrder(rows, key, this.subOrder.get(sec) ?? []);
+        this.dragView.sub.set(sec, sorted.map(key));
+        return sorted;
+      }));
+    }
+    return groups;
+  }
+
+  tree(groups, addr, lead = []) {
+    const kids = groups.get(addr) ?? [];
     return kids.flatMap((k, i) => {
       const last = i === kids.length - 1;
       return [
-        { t: k, lines: [...lead, last ? "└" : "├"] },
-        ...this.tree(all, k.address, [...lead, last ? "" : "│"]),
+        { ...k, lines: [...lead, last ? "└" : "├"] },
+        ...this.tree(groups, k.t.address, [...lead, last ? "" : "│"]),
       ];
     });
   }
@@ -5067,6 +5105,13 @@ export default class Agents extends View {
     const on = k.address === shown || (qq && k.address === activeSub);
     const mg = k.parent ? this.manualGroups?.get(k.parent) : null;
     const displayName = mg?.nicks?.[k.name] || k.labels?.["qq.nick"] || (k.name || k.template || (isDS(k) ? "DeepSeek" : k.program?.name) || k.address);
+    const hover = this.subHover === k.address;
+    const togglePin = (_e, cx) => {
+      cx.stop_propagation();
+      this.subHover = null;
+      run("terminal.pin", { terminal: k.address, pinned: !s.pinned });
+      cx.notify();
+    };
     return h_flex()
       .id(`sub-${k.address}`)
       .pl(39)
@@ -5080,7 +5125,15 @@ export default class Agents extends View {
       .cursor_pointer()
       .when(on && !qq, (el) => el.bg(t.raised))
       .when(on && qq, (el) => el.bg(hlSoft()).border_1().border_color("#d69d2c"))
+      .when(true, el => this.dragRow(el, "sub", k.address, s.sec))
       .hover((s) => s.bg(t.hover))
+      .on_hover((over, cx) => {
+        if (over) this.subHover = k.address;
+        else if (this.subHover === k.address) this.subHover = null;
+        if (!over && this.drag?.kind === "sub" && this.drag.over === k.address) this.drag.over = null;
+        cx.notify();
+      })
+      .on_mouse_down("right", togglePin)
       .on_click((_e, cx) => {
         if (this.listed.has(k.address)) {
           setShared("hualun.group", null);
@@ -5100,6 +5153,13 @@ export default class Agents extends View {
         .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
       .child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted).child(displayName))
+      .when(s.pinned || hover, el => el.child(div().id(`sub-pin-${k.address}`)
+        .flex_none().p(3).mr(3).rounded(4).cursor_pointer()
+        .text_color(s.pinned ? "#c2410c" : t.dim).hover(x => x.bg(t.hover).text_color(t.foreground))
+        .tooltip(s.pinned ? "取消置顶" : "在同级子对话中置顶")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click(togglePin)
+        .child(svg(`mods/workspace-chrome/${s.pinned && hover ? "pin-off" : "pin"}.svg`).size(12))))
       .child(this.status(t, { status: st }, compact));
   }
 
@@ -5245,11 +5305,11 @@ export default class Agents extends View {
     if (mver && mver !== this.meVer) { this.meVer = mver; loadMe().then(() => cx.notify()); }
     this.migratePins(all);
     const shown = focused()?.agent;
-    const stale = this.stale(list, now);
-    // A kept sub-agent (one with a pane) is in agents() too: where a tree shows
-    // it, it gets no row of its own, unless it's pinned.
-    const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
-    list = list.filter((a) => a.pinned || !nested.has(a.address));
+    const stale = this.stale(list, now, all);
+    const subGroups = this.subGroups(all);
+    // 有窗格的子对话也可能在 agents() 里。树里已显示时，置顶也不重复列成主对话。
+    const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(subGroups, a.address).map((s) => s.t.address)));
+    list = list.filter((a) => !nested.has(a.address));
     const everyone = list;
     // 快速拍板条只跟着正在看的那个对话。
     // 先看正在看的对话；没有就取任何一个在等你拍板的（子对话没有窗格，也算）。
@@ -5374,7 +5434,7 @@ export default class Agents extends View {
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const byPriority = sort.id === "priority";
-    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => RANK[kidStatus(s.t, this.listed)] ?? 0))]));
+    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(subGroups, a.address).map((s) => RANK[kidStatus(s.t, this.listed)] ?? 0))]));
     const rankOf = (a) => urgency.get(a.address);
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
     // 拖过的顺序在各自分区里生效（置顶区、按状态或按项目的分区）
@@ -5394,7 +5454,7 @@ export default class Agents extends View {
     const wakes = shared("hualun.waking") || {};
     this.showingWake = Object.keys(wakes).length > 0; // 最后一个就绪后再刷新一次，撤掉提示。
     const withKids = (a, i) => {
-      const subs = collapsed ? [] : this.tree(all, a.address);
+      const subs = collapsed ? [] : this.tree(subGroups, a.address);
       const r = row(a, i, subs);
       const bar = collapsed ? null : this.progress(t, a);
       const head = bar ? [r, bar] : [r];

@@ -17,8 +17,8 @@ function setup(result = {code:0}, exists = true) {
   const cx = {notify(){},spawn:fn=>fn(cx)};
   return {view,calls,notices,data,shot:()=>view.captureScreen(cx)};
 }
-test("账本旁框选一次，只进草稿，保留文字和已有图片",async()=>{
-  assert.match(src,/tbtn\("ct-wallet"[\s\S]*?tbtn\("ct-shot"[\s\S]*?id\("ct-stop"/);
+test("额度旁框选一次，只进草稿，保留文字和已有图片",async()=>{
+  assert.match(src,/tico\("ct-shot"[\s\S]*?id\("ct-wallet"[\s\S]*?id\("ct-stop"/);
   const {view,calls,data,shot}=setup();
   view.pics.push({file:"before"});
   await Promise.all([shot(),shot()]);

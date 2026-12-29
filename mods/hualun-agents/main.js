@@ -617,6 +617,31 @@ const avatar = (src, size, dot) => div().relative().size(size + 4).flex_none().r
   .child(image(src).size(size).rounded(3))
   .when(Boolean(dot), (el) => el.child(div().absolute().right(-2).bottom(-2).size(9).rounded(5).border_1().border_color("#ffffff").bg(dot)));
 
+// QQ 等级：换算规则和 hualun-friend/mecard.js 的 gradeParts / gradeOf 保持一致（mods 不互相 import，两边一起改）。
+// 1 星 = 1 级，4 级 = 1 个月亮，16 = 1 个太阳，64 = 1 个皇冠；每类最多显示 3 个。
+const gradeParts = (lv) => {
+  let n = Math.floor(Number(lv) || 0);
+  if (!Number.isFinite(n) || n <= 0) return [];
+  n = Math.min(n, 9999);
+  const out = [];
+  for (const [unit, kind] of [[64, "crown"], [16, "sun"], [4, "moon"], [1, "star"]]) {
+    const c = Math.floor(n / unit);
+    n -= c * unit;
+    if (c > 0) out.push({ kind, count: Math.min(c, 3) });
+  }
+  return out;
+};
+const gradeOf = (name) => {
+  let h = 5381;
+  for (const ch of String(name ?? "")) h = ((h * 33) ^ ch.codePointAt(0)) >>> 0;
+  return 4 + (h % 56);
+};
+const gradeNum = (v) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? n : 0; };
+// 等级图标行（切片在 icons/grade-*.png）；悬停显示等级数字。
+const gradeRow = (lv, size = 14) => h_flex().gap(1).items_center().flex_none()
+  .children(gradeParts(lv).flatMap(({ kind, count }) => Array.from({ length: count }, () => image(`mods/hualun-agents/icons/grade-${kind}.png`).w(size).h(size).flex_none())))
+  .tooltip(`QQ 等级 ${lv} 级`);
+
 function find(node, id) {
   if (node?.id === id) return node;
   for (const child of node?.children ?? []) {
@@ -2433,6 +2458,7 @@ export default class Agents extends View {
       skills: meStr("skills"),
       qzoneUrl: /^https?:\/\//.test(meStr("qzoneUrl")) ? meStr("qzoneUrl") : "",
       qzoneLabel: meStr("qzoneLabel") || "★ 我的 QQ 空间",
+      grade: gradeNum(ME.grade) || gradeOf(meStr("name") || CALL),
     };
   }
 
@@ -2504,7 +2530,7 @@ export default class Agents extends View {
         .child(v_flex().relative().flex_1().min_w(0).gap(3)
           .child(div().min_w(0).truncate().text_size(13).font_bold().text_color("#ffffff").child(f.name || "QQ 好友"))
           .child(h_flex().gap(6).items_center()
-            .child(div().text_size(11).text_color("#ffe885").child("☀☀☾★"))
+            .child(gradeRow(gradeNum(f.grade) || gradeOf(f.name)))
             .child(div().px(5).h(16).flex().items_center().rounded(3).bg("#ffffff33").border_1().border_color("#ffffff55")
               .text_size(9.5).text_color("#ffffff").child(badgeLabel)))
           .when(Boolean(f.group), (el) => el.child(div().min_w(0).truncate().text_size(10.5).text_color("#dceeff").child(f.group))))
@@ -4890,15 +4916,16 @@ export default class Agents extends View {
       .child(div().relative().child(avatar(avaSrc(me.avatar), 40, "#22c55e")))
       .child(v_flex().relative().flex_1().gap(2).min_w(0)
         .child(h_flex().gap(6).items_center()
-          .child(div().min_w(0).truncate().text_size(13.5).font_bold().text_color(skc("#0b2c52")).child(me.name))
-          .child(div().text_size(11).child("☀️☀️🌙⭐"))
+          .child(div().min_w(0).flex_1().truncate().text_size(13.5).font_bold().text_color(skc("#0b2c52")).child(me.name))
           .when(Boolean(me.qzoneUrl), (el) => el.child(div().id("qq-me-qzone").px(4).h(17).flex().items_center().rounded(3).cursor_pointer()
             .bg("#fff6cc").border_1().border_color("#d69d2c").text_size(10).font_bold().text_color("#7a3d00")
             .hover((s) => s.bg("#ffe680"))
             .tooltip("打开我的 QQ 空间")
             .on_click((_e, cx) => { cx.stop_propagation(); this.closeFriendCard(); exec("open", [me.qzoneUrl]).catch(() => {}); })
             .child("★空间"))))
-        .child(div().truncate().text_size(11.5).text_color(skc("#0e2d4f")).child(`带 ${all.length} 个 AI 打工中 · ${mood}`)));
+        .child(h_flex().gap(6).items_center()
+          .child(gradeRow(me.grade))
+          .child(div().min_w(0).truncate().text_size(11.5).text_color(skc("#0e2d4f")).child(`带 ${all.length} 个 AI 打工中 · ${mood}`))));
   }
 
   // 选中项目胶囊时，「新对话」直接开在这个项目里。

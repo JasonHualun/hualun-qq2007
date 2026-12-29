@@ -3022,12 +3022,12 @@ export default class Agents extends View {
         const { [a.address]: _gone, ...rest } = asksNow;
         setShared("hualun.claudeAsk", rest);
       }
-      if (this.choice?.codex) return;
       // 记下「这个对话屏幕上没菜单」，下一轮先跳过它；没读到菜单时只清属于它自己的卡
       this.noMenuAt ??= new Map();
       if (next) this.noMenuAt.delete(a.address);
       else this.noMenuAt.set(a.address, Date.now());
-      if (!next && this.choice && this.choice.addr !== a.address) { cx.notify(); return; }
+      // 即使复查的是同一终端，没读到同步菜单也不能撤下异步题。
+      if (!next && this.choice && (this.choice.codex || this.choice.addr !== a.address)) { cx.notify(); return; }
       if (JSON.stringify(next) !== JSON.stringify(this.choice)) { this.choice = next; cx.notify(); }
     });
   }
@@ -5368,8 +5368,8 @@ export default class Agents extends View {
     const holding = this.choice && !this.choice.codex ? blockedCands.find((a) => a.address === this.choice.addr) : null;
     const liveMenu = this.choice && !this.choice.codex && all.some((k) => k.address === this.choice.addr && k.state === "live")
       ? { address: this.choice.addr, status: "blocked", name: this.choice.name } : null;
-    const asyncCard = !collapsed && Boolean(q) && !holding && !liveMenu && !blockedCands.some((a) => !skip(a)) &&
-      (!this.choiceBusy || this.choice?.codex?.id === q.id);
+    // 报错只是复查线索，读到真实菜单后才由 readChoice 接管拍板条。
+    const asyncCard = !collapsed && Boolean(q) && !holding && !liveMenu;
     // 终端状态偶尔缺一帧。保留每张卡的答案与解释，换进程、换问题或长时间消失才丢弃。
     const drafts = (this.codexDrafts ??= new Map());
     for (const [addr, saved] of drafts) {
@@ -5387,6 +5387,7 @@ export default class Agents extends View {
         // 切到别的对话时，只要那张卡对应的终端还活着，卡就继续挂着（在哪儿都看得到）
         ?? liveMenu;
     if (asyncCard) {
+      if (waiting && !skip(waiting)) this.readChoice(waiting, cx);
       waiting = { address: q.addr, name: q.name };
       // 异步题没有原生授权类型，不能按推荐文字自动提交。
       const step = draft?.step ?? 0;

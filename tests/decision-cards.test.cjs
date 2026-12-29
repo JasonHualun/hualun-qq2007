@@ -85,6 +85,27 @@ test("同一道多选题勾选和光标变化不使编辑器绑定失效",async(
   assert.equal(state.choice.token,token);
 });
 
+test("复查同址空屏不撤下 Codex 异步题，真实菜单仍然可以接管", async () => {
+  const i=source.indexOf("  readChoice(a, cx) {"), j=source.indexOf("\n  // 用方向键",i);
+  const term={foreground:{pid:7,argv:["claude"]},status:{app:"claude",state:"blocked"}};
+  let frame="error";
+  const read=vm.runInNewContext(`({${source.slice(i,j)}}).readChoice`,{
+    exec:async (_cmd,args)=>({stdout:args[0]==="read"?frame:JSON.stringify(term)}),
+    parseMenu,providerOf,shared:()=>null,CHECK_RE:/^\[[ xX✔✓☑]\]\s*/,AUTO_PICK_MS:600000,
+    parseClaudeAsk:()=>null,claudeAskExplanation:()=>""
+  });
+  const question={addr:"t1",codex:{id:"q"}}, state={choice:question};
+  let pending;
+  const cx={spawn:f=>{pending=f({notify(){}})}};
+  read.call(state,{address:"t1"},cx);await pending;
+  assert.equal(state.choice,question);
+  assert.ok(state.noMenuAt.has("t1"));
+  frame="问题\n❯ 1. 甲\n2. 乙";state.choiceAt=0;
+  read.call(state,{address:"t1"},cx);await pending;
+  assert.equal(state.choice.items.length,2);
+  assert.equal(state.noMenuAt.has("t1"),false);
+});
+
 test("信任读屏模块的两份副本与原件一致", () => {
   const canonical = fs.readFileSync(trustPath);
   for (const mod of ["hualun-agents", "hualun-chat"])

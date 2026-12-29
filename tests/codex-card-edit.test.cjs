@@ -67,13 +67,21 @@ function fixture(count = 3) {
       class {}, shared,setShared,run,div,div,div,{new:div},{markdown:div},()=>({}),()=>null);
   const d = new Decide();
   d.say = input;
+  // 读屏在本帧结束后才返回。报错、复查中都不能让异步题消失。
+  let confirmedMenu;
   a.readChoice = function(target) {
-    if (this.choice?.codex) return;
+    if (env.checking || env.noMenu) return;
     if (!env.blocked && !env.keepMenu) {this.choice=null;return;}
-    this.choice = {addr:target.address,summary:env.summary || "请确认权限",items:[{n:1,label:"拒绝"},{n:2,label:"Type something"}]};
+    const menu = {addr:target.address,summary:env.summary || "请确认权限",items:[{n:1,label:"拒绝"},{n:2,label:"Type something"}]};
+    confirmedMenu = menu;
   };
   const show = () => {
-    const c = render.call(a,shared,[{address:"t1",state:env.lost ? "gone":"live"},{address:"t2",state:"live"}],()=>new Set(["other"]),env);
+    render.call(a,shared,[{address:"t1",state:env.lost ? "gone":"live"},{address:"t2",state:"live"}],()=>new Set(["other"]),env);
+    if (confirmedMenu) {
+      a.choice = confirmedMenu;
+      confirmedMenu = null;
+    }
+    const c = a.choice;
     setShared("hualun.choice",c);
     d.render({timer:{after:(_,f)=>f()}});
     return c;
@@ -221,6 +229,20 @@ test("同步卡输入框反复重绘不重置，当前同步菜单即使存在�
   assert.equal(show(),null); // 复查确认原菜单已消失
   assert.equal(show().addr,"t1");
   assert.equal(input.value(),"");
+});
+
+test("仅报错或尚在读屏时，拍板条继续显示原题和输入，确认有菜单后才切换",()=>{
+  const {show,click,env,input}=fixture();
+  show();click("2");show();click("write");show();
+  input.set_value("原稿");
+  env.blocked={address:"t2",focused:true};
+  env.checking=true;
+  assert.equal(show().addr,"t1");
+  env.checking=false;env.noMenu=true;
+  assert.equal(show().addr,"t1");
+  assert.equal(input.value(),"原稿");
+  env.noMenu=false;
+  assert.equal(show().addr,"t2");
 });
 
 test("没有实际菜单的后台终端跳过，重新报告菜单后同步卡抢占",()=>{
